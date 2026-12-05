@@ -1,0 +1,114 @@
+{
+  "lexicon": 1,
+  "id": "social.crate.planner.compass",
+  "defs": {
+    "main": {
+      "type": "record",
+      "key": "tid",
+      "record": {
+        "type": "object",
+        "required": [
+          "year",
+          "areas",
+          "focusAreas"
+        ],
+        "properties": {
+          "period": {"type": "string", "maxLength": 24},
+          "year": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9999
+          },
+          "areas": {
+            "type": "ref",
+            "ref": "#areas"
+          },
+          "focusAreas": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 40,
+              "enum": [
+                "personal",
+                "recreation",
+                "workLearning",
+                "relationships",
+                "health",
+                "growth",
+                "financial",
+                "environment"
+              ]
+            },
+            "maxLength": 3
+          }
+        }
+      }
+    },
+    "areas": {
+      "type": "object",
+      "required": [
+        "personal",
+        "recreation",
+        "workLearning",
+        "relationships",
+        "health",
+        "growth",
+        "financial",
+        "environment"
+      ],
+      "properties": {
+        "personal": {
+          "type": "ref",
+          "ref": "#score"
+        },
+        "recreation": {
+          "type": "ref",
+          "ref": "#score"
+        },
+        "workLearning": {
+          "type": "ref",
+          "ref": "#score"
+        },
+        "relationships": {
+          "type": "ref",
+          "ref": "#score"
+        },
+        "health": {
+          "type": "ref",
+          "ref": "#score"
+        },
+        "growth": {
+          "type": "ref",
+          "ref": "#score"
+        },
+        "financial": {
+          "type": "ref",
+          "ref": "#score"
+        },
+        "environment": {
+          "type": "ref",
+          "ref": "#score"
+        }
+      }
+    },
+    "score": {
+      "type": "object",
+      "required": [
+        "score",
+        "target"
+      ],
+      "properties": {
+        "score": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10
+        },
+        "target": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10
+        }
+      }
+    }
+  }
+}

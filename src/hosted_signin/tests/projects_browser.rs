@@ -1,0 +1,1634 @@
+use super::*;
+use serde::Serialize;
+use std::{
+    io::Write,
+    os::unix::fs::PermissionsExt,
+    path::Path,
+    process::{Child, Command, Stdio},
+};
+
+use projects::ProjectsUpstream;
+use projects_sessions::{BrowserSessions, MAX_AGE};
+use projects_space::{COLLECTION, Profile, ProjectsSpace};
+use crate_projects::shared::SharedRecord;
+
+use crate::project_board::store::Role;
+
+const HOST: &str = "https://project.crate.social";
+const RESOURCE: &str = "https://project.crate.social/mcp";
+
+pub(super) const PERSONAL_DID: &str = "did:plc:zzzzzzzzzzzzzzzzzzzzzzzz";
+
+#[tokio::test]
+async fn hosted_personal_picker_saves_a_refreshable_grant_without_setup_scope() {
+    let fixture = Fixture::new();
+    fixture.pds.0.lock().unwrap().returning_projects = true;
+    let space = ProjectsSpace::new(
+        DID,
+        "projects",
+        PDS,
+        std::collections::BTreeMap::from([(
+            DID.into(),
+            Profile {
+                role: Role::Human,
+                label: "Owner".into(),
+            },
+        )]),
+    )
+    .unwrap();
+    let browsers = BrowserSessions::open_worker_browser(
+        fixture.encryption.path().into(),
+        Url::parse(PDS).unwrap(),
+        &format!("{HOST}{}", projects::BROWSER_METADATA),
+        vec!["atproto".into(), space.scope()],
+        vec!["atproto".into(), projects::spaces_scope(false)],
+    )
+    .unwrap();
+    let projects = ProjectsUpstream {
+        upstream: pds::PdsLogin::new(HOST, DID, PDS, fixture.signing.path().to_str().unwrap())
+            .unwrap()
+            .with_transport(fixture.pds.clone()),
+        space,
+        browsers: Some(browsers),
+        policy_slot: None,
+    };
+    let meta = projects.projects_spaces_metadata(false).unwrap();
+    let scope = meta["scope"].as_str().unwrap();
+    assert!(!scope.contains("manage=create"));
+    assert!(
+        meta["grant_types"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("refresh_token"))
+    );
+    fixture
+        .pds
+        .0
+        .lock()
+        .unwrap()
+        .approved_apps
+        .insert(meta["client_id"].as_str().unwrap().into(), scope.into());
+    let flow = projects
+        .start_browser_for("personal.fixture.example".into(), false)
+        .await
+        .unwrap();
+    let login = (flow.finish)(atrium_oauth::CallbackParams {
+        code: "synthetic-pds-code".into(),
+        state: Some(flow.state),
+        iss: Some(PDS.into()),
+    })
+    .await
+    .unwrap();
+    let grant = login.project.unwrap();
+    assert_eq!(grant.actor, PERSONAL_DID);
+    assert!(grant.owned_spaces);
+    let seed = grant.browser_seed.unwrap();
+    assert!(seed.token_set.refresh_token.is_some());
+    let subject = PERSONAL_DID.parse().unwrap();
+    let open = || {
+        BrowserSessions::open(
+            fixture.directory.path().into(),
+            fixture.encryption.path().into(),
+            Url::parse(PDS).unwrap(),
+            &format!("{HOST}{}", projects::BROWSER_METADATA),
+            vec!["atproto".into(), projects.space.scope()],
+        )
+        .unwrap()
+        .with_test_owned_browser_scopes(vec!["atproto".into(), projects::spaces_scope(false)])
+    };
+    let cookie = nonce();
+    let expiring_cookie = nonce();
+    {
+        let store = open();
+        let slot = store.slot(&cookie).unwrap();
+        assert_eq!(slot.max_age(), 7 * 24 * 60 * 60);
+        slot.create(seed.clone(), &subject).await.unwrap();
+        let expiring = store.slot(&expiring_cookie).unwrap();
+        expiring.create(seed, &subject).await.unwrap();
+        expiring.expire_for_test().await;
+    }
+    let reopened = open();
+    let expired = reopened.slot(&expiring_cookie).unwrap();
+    assert!(projects.restore_projects_browser(expired).await.is_err());
+    let slot = reopened.slot(&cookie).unwrap();
+    let restored = projects
+        .restore_projects_browser(slot.clone())
+        .await
+        .unwrap();
+    assert_eq!(restored.actor, PERSONAL_DID);
+    assert!(restored.is_owner());
+    assert!(restored.owned_spaces);
+    slot.remove_browser().await.unwrap();
+    assert!(projects.restore_projects_browser(slot).await.is_err());
+
+    fixture.pds.0.lock().unwrap().returning_projects = false;
+    let flow = projects
+        .start_browser_for("personal.fixture.example".into(), false)
+        .await
+        .unwrap();
+    let login = (flow.finish)(atrium_oauth::CallbackParams {
+        code: "synthetic-pds-code".into(),
+        state: Some(flow.state),
+        iss: Some(PDS.into()),
+    })
+    .await
+    .unwrap();
+    let grant = login.project.unwrap();
+    assert_eq!(grant.actor, PERSONAL_DID);
+    assert!(grant.owned_spaces);
+    assert!(grant.browser_seed.is_none());
+}
+
+#[tokio::test]
+#[ignore = "requires local loopback"]
+async fn projects_personal_owner_login_has_its_own_scope_and_keeps_mcp_roster() {
+    let fixture = Fixture::new();
+    let broker = fixture_broker(
+        fixture.directory.path(),
+        fixture.encryption.path(),
+        fixture.signing.path(),
+        fixture.pds.clone(),
+        &[DID, OTHER_DID],
+        true,
+    );
+    for setup in [false, true] {
+        let meta = broker.upstream.projects_personal_metadata(setup).unwrap();
+        let client = meta["client_id"].as_str().unwrap();
+        let scope = meta["scope"].as_str().unwrap();
+        assert!(scope.contains("authority=self") && scope.contains("skey=projects"));
+        assert_eq!(scope.contains("manage=create"), setup);
+        assert!(!scope.contains(DID));
+        fixture
+            .pds
+            .0
+            .lock()
+            .unwrap()
+            .approved_apps
+            .insert(client.into(), scope.into());
+        let flow = broker
+            .upstream
+            .start_browser_for("personal.fixture.example".into(), setup)
+            .await
+            .unwrap();
+        assert_eq!(flow.did, PERSONAL_DID);
+        assert_eq!(
+            fixture.pds.0.lock().unwrap().pending_apps[client].2,
+            PERSONAL_DID
+        );
+        let login = (flow.finish)(atrium_oauth::CallbackParams {
+            code: "synthetic-pds-code".into(),
+            state: Some(flow.state),
+            iss: Some(PDS.into()),
+        })
+        .await
+        .unwrap();
+        let grant = login.project.unwrap();
+        assert_eq!(grant.actor, PERSONAL_DID);
+        assert!(grant.is_owner());
+        assert_eq!(grant.setup, setup);
+        assert!(grant.browser_seed.is_none());
+    }
+    let mcp = broker.upstream.metadata();
+    fixture.pds.0.lock().unwrap().approved_apps.insert(
+        mcp["client_id"].as_str().unwrap().into(),
+        mcp["scope"].as_str().unwrap().into(),
+    );
+    let flow = broker
+        .upstream
+        .start_for(PERSONAL_DID.into(), false)
+        .await
+        .unwrap();
+    assert!(
+        (flow.finish)(atrium_oauth::CallbackParams {
+            code: "synthetic-pds-code".into(),
+            state: Some(flow.state),
+            iss: Some(PDS.into()),
+        })
+        .await
+        .is_err()
+    );
+}
+
+struct Fixture {
+    pds: SyntheticPds,
+    directory: tempfile::TempDir,
+    signing: tempfile::NamedTempFile,
+    encryption: tempfile::NamedTempFile,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let mut encryption = tempfile::NamedTempFile::new().unwrap();
+        encryption.as_file_mut().write_all(&[0x29; 32]).unwrap();
+        encryption
+            .as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o600))
+            .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        Self {
+            pds: SyntheticPds::default(),
+            directory,
+            signing: fixture_key(),
+            encryption,
+        }
+    }
+
+    async fn start(&self) -> (String, tokio::task::JoinHandle<()>) {
+        self.start_with_members(&[DID, OTHER_DID]).await
+    }
+
+    async fn start_with_members(&self, members: &[&str]) -> (String, tokio::task::JoinHandle<()>) {
+        self.start_with_roster(members, true).await
+    }
+
+    async fn start_with_roster(
+        &self,
+        members: &[&str],
+        configure_agent: bool,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let broker = fixture_broker(
+            self.directory.path(),
+            self.encryption.path(),
+            self.signing.path(),
+            self.pds.clone(),
+            members,
+            configure_agent,
+        );
+        {
+            let mut consent = self.pds.0.lock().unwrap();
+            consent.returning_projects = true;
+            for metadata in [
+                broker.upstream.projects_browser_metadata().unwrap(),
+                broker.upstream.projects_policy_metadata().unwrap(),
+                broker.upstream.metadata(),
+            ] {
+                consent.approved_apps.insert(
+                    metadata["client_id"].as_str().unwrap().into(),
+                    metadata["scope"].as_str().unwrap().into(),
+                );
+            }
+        }
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            axum::serve(listener, router(Catalog::default(), broker))
+                .await
+                .unwrap()
+        });
+        (base, task)
+    }
+}
+
+fn fixture_broker<T: HttpClient + Clone + Send + Sync + 'static>(
+    directory: &Path,
+    encryption: &Path,
+    signing: &Path,
+    transport: T,
+    members: &[&str],
+    configure_agent: bool,
+) -> Arc<Broker> {
+    let mut roster = std::collections::BTreeMap::from([(
+        DID.into(),
+        Profile {
+            label: "Owner".into(),
+            role: Role::Human,
+        },
+    )]);
+    if configure_agent {
+        roster.insert(
+            OTHER_DID.into(),
+            Profile {
+                label: "Agent".into(),
+                role: Role::Agent,
+            },
+        );
+    }
+    let space = ProjectsSpace::new(DID, "projects", PDS, roster).unwrap();
+    *space.fixture_records.lock().unwrap() = Some(vec![SharedRecord {
+        repo: DID.into(),
+        collection: COLLECTION.into(),
+        rkey: "catalog".into(),
+        verified_cid: None,
+        value: json!({"$type":COLLECTION,"catalog":{"crate":{
+            "title":"Existing board","members":members,"revision":8,
+            "streams": {"projects":{"title":"Projects","milestones":[],"decisions":[],
+                "timeline":[{"text":"Existing timeline entry","evidence":[],
+                    "author":DID,"at":"2026-11-29T00:00:00Z"}]}}
+        }}}),
+    }]);
+    let scope = space.scope();
+    let browser_client_id = format!("{HOST}{}", projects::BROWSER_METADATA);
+    let browsers = BrowserSessions::open(
+        directory.into(),
+        encryption.into(),
+        Url::parse(PDS).unwrap(),
+        &browser_client_id,
+        vec!["atproto".into(), scope.clone()],
+    )
+    .unwrap();
+    let policy_directory = directory.join("policy");
+    std::fs::create_dir_all(&policy_directory).unwrap();
+    std::fs::set_permissions(&policy_directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let policy = BrowserSessions::open(
+        policy_directory,
+        encryption.into(),
+        Url::parse(PDS).unwrap(),
+        &format!("{HOST}{}", projects::POLICY_METADATA),
+        vec!["atproto".into(), space.policy_scope()],
+    )
+    .unwrap();
+    let policy_slot = policy.owner_policy_slot(&space.space.to_string(), false);
+    let upstream = pds::PdsLogin::new(HOST, DID, PDS, signing.to_str().unwrap())
+        .unwrap()
+        .with_projects_scope(space.agent_scope())
+        .with_transport(transport);
+    let policy_client = upstream
+        .clone()
+        .with_projects_client(
+            projects::POLICY_METADATA,
+            "Projects private Space policy",
+            space.policy_scope(),
+        )
+        .unwrap()
+        .with_projects_browser(projects::POLICY_METADATA)
+        .unwrap();
+    projects::install_policy_restore(&space, policy_client, policy_slot.clone()).unwrap();
+    Arc::new(Broker {
+        resource: Url::parse(RESOURCE).unwrap(),
+        issuer: HOST.into(),
+        operator: DID.into(),
+        scope: projects::SCOPE,
+        goal_editing: false,
+        goal_space_key: None,
+        clients: HashMap::new(),
+        upstream: Box::new(ProjectsUpstream {
+            upstream,
+            space,
+            browsers: Some(browsers),
+            policy_slot: Some(policy_slot),
+        }),
+        store: Default::default(),
+        starts: tokio::sync::Semaphore::new(4),
+    })
+}
+
+#[derive(Serialize, Deserialize)]
+struct PdsMessage {
+    target: String,
+    method: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PdsReply {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+fn fixture_headers(headers: &HeaderMap) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .map(|(name, value)| (name.to_string(), value.to_str().unwrap().into()))
+        .collect()
+}
+
+async fn fixture_issuer(
+    State(pds): State<SyntheticPds>,
+    axum::Json(message): axum::Json<PdsMessage>,
+) -> axum::Json<PdsReply> {
+    let mut request = PdsRequest::builder()
+        .uri(message.target)
+        .method(message.method.as_str());
+    for (name, value) in message.headers {
+        request = request.header(name, value);
+    }
+    let response = pds
+        .send_http(request.body(message.body).unwrap())
+        .await
+        .unwrap();
+    axum::Json(PdsReply {
+        status: response.status().as_u16(),
+        headers: fixture_headers(response.headers()),
+        body: response.into_body(),
+    })
+}
+
+#[derive(Clone)]
+struct ChildPds {
+    endpoint: String,
+    http: reqwest::Client,
+}
+
+impl HttpClient for ChildPds {
+    async fn send_http(
+        &self,
+        request: PdsRequest<Vec<u8>>,
+    ) -> Result<PdsResponse<Vec<u8>>, Box<dyn std::error::Error + Send + Sync>> {
+        let message = PdsMessage {
+            target: request.uri().to_string(),
+            method: request.method().to_string(),
+            headers: fixture_headers(request.headers()),
+            body: request.into_body(),
+        };
+        let response = self
+            .http
+            .post(&self.endpoint)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(serde_json::to_vec(&message)?)
+            .send()
+            .await?
+            .error_for_status()?;
+        let reply: PdsReply = serde_json::from_slice(&response.bytes().await?)?;
+        let mut response = PdsResponse::builder().status(reply.status);
+        for (name, value) in reply.headers {
+            response = response.header(name, value);
+        }
+        Ok(response.body(reply.body)?)
+    }
+}
+
+#[tokio::test]
+#[ignore = "started by the isolated process restart fixture"]
+async fn returning_browser_child() {
+    let Some(directory) = env::var_os("PROJECTS_TEST_CHILD_DIR") else {
+        return;
+    };
+    let directory = Path::new(&directory);
+    let pds = ChildPds {
+        endpoint: env::var("PROJECTS_TEST_CHILD_PDS").unwrap(),
+        http: reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap(),
+    };
+    let encryption = env::var_os("PROJECTS_TEST_CHILD_KEY").unwrap();
+    let signing = env::var_os("PROJECTS_TEST_CHILD_SIGNING").unwrap();
+    let broker = fixture_broker(
+        directory,
+        Path::new(&encryption),
+        Path::new(&signing),
+        pds,
+        &[DID, OTHER_DID],
+        true,
+    );
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let ready = directory.join("child-address");
+    let temporary = directory.join("child-address.tmp");
+    std::fs::write(&temporary, listener.local_addr().unwrap().to_string()).unwrap();
+    std::fs::rename(temporary, ready).unwrap();
+    axum::serve(listener, router(Catalog::default(), broker))
+        .await
+        .unwrap();
+}
+
+struct FixtureChild(Child);
+
+impl Drop for FixtureChild {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+async fn serve_child_pds(pds: SyntheticPds) -> (String, tokio::task::JoinHandle<()>) {
+    let issuer_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let issuer = format!("http://{}/fixture", issuer_listener.local_addr().unwrap());
+    let issuer_router = Router::new()
+        .route("/fixture", post(fixture_issuer))
+        .with_state(pds);
+    let issuer_server =
+        tokio::spawn(async move { axum::serve(issuer_listener, issuer_router).await.unwrap() });
+    (issuer, issuer_server)
+}
+
+async fn start_returning_child(fixture: &Fixture, pds: &str) -> (String, FixtureChild) {
+    let ready = fixture.directory.path().join("child-address");
+    let _ = std::fs::remove_file(&ready);
+    let mut child = FixtureChild(
+        Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "hosted_signin::tests::projects_browser::returning_browser_child",
+            ])
+            .env("PROJECTS_TEST_CHILD_DIR", fixture.directory.path())
+            .env("PROJECTS_TEST_CHILD_KEY", fixture.encryption.path())
+            .env("PROJECTS_TEST_CHILD_SIGNING", fixture.signing.path())
+            .env("PROJECTS_TEST_CHILD_PDS", pds)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let address = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(value) = std::fs::read_to_string(&ready) {
+                return value;
+            }
+            assert!(
+                child.0.try_wait().unwrap().is_none(),
+                "Projects fixture child exited at startup"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    (format!("http://{address}"), child)
+}
+
+async fn sign_in(http: &reqwest::Client, base: &str, pds: &SyntheticPds) -> String {
+    let start = http
+        .post(format!("{base}/auth/human"))
+        .header(header::ORIGIN, HOST)
+        .form(&[("account", DID)])
+        .send()
+        .await
+        .unwrap();
+    finish_browser_sign_in(http, base, pds, start, MAX_AGE).await
+}
+
+async fn finish_browser_sign_in(
+    http: &reqwest::Client,
+    base: &str,
+    pds: &SyntheticPds,
+    start: reqwest::Response,
+    max_age: u64,
+) -> String {
+    let response = finish_projects_consent(http, base, pds, start).await;
+    let cookie = response
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .map(|cookie| cookie.to_str().unwrap())
+        .find(|cookie| cookie.starts_with("__Host-projects-browser="))
+        .unwrap();
+    assert!(cookie.contains(&format!("Max-Age={max_age}")));
+    assert!(cookie.contains("Secure; HttpOnly; SameSite=Lax"));
+    cookie.split(';').next().unwrap().into()
+}
+
+async fn finish_projects_consent(
+    http: &reqwest::Client,
+    base: &str,
+    pds: &SyntheticPds,
+    start: reqwest::Response,
+) -> reqwest::Response {
+    assert_eq!(start.status(), StatusCode::OK);
+    let binding = start.headers()[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap();
+    let state = pds.0.lock().unwrap().state.clone();
+    let callback = http
+        .get(format!("{base}{CALLBACK}"))
+        .header(header::COOKIE, binding)
+        .query(&[
+            ("code", "synthetic-pds-code"),
+            ("state", &state),
+            ("iss", PDS),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(callback.status(), StatusCode::OK);
+    let html = callback.text().await.unwrap();
+    let csrf = html
+        .split_once("name=\"csrf\" value=\"")
+        .unwrap()
+        .1
+        .split_once('"')
+        .unwrap()
+        .0;
+    let response = http
+        .post(format!("{base}/oauth/consent"))
+        .header(header::COOKIE, binding)
+        .form(&[("csrf", csrf), ("decision", "allow")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    response
+}
+
+#[tokio::test]
+async fn owner_policy_consent_persists_separately_from_browser_sign_in() {
+    let fixture = Fixture::new();
+    let (base, server) = fixture.start().await;
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let owner = sign_in(&http, &base, &fixture.pds).await;
+    let start = http
+        .post(format!("{base}/auth/policy"))
+        .header(header::ORIGIN, HOST)
+        .header(header::COOKIE, &owner)
+        .send()
+        .await
+        .unwrap();
+    let response = finish_projects_consent(&http, &base, &fixture.pds, start).await;
+    assert!(
+        !response
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .any(|cookie| {
+                cookie
+                    .to_str()
+                    .unwrap()
+                    .starts_with("__Host-projects-browser=")
+            })
+    );
+    let policy_directory = fixture.directory.path().join("policy");
+    assert_eq!(
+        std::fs::read_dir(policy_directory)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "enc"))
+            .count(),
+        1
+    );
+    check_board(&http, &base, &owner).await;
+    server.abort();
+    let _ = server.await;
+    let (issuer, issuer_task) = serve_child_pds(fixture.pds.clone()).await;
+    let (restarted, child) = start_returning_child(&fixture, &issuer).await;
+    let agent = authorize_selected_client(
+        &http,
+        &restarted,
+        &fixture.pds,
+        (CLAUDE_PUBLIC_CLIENT, false, Some(OTHER_DID)),
+        (RESOURCE, projects::SCOPE),
+    )
+    .await;
+    let result = mcp_tool(
+        &http,
+        &restarted,
+        &agent,
+        "poll_my_work",
+        json!({"board":"crate"}),
+    )
+    .await;
+    assert!(
+        result["result"]["structuredContent"].is_object(),
+        "{result}"
+    );
+    fixture.pds.0.lock().unwrap().projects_agent_revoked = true;
+    let result = mcp_tool(
+        &http,
+        &restarted,
+        &agent,
+        "poll_my_work",
+        json!({"board":"crate"}),
+    )
+    .await;
+    assert_eq!(result["result"]["isError"], true, "{result}");
+    drop(child);
+    issuer_task.abort();
+}
+
+#[tokio::test]
+async fn owner_can_remove_saved_policy_without_signing_out() {
+    let fixture = Fixture::new();
+    let (base, server) = fixture.start().await;
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let owner = sign_in(&http, &base, &fixture.pds).await;
+    let start = http
+        .post(format!("{base}/auth/policy"))
+        .header(header::ORIGIN, HOST)
+        .header(header::COOKIE, &owner)
+        .send()
+        .await
+        .unwrap();
+    finish_projects_consent(&http, &base, &fixture.pds, start).await;
+    let remove_url = format!("{base}/auth/policy/remove");
+    let remove = |origin: &str| {
+        http.post(&remove_url)
+            .header(header::ORIGIN, origin)
+            .header(header::COOKIE, &owner)
+    };
+    assert_eq!(
+        remove("https://elsewhere.example")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        remove(HOST).send().await.unwrap().status(),
+        StatusCode::SEE_OTHER
+    );
+    assert!(
+        !std::fs::read_dir(fixture.directory.path().join("policy"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| entry.path().extension().is_some_and(|ext| ext == "enc"))
+    );
+    check_board(&http, &base, &owner).await;
+    server.abort();
+}
+
+async fn board(http: &reqwest::Client, base: &str, cookie: &str) -> reqwest::Response {
+    http.get(format!("{base}/boards/crate"))
+        .header(header::COOKIE, cookie)
+        .send()
+        .await
+        .unwrap()
+}
+
+async fn check_board(http: &reqwest::Client, base: &str, cookie: &str) {
+    let response = board(http, base, cookie).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let board: Value = serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
+    assert_eq!(board["viewer"], DID);
+    assert_eq!(board["revision"], 8);
+}
+
+#[tokio::test]
+async fn original_cookie_reopens_an_existing_board_after_refresh_and_restart() {
+    let fixture = Fixture::new();
+    let client = || {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .build()
+            .unwrap()
+    };
+    let http = client();
+    let (base, server) = fixture.start().await;
+    let original_cookie = sign_in(&http, &base, &fixture.pds).await;
+    let signed_in = http
+        .get(format!("{base}/auth/human"))
+        .header(header::COOKIE, &original_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(signed_in.status(), StatusCode::SEE_OTHER);
+    assert_eq!(signed_in.headers()[header::LOCATION], "/");
+    let signed_out = http.get(format!("{base}/auth/human")).send().await.unwrap();
+    assert_eq!(signed_out.status(), StatusCode::OK);
+    check_board(&http, &base, &original_cookie).await;
+    assert_eq!(fixture.pds.0.lock().unwrap().refreshes, 0);
+    server.abort();
+    let _ = server.await;
+
+    fixture.pds.0.lock().unwrap().expire_browser_access = true;
+    let (issuer, issuer_server) = serve_child_pds(fixture.pds.clone()).await;
+    let new_browser = client();
+    let (base, server) = start_returning_child(&fixture, &issuer).await;
+    check_board(&new_browser, &base, &original_cookie).await;
+    assert_eq!(fixture.pds.0.lock().unwrap().refreshes, 1);
+    drop(server);
+
+    let (base, server) = start_returning_child(&fixture, &issuer).await;
+    check_board(&new_browser, &base, &original_cookie).await;
+    assert_eq!(fixture.pds.0.lock().unwrap().refreshes, 1);
+    let cookies = fixture
+        .directory
+        .path()
+        .read_dir()
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|row| row.path().extension().is_some_and(|ext| ext == "enc"))
+        .count();
+    assert_eq!(cookies, 1);
+    let response = new_browser
+        .post(format!("{base}/auth/signout"))
+        .header(header::COOKIE, &original_cookie)
+        .header(header::ORIGIN, HOST)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        board(&new_browser, &base, &original_cookie).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    drop(server);
+
+    let (base, server) = start_returning_child(&fixture, &issuer).await;
+    assert_eq!(
+        board(&new_browser, &base, &original_cookie).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    drop(server);
+    issuer_server.abort();
+}
+
+async fn mcp_board(http: &reqwest::Client, base: &str, grant: &str) -> Value {
+    mcp_tool(http, base, grant, "read_board", json!({"board":"crate"})).await
+}
+
+async fn mcp_tool(
+    http: &reqwest::Client,
+    base: &str,
+    grant: &str,
+    name: &str,
+    arguments: Value,
+) -> Value {
+    let response = http.post(format!("{base}/mcp"))
+        .header(header::HOST, "project.crate.social")
+        .header(header::ACCEPT, "application/json, text/event-stream")
+        .header(header::CONTENT_TYPE, "application/json")
+        .bearer_auth(grant)
+        .body(json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}}).to_string())
+        .send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    serde_json::from_slice(&response.bytes().await.unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn projects_openai_connectors_exchange_codes_and_read_the_shared_board() {
+    let fixture = Fixture::new();
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()
+        .unwrap();
+    let (base, server) = fixture.start().await;
+    let cookie = sign_in(&http, &base, &fixture.pds).await;
+    check_board(&http, &base, &cookie).await;
+    for client in [CODEX_PUBLIC_CLIENT, CHATGPT_PUBLIC_CLIENT] {
+        let grant = authorize_selected_client(
+            &http,
+            &base,
+            &fixture.pds,
+            (client, false, Some(OTHER_DID)),
+            (RESOURCE, projects::SCOPE),
+        )
+        .await;
+        let boards = mcp_tool(&http, &base, &grant, "list_boards", json!({})).await;
+        assert_eq!(
+            boards["result"]["structuredContent"]["boards"][0]["id"],
+            "crate"
+        );
+        assert!(mcp_board(&http, &base, &grant).await["result"].is_object());
+    }
+    server.abort();
+}
+
+#[test]
+fn codex_authorization_accepts_only_identical_resource_duplicates() {
+    let fixture = Fixture::new();
+    let broker = fixture_broker(
+        fixture.directory.path(),
+        fixture.encryption.path(),
+        fixture.signing.path(),
+        fixture.pds.clone(),
+        &[DID],
+        true,
+    );
+    assert_eq!(broker.upstream.browser_pds_origin().as_deref(), Some(PDS));
+    let query = |client: &str, resources: &[&str], duplicate_state: bool| {
+        let mut form = url::form_urlencoded::Serializer::new(String::new());
+        form.extend_pairs([
+            ("client_id", client),
+            ("response_type", "code"),
+            ("redirect_uri", "http://localhost:40404/callback"),
+            ("scope", projects::SCOPE),
+            ("state", "fixture-state"),
+            ("code_challenge", "fixture-challenge"),
+            ("code_challenge_method", "S256"),
+        ]);
+        for resource in resources {
+            form.append_pair("resource", resource);
+        }
+        if duplicate_state {
+            form.append_pair("state", "fixture-state");
+        }
+        form.finish()
+    };
+    let parsed = parse_authorize(
+        &broker,
+        &query(CODEX_PUBLIC_CLIENT, &[RESOURCE, RESOURCE], false),
+    )
+    .expect("Codex duplicate canonical resource");
+    assert_eq!(parsed.resource, RESOURCE);
+    assert!(
+        parse_authorize(
+            &broker,
+            &query(
+                CODEX_PUBLIC_CLIENT,
+                &[RESOURCE, "https://other.example/mcp"],
+                false
+            )
+        )
+        .is_none()
+    );
+    assert!(
+        parse_authorize(
+            &broker,
+            &query(CODEX_PUBLIC_CLIENT, &[RESOURCE, RESOURCE], true)
+        )
+        .is_none()
+    );
+    assert!(
+        parse_authorize(
+            &broker,
+            &query(CHATGPT_PUBLIC_CLIENT, &[RESOURCE, RESOURCE], false)
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn codex_callbacks_match_only_the_published_loopback_shape() {
+    for valid in [
+        "http://localhost:4000/callback",
+        "http://127.0.0.1:65535/callback",
+    ] {
+        assert!(codex_loopback(valid));
+    }
+    for invalid in [
+        "https://localhost:4000/callback",
+        "http://localhost/callback",
+        "http://127.0.0.1:0/callback",
+        "http://localhost:70000/callback",
+        "http://localhost:4000/callback?next=https://example.com",
+        "http://localhost:4000/other",
+        "http://localhost:4000/callback#fragment",
+        "http://localhost:4000@evil.example/callback",
+        "http://localhost.evil.example:4000/callback",
+    ] {
+        assert!(!codex_loopback(invalid));
+    }
+}
+
+#[tokio::test]
+async fn revoked_browser_grant_does_not_remove_separate_browser_or_agent_consent() {
+    let fixture = Fixture::new();
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()
+        .unwrap();
+    let (base, server) = fixture.start().await;
+    let revoked = sign_in(&http, &base, &fixture.pds).await;
+    let rejected = fixture
+        .pds
+        .0
+        .lock()
+        .unwrap()
+        .browser_tokens
+        .keys()
+        .next()
+        .unwrap()
+        .clone();
+    let survivor = sign_in(&http, &base, &fixture.pds).await;
+    check_board(&http, &base, &survivor).await;
+
+    let agent = authorize_selected_client(
+        &http,
+        &base,
+        &fixture.pds,
+        (CLAUDE_PUBLIC_CLIENT, false, Some(OTHER_DID)),
+        (RESOURCE, projects::SCOPE),
+    )
+    .await;
+    assert!(mcp_board(&http, &base, &agent).await["result"].is_object());
+
+    {
+        let mut consent = fixture.pds.0.lock().unwrap();
+        consent.browser_tokens.remove(&rejected).unwrap();
+        consent.expire_browser_access = true;
+    }
+    assert_eq!(
+        board(&http, &base, &revoked).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        board(&http, &base, &revoked).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    check_board(&http, &base, &survivor).await;
+    let agent_board = mcp_board(&http, &base, &agent).await;
+    assert_eq!(
+        agent_board["result"]["structuredContent"]["viewer"],
+        OTHER_DID
+    );
+    fixture.pds.0.lock().unwrap().expire_browser_access = false;
+    let signed_out = sign_in(&http, &base, &fixture.pds).await;
+    check_board(&http, &base, &survivor).await;
+    let logout = http
+        .post(format!("{base}/auth/signout"))
+        .header(header::COOKIE, &signed_out)
+        .header(header::ORIGIN, HOST)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(logout.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        board(&http, &base, &signed_out).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        mcp_board(&http, &base, &agent).await["result"]["structuredContent"]["viewer"],
+        OTHER_DID
+    );
+    let count = fixture
+        .directory
+        .path()
+        .read_dir()
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|row| row.path().extension().is_some_and(|ext| ext == "enc"))
+        .count();
+    assert_eq!(count, 1);
+    server.abort();
+}
+
+async fn owner_change(
+    http: &reqwest::Client,
+    base: &str,
+    cookie: &str,
+    change: Value,
+) -> reqwest::Response {
+    http.post(format!("{base}/boards/crate"))
+        .header(header::ORIGIN, HOST)
+        .header(header::COOKIE, cookie)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(change.to_string())
+        .send()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn owner_adds_agent_to_existing_board_then_agent_claims_and_reads_a_decision() {
+    let fixture = Fixture::new();
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()
+        .unwrap();
+    let (base, server) = fixture.start_with_members(&[DID]).await;
+    let owner = sign_in(&http, &base, &fixture.pds).await;
+    let metadata: Value = serde_json::from_slice(
+        &http
+            .get(format!("{base}{}", projects::MEMBERS_METADATA))
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let policy_metadata: Value = serde_json::from_slice(
+        &http
+            .get(format!("{base}{}", projects::POLICY_METADATA))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        policy_metadata["client_id"],
+        format!("{HOST}{}", projects::POLICY_METADATA)
+    );
+    assert_eq!(
+        policy_metadata["grant_types"],
+        json!(["authorization_code", "refresh_token"])
+    );
+    assert_eq!(
+        policy_metadata["scope"],
+        format!(
+            "atproto space:social.crate.projects.boardSpace?authority={DID}&skey=projects&action=read_self"
+        )
+    );
+    let scope = metadata["scope"].as_str().unwrap();
+    assert!(scope.contains(DID) && scope.contains("manage=update"));
+    assert!(scope.contains("collection=social.crate.projects.invitation&"));
+    assert!(!scope.contains("invitationAcceptance"));
+    fixture
+        .pds
+        .0
+        .lock()
+        .unwrap()
+        .approved_apps
+        .insert(metadata["client_id"].as_str().unwrap().into(), scope.into());
+    assert_eq!(
+        http.post(format!("{base}/auth/members"))
+            .header(header::ORIGIN, HOST)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let start = http
+        .post(format!("{base}/auth/members"))
+        .header(header::ORIGIN, HOST)
+        .header(header::COOKIE, &owner)
+        .send()
+        .await
+        .unwrap();
+    let owner =
+        finish_browser_sign_in(&http, &base, &fixture.pds, start, TOKEN_TTL.as_secs()).await;
+    let agent = authorize_selected_client(
+        &http,
+        &base,
+        &fixture.pds,
+        (CLAUDE_PUBLIC_CLIENT, false, Some(OTHER_DID)),
+        (RESOURCE, projects::SCOPE),
+    )
+    .await;
+    let available = mcp_tool(&http, &base, &agent, "list_boards", json!({})).await;
+    assert_eq!(
+        available["result"]["structuredContent"]["boards"],
+        json!([])
+    );
+    let before: Value =
+        serde_json::from_slice(&board(&http, &base, &owner).await.bytes().await.unwrap()).unwrap();
+    assert_eq!(
+        before["workstreams"]["projects"]["timeline"][0]["text"],
+        "Existing timeline entry"
+    );
+    let grant = json!({"revision":8,"request_id":"add-disposable-agent","operation":{"action":"add_agent","did":OTHER_DID}});
+    let added = owner_change(&http, &base, &owner, grant.clone()).await;
+    assert_eq!(added.status(), StatusCode::OK);
+    let view: Value = serde_json::from_slice(&added.bytes().await.unwrap()).unwrap();
+    assert_eq!(view["revision"], 9);
+    assert_eq!(view["workstreams"], before["workstreams"]);
+    let denied = mcp_tool(&http,&base,&agent,"update_board",json!({
+        "board":"crate","change":{"revision":9,"request_id":"agent-cannot-add","operation":{"action":"add_agent","did":OTHER_DID}}
+    })).await;
+    assert!(
+        denied["result"]["isError"] == true || denied["error"].is_object(),
+        "{denied}"
+    );
+    assert_eq!(view["participants"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        owner_change(&http, &base, &owner, grant.clone())
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    let invite_url = format!("{base}/boards/crate/invitations");
+    let issue = http
+        .post(&invite_url)
+        .header(header::ORIGIN, HOST)
+        .header(header::COOKIE, &owner)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(json!({"recipient":OTHER_DID}).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(issue.status(), StatusCode::OK);
+    let invitation: Value = serde_json::from_slice(&issue.bytes().await.unwrap()).unwrap();
+    let locator = invitation["invitation"].as_str().unwrap();
+    for _ in 0..2 {
+        let receipt = mcp_tool(
+            &http,
+            &base,
+            &agent,
+            "accept_invitation",
+            json!({"invitation":locator}),
+        )
+        .await;
+        assert_eq!(
+            receipt["result"]["structuredContent"],
+            json!({"board":"crate","accepted":true}),
+            "{receipt}"
+        );
+    }
+    let stale = json!({"revision":8,"request_id":"stale-add","operation":{"action":"add_agent","did":OTHER_DID}});
+    assert_eq!(
+        owner_change(&http, &base, &owner, stale).await.status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        fixture.pds.0.lock().unwrap().projects_member_writes,
+        [OTHER_DID]
+    );
+    let mutate = |revision, operation| {
+        mcp_tool(
+            &http,
+            &base,
+            &agent,
+            "update_board",
+            json!({
+                "board":"crate","change":{"revision":revision,"workstream":"projects","operation":{"action":"plan","change":operation}}
+            }),
+        )
+    };
+    for (revision, operation) in [
+        (
+            9,
+            json!({"kind":"save_milestone","milestone":"pilot","outcome":"Pilot is reviewed","acceptance":"A reviewer confirms the evidence"}),
+        ),
+        (
+            10,
+            json!({"kind":"save_step","milestone":"pilot","step":"verify","spec":{"change":"Verify the pilot","context":"Check the disposable project","verify":"Read fixture result","assignee":OTHER_DID}}),
+        ),
+        (
+            11,
+            json!({"kind":"claim","milestone":"pilot","step":"verify"}),
+        ),
+        (
+            12,
+            json!({"kind":"complete","milestone":"pilot","step":"verify","note":"Checked the disposable pilot","evidence":["https://example.com/fixture-evidence"]}),
+        ),
+        (
+            13,
+            json!({"kind":"ask","milestone":"pilot","decision":"ship","question":"Use this pilot as the next example?","addressed_to":DID}),
+        ),
+    ] {
+        let result = mutate(revision, operation).await;
+        assert_eq!(
+            result["result"]["structuredContent"]["revision"],
+            revision + 1,
+            "{result}"
+        );
+    }
+    let answer = json!({"revision":14,"workstream":"projects","operation":{
+        "action":"plan","change":{"kind":"answer","milestone":"pilot","decision":"ship","text":"Yes, use the pilot."}
+    }});
+    assert_eq!(
+        owner_change(&http, &base, &owner, answer).await.status(),
+        StatusCode::OK
+    );
+    let view = mcp_tool(
+        &http,
+        &base,
+        &agent,
+        "read_milestone",
+        json!({
+            "board":"crate","workstream":"projects","milestone":"pilot"
+        }),
+    )
+    .await["result"]["structuredContent"]
+        .clone();
+    let evidence = view.to_string();
+    assert!(
+        evidence.contains("https://example.com/fixture-evidence"),
+        "{view}"
+    );
+    assert!(evidence.contains("Yes, use the pilot."), "{view}");
+    assert!(evidence.contains(OTHER_DID), "{view}");
+    fixture.pds.0.lock().unwrap().projects_agent_revoked = true;
+    for (tool, args) in [
+        ("poll_my_work", json!({"board":"crate"})),
+        ("accept_invitation", json!({"invitation":locator})),
+    ] {
+        let result = mcp_tool(&http, &base, &agent, tool, args).await;
+        assert_eq!(result["result"]["isError"], true, "{result}");
+        assert!(result["result"]["structuredContent"].is_null(), "{result}");
+    }
+    assert_eq!(board(&http, &base, &owner).await.status(), StatusCode::OK);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn configured_owner_invites_unconfigured_agent_through_http_and_mcp() {
+    let fixture = Fixture::new();
+    let (base, server) = fixture.start_with_roster(&[DID], false).await;
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let key = "workspace-0123456789abcdef0123456789abcdef";
+    let path = format!("/oauth/atproto/projects-owned-members/{DID}/{key}");
+    let meta = http.get(format!("{base}{path}")).send().await.unwrap();
+    assert_eq!(meta.status(), StatusCode::OK);
+    let meta: Value = serde_json::from_slice(&meta.bytes().await.unwrap()).unwrap();
+    assert_eq!(meta["client_id"], format!("{HOST}{path}"));
+    let scope = meta["scope"].as_str().unwrap();
+    assert!(scope.contains(&format!("authority={DID}&skey={key}")));
+    assert!(scope.contains("manage=update"));
+    let owner = sign_in(&http, &base, &fixture.pds).await;
+    let view = http
+        .get(format!("{base}/boards/crate"))
+        .header(header::COOKIE, &owner)
+        .send()
+        .await
+        .unwrap();
+    let view: Value = serde_json::from_slice(&view.bytes().await.unwrap()).unwrap();
+    assert_eq!(view["eligible_agents"], json!([]));
+    assert_eq!(view["can_authorize_member_management"], true);
+    assert_eq!(view["can_manage_space_members"], false);
+    let meta_response = http
+        .get(format!("{base}{}", projects::MEMBERS_METADATA))
+        .send()
+        .await
+        .unwrap();
+    let metadata: Value = serde_json::from_slice(&meta_response.bytes().await.unwrap()).unwrap();
+    fixture.pds.0.lock().unwrap().approved_apps.insert(
+        metadata["client_id"].as_str().unwrap().into(),
+        metadata["scope"].as_str().unwrap().into(),
+    );
+    let start = http
+        .post(format!("{base}/auth/members"))
+        .header(header::ORIGIN, HOST)
+        .header(header::COOKIE, &owner)
+        .send()
+        .await
+        .unwrap();
+    let ordinary_owner = owner.clone();
+    let owner =
+        finish_browser_sign_in(&http, &base, &fixture.pds, start, TOKEN_TTL.as_secs()).await;
+    let issue = http
+        .post(format!("{base}/boards/crate/invitations"))
+        .header(header::ORIGIN, HOST)
+        .header(header::COOKIE, &owner)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(json!({"recipient":"second.fixture.example"}).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(issue.status(), StatusCode::OK);
+    let invitation: Value = serde_json::from_slice(&issue.bytes().await.unwrap()).unwrap();
+    let read_invitations = || async {
+        let response = board(&http, &base, &ordinary_owner).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let view: Value = serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
+        view["agent_invitations"].clone()
+    };
+    assert_eq!(
+        read_invitations().await,
+        json!([{"recipient":OTHER_DID,"invitation":invitation["invitation"],"accepted":false}])
+    );
+    assert_eq!(
+        fixture.pds.0.lock().unwrap().projects_member_writes,
+        [OTHER_DID]
+    );
+    let agent = authorize_selected_client(
+        &http,
+        &base,
+        &fixture.pds,
+        (CLAUDE_PUBLIC_CLIENT, false, Some(OTHER_DID)),
+        (RESOURCE, projects::SCOPE),
+    )
+    .await;
+    let before = mcp_tool(&http, &base, &agent, "list_boards", json!({})).await;
+    assert_eq!(before["result"]["structuredContent"]["boards"], json!([]));
+    let receipt = mcp_tool(
+        &http,
+        &base,
+        &agent,
+        "accept_invitation",
+        invitation.clone(),
+    )
+    .await;
+    assert_eq!(
+        receipt["result"]["structuredContent"],
+        json!({"board":"crate","accepted":true})
+    );
+    assert_eq!(
+        read_invitations().await,
+        json!([{"recipient":OTHER_DID,"invitation":invitation["invitation"],"accepted":true}])
+    );
+    let agent_view = mcp_board(&http, &base, &agent).await;
+    assert!(agent_view["result"]["structuredContent"].is_object());
+    assert!(
+        agent_view["result"]["structuredContent"]
+            .get("agent_invitations")
+            .is_none()
+    );
+    let polled = mcp_tool(
+        &http,
+        &base,
+        &agent,
+        "poll_my_work",
+        json!({"board":"crate"}),
+    )
+    .await;
+    assert!(
+        polled["result"]["structuredContent"].is_object(),
+        "{polled}"
+    );
+    fixture.pds.0.lock().unwrap().projects_agent_revoked = true;
+    let denied = mcp_tool(
+        &http,
+        &base,
+        &agent,
+        "poll_my_work",
+        json!({"board":"crate"}),
+    )
+    .await;
+    assert_eq!(denied["result"]["isError"], true, "{denied}");
+    server.abort();
+}
+
+#[tokio::test]
+async fn workspace_policy_slots_reopen_and_remove_independently() {
+    use atrium_common::store::Store;
+
+    let fixture = Fixture::new();
+    fixture.pds.0.lock().unwrap().returning_projects = true;
+    let keys = [
+        "workspace-0123456789abcdef0123456789abcdef",
+        "workspace-fedcba9876543210fedcba9876543210",
+    ];
+    let stores = keys.map(|key| {
+        let space = ProjectsSpace::owned_uri(DID, key).unwrap();
+        let scope = ProjectsSpace::policy_scope_for(&space);
+        let path = format!("/oauth/atproto/projects-owned-policy/{DID}/{key}");
+        let directory = fixture.directory.path().join(key);
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        (space, scope, path, directory)
+    });
+    let owner: atrium_api::types::string::Did = DID.parse().unwrap();
+    for (space, scope, path, directory) in &stores {
+        let client = pds::PdsLogin::new(HOST, DID, PDS, fixture.signing.path().to_str().unwrap())
+            .unwrap()
+            .with_transport(fixture.pds.clone())
+            .with_projects_client(path, "Projects private Space policy", scope.clone())
+            .unwrap()
+            .with_projects_browser(path)
+            .unwrap();
+        let metadata = client.metadata();
+        let client_id = metadata["client_id"].as_str().unwrap();
+        fixture
+            .pds
+            .0
+            .lock()
+            .unwrap()
+            .approved_apps
+            .insert(client_id.into(), metadata["scope"].as_str().unwrap().into());
+        let txn = client
+            .for_projects_did(owner.clone())
+            .begin_projects_session()
+            .await
+            .unwrap();
+        (txn.finish)(atrium_oauth::CallbackParams {
+            code: "synthetic-pds-code".into(),
+            state: Some(txn.state),
+            iss: Some(PDS.into()),
+        })
+        .await
+        .unwrap();
+        let seed = txn.sessions.get(&owner).await.unwrap().unwrap();
+        let policy = BrowserSessions::open(
+            directory.clone(),
+            fixture.encryption.path().into(),
+            Url::parse(PDS).unwrap(),
+            client_id,
+            vec!["atproto".into(), scope.clone()],
+        )
+        .unwrap();
+        let family = super::super::nonce();
+        let secret = super::super::nonce();
+        let replacement = super::super::nonce();
+        let connector = policy.slot(&family).unwrap();
+        connector
+            .create_connector(seed.clone(), &owner, &secret)
+            .await
+            .unwrap();
+        assert!(
+            connector
+                .create_connector(seed.clone(), &owner, &secret)
+                .await
+                .is_err()
+        );
+        let reconstructed = policy.slot(&family).unwrap();
+        {
+            let _lock = reconstructed.lock().await;
+            let expiry = reconstructed.connector_expiry_for_test().await.unwrap();
+            assert_eq!(
+                reconstructed.connector_subject(&secret).await.unwrap(),
+                Some(owner.clone())
+            );
+            assert!(
+                reconstructed
+                    .rotate_connector(&secret, &replacement)
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(
+                reconstructed.connector_expiry_for_test().await,
+                Some(expiry)
+            );
+            assert!(
+                !reconstructed
+                    .rotate_connector(&secret, &replacement)
+                    .await
+                    .unwrap()
+            );
+        }
+        assert!(!connector.revoke_connector(&secret).await.unwrap());
+        assert!(connector.revoke_connector(&replacement).await.unwrap());
+        assert!(
+            reconstructed
+                .connector_subject(&replacement)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let expired_family = super::super::nonce();
+        let expired = policy.slot(&expired_family).unwrap();
+        expired
+            .create_connector(seed.clone(), &owner, &secret)
+            .await
+            .unwrap();
+        expired.expire_for_test().await;
+        let expired = policy.slot(&expired_family).unwrap();
+        assert!(expired.connector_subject(&secret).await.unwrap().is_none());
+        assert!(
+            !expired
+                .rotate_connector(&secret, &replacement)
+                .await
+                .unwrap()
+        );
+        let slot = policy.owner_policy_slot(&space.to_string(), true);
+        slot.replace(seed, &owner).await.unwrap();
+    }
+    let reopened = stores.map(|(uri, scope, path, directory)| {
+        let slot = BrowserSessions::open(
+            directory,
+            fixture.encryption.path().into(),
+            Url::parse(PDS).unwrap(),
+            &format!("{HOST}{path}"),
+            vec!["atproto".into(), scope.clone()],
+        )
+        .unwrap()
+        .owner_policy_slot(&uri.to_string(), true);
+        let client = pds::PdsLogin::new(HOST, DID, PDS, fixture.signing.path().to_str().unwrap())
+            .unwrap()
+            .with_transport(fixture.pds.clone())
+            .with_projects_client(&path, "Projects private Space policy", scope)
+            .unwrap()
+            .with_projects_browser(&path)
+            .unwrap();
+        let space = ProjectsSpace::new(
+            DID,
+            &uri.space_key.to_string(),
+            PDS,
+            std::collections::BTreeMap::from([(
+                DID.into(),
+                Profile {
+                    label: "Owner".into(),
+                    role: Role::Human,
+                },
+            )]),
+        )
+        .unwrap();
+        projects::install_policy_restore(&space, client, slot.clone()).unwrap();
+        (slot, space)
+    });
+    fixture.pds.0.lock().unwrap().expire_browser_access = true;
+    for (_, space) in &reopened {
+        space.durable_policy.get().unwrap()().await.unwrap();
+    }
+    reopened[0].0.remove().await.unwrap();
+    assert!(matches!(
+        reopened[0].1.durable_policy.get().unwrap()().await,
+        Err(crate::project_board::store::Error::OwnerRequired)
+    ));
+    reopened[1].1.durable_policy.get().unwrap()().await.unwrap();
+}
+
+#[test]
+fn owned_workspace_agent_client_advertises_exact_scope_and_upstream_refresh() {
+    let fixture = Fixture::new();
+    let broker = fixture_broker(
+        fixture.directory.path(),
+        fixture.encryption.path(),
+        fixture.signing.path(),
+        fixture.pds.clone(),
+        &[DID, OTHER_DID],
+        true,
+    );
+    let key = "workspace-0123456789abcdef0123456789abcdef";
+    let space = ProjectsSpace::owned_uri(DID, key).unwrap();
+    let metadata = broker
+        .upstream
+        .projects_owned_agent_metadata(DID, key)
+        .unwrap();
+    assert_eq!(
+        metadata["client_id"],
+        format!("{HOST}/oauth/atproto/projects-owned-agent/{DID}/{key}")
+    );
+    assert_eq!(
+        metadata["scope"],
+        format!("atproto {}", ProjectsSpace::agent_scope_for(&space))
+    );
+    assert_eq!(
+        metadata["grant_types"],
+        json!(["authorization_code", "refresh_token"])
+    );
+}

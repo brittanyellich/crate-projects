@@ -1,0 +1,27 @@
+{
+  "id": "meal-planner",
+  "version": "0.1.0",
+  "spaceType": "social.crate.meal.household",
+  "policy": "memberspace",
+  "collections": {
+    "social.crate.meal.meal": {
+      "examples": [
+        {
+          "$type": "social.crate.meal.meal",
+          "date": "2027-01-12",
+          "name": "Tomato and bean soup"
+        }
+      ]
+    },
+    "social.crate.meal.grocery": {
+      "examples": [
+        {
+          "$type": "social.crate.meal.grocery",
+          "name": "Cannellini beans",
+          "quantity": "2 cans",
+          "checked": false
+        }
+      ]
+    }
+  }
+}

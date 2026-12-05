@@ -1,0 +1,301 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Period reviews · Planner</title>
+<style>
+:root{color-scheme:light dark;font:100% system-ui;--paper:light-dark(#fff,#25293c);--base:light-dark(#f3f4fb,#181a29);--ink:light-dark(#191b39,#eef0ff);--line:light-dark(#d7daf1,#4c5175)}
+body{margin:0;background:var(--base);color:var(--ink)}main{max-width:62rem;padding:1rem;margin:auto}nav{display:flex;gap:1rem}a{color:inherit}
+h1,h2{font-family:Georgia,serif}section,form.panel{background:var(--paper);border:1px solid var(--line);border-radius:1rem;padding:1.1rem;margin:1rem 0}
+label{display:block;margin:.6rem 0}button,input,select,textarea{font:inherit;padding:.52rem;border:1px solid var(--line);border-radius:.5rem;max-width:100%}
+button{cursor:pointer}button.primary{background:#4e52cf;color:#fff}textarea{display:block;box-sizing:border-box;width:100%;min-height:5rem}
+.columns{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.5fr);gap:1.2rem}[hidden]{display:none!important}li{margin:.45rem 0}
+@media(max-width:720px){.columns{display:block}}
+@font-face{font-family:Fraunces;src:url('/planner/assets/fraunces.woff2') format('woff2');font-weight:100 900;font-display:swap}
+@font-face{font-family:Jakarta;src:url('/planner/assets/plus-jakarta-sans.woff2') format('woff2');font-weight:200 800;font-display:swap}
+
+
+:root{font:16px/1.5 Jakarta,system-ui,sans-serif}
+main{max-width:1200px;padding:clamp(24px,5vw,48px) clamp(16px,4vw,32px) 56px;box-sizing:border-box}
+h1,h2,h3{font-family:Fraunces,Georgia,serif;line-height:1.15}
+h1{font-size:clamp(2.1rem,5vw,3.5rem);margin:0}
+section,form.panel,#picker{border-radius:24px;padding:clamp(18px,4vw,32px);box-shadow:0 10px 26px #1b1e3d0c}
+button{min-height:44px;border-radius:999px;padding:8px 16px;font-weight:650}
+button.primary,#picker button{background:linear-gradient(90deg,#4f5bd5,#6a5bd8);color:white;border-color:transparent}
+input,select,textarea{min-height:44px;border-radius:10px}
+:focus-visible{outline:3px solid #4f5bd5;outline-offset:3px}
+
+@media(min-width:800px){
+ html{font-size:15px}
+ main h1{font-size:clamp(2rem,4vw,3rem)}
+}
+@media(min-width:800px){
+ main{padding-top:32px}
+ main section,main #picker,main form.panel{padding:24px}
+}
+@media(min-width:800px){
+ #picker{display:flex;align-items:center;flex-wrap:wrap;gap:8px 12px}
+ #picker label{margin:0}
+ #picker input{min-height:44px}
+}
+html{scrollbar-gutter:stable}
+@media(min-width:800px){
+ body{font-size:14px}
+ main h1{font-size:clamp(1.85rem,3.6vw,2.65rem)}
+ main h2{font-size:1.45rem}
+}
+@media(min-width:800px){
+ main{padding-top:26px}
+ main section,main #picker,main form.panel{padding:19px}
+ main section h2{margin-block-start:0}
+ main textarea{min-height:3.5rem}
+}
+/* Keep the reflection prominent, with context beside it. */
+.review-heading,.review-title{display:flex;align-items:center;gap:1rem;flex-wrap:wrap}
+.review-heading{justify-content:space-between;margin-bottom:1.25rem}
+.review-title img{width:clamp(48px,8vw,84px);height:auto}
+.review-title p{margin:.25rem 0 0}
+#period-plan{padding:.55rem 1rem;border:1px solid var(--line);border-radius:999px}
+#picker{display:flex;flex-wrap:wrap;align-items:end;gap:.65rem 1rem}
+#picker label{margin:0}
+#picker label:has(input){display:grid;gap:.3rem}
+#review.columns{grid-template-columns:minmax(0,3fr) minmax(0,2fr);align-items:start}
+#reflect{grid-column:1;grid-row:1}
+#review>div{grid-column:2;grid-row:1;min-width:0}
+#reflect h2{margin-top:0}
+#reflect fieldset{border:1px solid var(--line);border-radius:12px;margin:0 0 1rem;padding:.75rem 1rem;min-width:0}
+#reflect textarea{min-height:5.5rem;margin-top:.35rem}
+#prompts label{margin-block:1rem}
+@media(max-width:720px){#review.columns{display:flex;flex-direction:column;align-items:stretch;gap:0}#reflect{order:-1}}
+</style>
+<link rel="icon" type="image/svg+xml" href="/planner/assets/logo.svg">
+<link rel="stylesheet" href="/planner/assets/header.css">
+<script src="/planner/assets/header.js" defer></script>
+</head>
+<body>
+<header class="planner-header"><nav aria-label="Planner"><a class="planner-brand" href="/home"><img src="/planner/assets/logo.svg" alt="">Planner</a><div class="planner-links"><a href="/home">Home</a><a href="/today">Today</a><a href="/review" aria-current="page">Review</a><a href="/plan">Plan</a><a data-seasonal-realign href="/realign">Realign</a></div><details class="planner-account"><summary aria-label="Account"><span class="planner-avatar" aria-hidden="true">P</span></summary><div class="planner-account-panel"><p>Signed in as <strong data-account-label>Demo account</strong></p><button type="button" data-connect-agent>Connect your agent</button><button type="button" data-sign-out>Sign out</button></div></details></nav></header><main>
+
+<div class="review-heading">
+<div class="review-title"><img src="/planner/assets/logo.svg" alt=""><div><h1>Reviews</h1><p>Look back on what worked and decide what to carry forward.</p></div></div>
+<a id="period-plan" hidden>Open the plan for this period</a>
+</div>
+<form id="picker" class="panel">
+<label>Planner token <input id="token" type="password" autocomplete="off" required></label>
+<label for="rhythm">Review</label><select id="rhythm"><option value="weekly-review">Weekly</option><option value="monthly-review" selected>Monthly</option><option value="quarterly-review">Quarterly</option><option value="annual-review">Annual</option></select>
+<label><span id="period-label">Month</span> <input id="period" required></label>
+<button class="primary">Open review</button>
+</form>
+<p id="status" role="status"></p>
+<div id="review" class="columns" hidden>
+<div>
+<section><h2>Look back</h2><ul id="evidence"></ul><h3>Goals</h3><ul id="goals"></ul><h3 id="letter-heading" hidden>Letter to yourself</h3><p id="letter"></p></section>
+<form id="compass-review" class="panel" hidden>
+<h2>Life Compass</h2><p>Score each area from 1 to 10 before comparing with the start of the year.</p>
+<div id="compass-scores"></div><button class="primary">Save Compass</button>
+<div id="compass-comparison" hidden><h3>Start of year and now</h3><div id="compass-wheel"></div><ul id="compass-changes"></ul></div>
+</form>
+<section><h2>Saved reviews</h2><ul id="saved"></ul></section>
+</div>
+<form id="reflect" class="panel">
+<h2>Reflect</h2>
+<fieldset id="wins"><legend>Wins to carry forward</legend><div id="prior-wins"></div>
+<label>Add a win <input id="new-win" maxlength="2048"></label></fieldset>
+<div id="prompts"></div>
+<button class="primary">Save review</button>
+</form>
+</div>
+</main>
+<script>
+for(const link of document.querySelectorAll('[data-seasonal-realign]')){
+ link.hidden=new Date().getMonth()<10;
+}
+const hostedPlanner=document.documentElement.hasAttribute("data-planner-hosted");
+const demoPlanner=document.documentElement.hasAttribute("data-planner-preview");
+const $=id=>document.getElementById(id);
+let openReview=null;
+const common=['What went well?','What worked?','What didn’t work?','What did you learn?','What will you adjust?'];
+const prompts={
+ 'monthly-review':common,
+ 'quarterly-review':['What are you proud of?','What surprised you?','What still matters?','What no longer fits?','How did your word show up this quarter?'],
+ 'annual-review':['Three words for the year','What were the highlights?','What was hard, and how did you get through it?','What did you learn?','How did you grow?','What are you grateful for?','What’s working?','What isn’t working?']
+};
+const evidenceFields={'monthly-review':'weeklyReflections','quarterly-review':'monthlyReflections','annual-review':'quarterlyReflections'};
+const today=new Date();
+function defaultPeriod(){
+ $('period-label').textContent=({'weekly-review':'Week','monthly-review':'Month','quarterly-review':'Quarter','annual-review':'Year'})[$('rhythm').value];
+ const rhythm=$('rhythm').value;
+ if(rhythm==='weekly-review'){
+  const date=new Date(Date.UTC(today.getFullYear(),today.getMonth(),today.getDate()));
+  date.setUTCDate(date.getUTCDate()+4-(date.getUTCDay()||7));
+  const year=date.getUTCFullYear();
+  const week=Math.ceil(((date-Date.UTC(year,0,1))/86400000+1)/7);
+  $('period').value=year+'-W'+String(week).padStart(2,'0');return;
+ }
+ const finished=rhythm==='monthly-review'?new Date(today.getFullYear(),today.getMonth(),0):
+   rhythm==='quarterly-review'?new Date(today.getFullYear(),Math.floor(today.getMonth()/3)*3,0):
+   new Date(today.getFullYear()-1,11,31);
+ const year=finished.getFullYear();
+ $('period').value=rhythm==='annual-review'?String(year):
+   rhythm==='quarterly-review'?year+'-Q'+(Math.floor(finished.getMonth()/3)+1):
+   year+'-'+String(finished.getMonth()+1).padStart(2,'0');
+}
+const requestedRhythm=new URLSearchParams(location.search).get('rhythm');
+if(requestedRhythm==='weekly-review'||Object.hasOwn(prompts,requestedRhythm))$('rhythm').value=requestedRhythm;
+defaultPeriod();
+$('rhythm').addEventListener('change',defaultPeriod);
+const element=(tag,text)=>{const node=document.createElement(tag);node.textContent=text;return node};
+const status=text=>{$('status').textContent=text};
+async function api(token,suffix='',body){
+ const response=await fetch('/planner/api/review'+suffix,{
+  method:body?'POST':'GET',headers:{...(hostedPlanner?{}:{Authorization:'Bearer '+token}),...(body?{'Content-Type':'application/json'}:{})},
+  body:body?JSON.stringify(body):undefined
+ });
+ const data=await response.json().catch(()=>({}));
+ if(!response.ok)throw Error(data.error||'Planner request failed.');
+ return data;
+}
+function saved(data){
+ $('saved').replaceChildren(...data.savedReviews.map(({value})=>element('li',[
+  ...(value.wins||[]).map(win=>'Win: '+win.text),
+  ...value.answers.map(answer=>answer.prompt+' '+answer.answer)
+ ].join(' · '))));
+}
+const areas={
+ personal:'Personal',recreation:'Fun',workLearning:'Work',relationships:'Family',
+ health:'Health',growth:'Growth',financial:'Financial',environment:'Space'
+};
+const decisions={
+ 'monthly-review':{done:'Done',carried:'Carry',released:'Release'},
+ 'quarterly-review':{onTrack:'On track',revised:'Revise',paused:'Pause',released:'Release'},
+ 'annual-review':{done:'Done',partlyDone:'Partly done',released:'Release',rolled:'Roll into next year'}
+};
+function outcomeRow(row,rhythm){
+ const goal=row.value, li=element('li',goal.title+' · '+goal.status);
+ const horizon=rhythm==='monthly-review'?'monthly':'annual';
+ if(goal.horizon!==horizon)return li;
+ const form=document.createElement('form'), label=element('label','Outcome for '+goal.title+' ');
+ const select=document.createElement('select'), apply=element('button','Save outcome');
+ for(const [value,caption] of Object.entries(decisions[rhythm]))select.add(new Option(caption,value));
+ const selected=goal.reviewOutcomes?.find(outcome=>outcome.period===$('period').value);
+ if(selected)select.value=selected.decision;
+ label.append(select);form.append(label,apply);li.append(form);
+ form.addEventListener('submit',async event=>{
+  event.preventDefault();
+  const {token,rhythm,period}=openReview;
+  apply.disabled=true;
+  try{
+   const value=await api(token,'/goal',{rhythm,period,key:row.rkey,previous:row.value,decision:select.value});
+   li.replaceWith(outcomeRow({rkey:row.rkey,value},rhythm));
+   status('Goal outcome saved.');
+  }catch(error){status(error.message)}finally{apply.disabled=false}
+ });
+ return li;
+}
+function comparison(data){
+ const list=$('compass-changes');
+ list.replaceChildren(...Object.entries(areas).map(([key,label])=>{
+  const current=data.current[key].score;
+  const opening=data.opening?.[key]?.score;
+  const delta=opening==null?'': ' · '+(current>=opening?'+':'')+(current-opening);
+  return element('li',label+': '+(opening==null?'':opening+' → ')+current+delta);
+ }));
+ const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');
+ svg.setAttribute('viewBox','0 0 220 220');
+ svg.setAttribute('width','220');svg.setAttribute('height','220');svg.setAttribute('aria-hidden','true');
+ const point=(i,value)=>{
+  const angle=Math.PI*i/4-Math.PI/2;
+  return [110+Math.cos(angle)*value*10,110+Math.sin(angle)*value*10].join(',');
+ };
+ const polygon=(values,stroke,fill)=>{
+  const shape=document.createElementNS(svg.namespaceURI,'polygon');
+  shape.setAttribute('points',values.map((value,i)=>point(i,value)).join(' '));
+  shape.setAttribute('stroke',stroke);shape.setAttribute('fill',fill);svg.append(shape);
+ };
+ for(const score of [2,4,6,8,10])polygon(Array(8).fill(score),'#8887','none');
+ if(data.opening)polygon(Object.keys(areas).map(key=>data.opening[key]?.score||0),'#9294aa','none');
+ polygon(Object.keys(areas).map(key=>data.current[key].score),'#6265dd','#6265dd38');
+ $('compass-wheel').replaceChildren(svg);$('compass-comparison').hidden=false;
+}
+$('compass-review').addEventListener('submit',async event=>{
+ event.preventDefault();
+ const {token,rhythm,period}=openReview, button=event.submitter;
+ const scores=Object.fromEntries([...$('compass-scores').querySelectorAll('input')]
+  .map(input=>[input.name,Number(input.value)]));
+ button.disabled=true;
+ try{comparison(await api(token,'/compass',{rhythm,period,scores}));status('Compass saved.')}
+ catch(error){status(error.message)}finally{button.disabled=false}
+});
+function render(data,rhythm){
+ const reflections=data[evidenceFields[rhythm]]||[];
+ $('evidence').replaceChildren(...reflections.map(reflection=>element('li',reflection.period+' · '+
+    reflection.answers.map(answer=>answer.answer).join(' · '))));
+ if(!reflections.length)$('evidence').append(element('li','No prior reviews for this period.'));
+ const goals=data.goals||data.annualGoals||[];
+ $('goals').replaceChildren(...goals.map(row=>outcomeRow(row,rhythm)));
+ if(!goals.length)$('goals').append(element('li','No goals recorded for this period.'));
+ $('letter-heading').hidden=!data.letter?.text;$('letter').textContent=data.letter?.text||'';
+ $('prior-wins').replaceChildren(...reflections.flatMap(reflection=>reflection.wins||[]).map(win=>{
+  const label=element('label',''), box=document.createElement('input');box.type='checkbox';
+  box.value=JSON.stringify(win);label.append(box,' '+win.text);return label;
+ }));
+ $('prompts').replaceChildren(...prompts[rhythm].map(prompt=>{
+  const label=element('label',prompt), field=document.createElement('textarea');
+  field.dataset.prompt=prompt;field.maxLength=2048;label.append(field);return label;
+ }));
+ $('compass-review').hidden=rhythm==='monthly-review';
+ $('compass-comparison').hidden=true;
+ $('compass-scores').replaceChildren(...Object.entries(areas).map(([key,name])=>{
+  const label=element('label',name+' '), input=document.createElement('input');
+  input.name=key;input.type='number';input.min=1;input.max=10;input.required=true;
+  label.append(input);return label;
+ }));
+ $('new-win').value='';
+ saved(data);
+}
+$('picker').addEventListener('submit',async event=>{
+ event.preventDefault();
+ if($('rhythm').value==='weekly-review'){
+  const period=$('period').value.trim();
+  if(!/^\d{4}-W(?:0[1-9]|[1-4]\d|5[0-3])$/.test(period))return status('Enter an ISO week, such as 2026-W49.');
+  location.href=hostedPlanner?'/weekly?week='+encodeURIComponent(period):'/realign?view=weekly&week='+encodeURIComponent(period)+'#weekly-review';
+  return;
+ }
+ const token=hostedPlanner?'workspace':$('token').value.trim()||openReview?.token;
+ if(!token)return status('Enter the Planner token.');
+ const rhythm=$('rhythm').value, period=$('period').value.trim();
+ const control=event.submitter;control.disabled=true;
+ try{
+  const suffix='/'+encodeURIComponent(rhythm)+'/'+encodeURIComponent(period);
+  const data=await api(token,suffix);
+  render(data,rhythm);openReview={token,rhythm,period,suffix};
+  const plan=$('period-plan');
+  const planRhythm={'monthly-review':'monthly-plan','quarterly-review':'quarterly-plan','annual-review':'annual-plan'}[rhythm];
+  plan.hidden=!planRhythm;
+  if(planRhythm)plan.href='/plan?'+new URLSearchParams({rhythm:planRhythm,period});
+  $('token').value='';$('token').required=false;$('review').hidden=false;
+  status('Opened '+period+'.');
+ }catch(error){status(error.message)}finally{control.disabled=false}
+});
+$('reflect').addEventListener('submit',async event=>{
+ event.preventDefault();
+ const control=event.submitter;control.disabled=true;
+ const {token,rhythm,period,suffix}=openReview;
+ status('Saving review…');
+ try{
+  const answers=[...$('prompts').querySelectorAll('textarea')].map(field=>({prompt:field.dataset.prompt,answer:field.value.trim()}));
+  const wins=[...$('prior-wins').querySelectorAll('input:checked')].map(box=>JSON.parse(box.value));
+  const win=$('new-win').value.trim();if(win)wins.push({text:win});
+  await api(token,'',{rhythm,period,answers,wins});
+  saved(await api(token,suffix));status('Saved to your Planner Space.');
+ }catch(error){status(error.message)}finally{control.disabled=false}
+});
+if(hostedPlanner||demoPlanner){
+ if(demoPlanner)document.getElementById('token').value='a'.repeat(64);
+ $('token').required=false;
+ $('token').closest('label').hidden=true;
+ $('picker').requestSubmit($('picker').querySelector('button'));
+}
+</script>
+</body>
+</html>

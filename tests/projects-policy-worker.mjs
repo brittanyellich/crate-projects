@@ -1,0 +1,285 @@
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import test from 'node:test';
+
+const source = await readFile(new URL('../deploy/projects/projects-worker.js', import.meta.url), 'utf8');
+const runtime = `
+  class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }
+  class WorkerEntrypoint { constructor(env) { this.env = env; } }
+`;
+const moduleSource = source.replace('import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";', runtime);
+const { ProjectsContainer, ProjectsPolicyStore, default: worker } =
+  await import('data:text/javascript;base64,' + Buffer.from(moduleSource).toString('base64'));
+const name = 'project.crate.social';
+const grantUrl = 'http://projects-policy-store.internal/grant';
+
+function context(records = new Map()) {
+  return {
+    storage: {
+      get: key => records.get(key),
+      put: (key, value) => records.set(key, value),
+      async transaction(run) { return await run(this); },
+    },
+  };
+}
+
+test('policy ciphertext survives object recreation and stays off public routes', async () => {
+  const ctx = context();
+  let object = new ProjectsContainer(ctx, {});
+  const env = { PROJECTS: { getByName: key => {
+    assert.equal(key, name);
+    return object;
+  } } };
+  const internal = new ProjectsPolicyStore(env);
+  const send = (method, body, type = 'application/octet-stream', version) => internal.fetch(
+    new Request(grantUrl, { method, body, headers: {
+      'content-type': type,
+      ...(version ? { 'if-match': version } : {}),
+    } }),
+  );
+
+  const empty = await send('GET');
+  assert.equal(empty.status, 404);
+  const initialVersion = empty.headers.get('etag');
+  const ciphertext = Uint8Array.of(1, 2, 3);
+  assert.equal((await send('PUT', ciphertext)).status, 428);
+  assert.equal((await send('PUT', ciphertext, 'application/octet-stream', initialVersion)).status, 204);
+  const version = (await send('GET')).headers.get('etag');
+  assert.equal((await send('PUT', ciphertext, 'application/json', version)).status, 415);
+  assert.equal((await send('PUT', new Uint8Array(65537), 'application/octet-stream', version)).status, 413);
+  assert.equal((await send('PUT', new Uint8Array(), 'application/octet-stream', version)).status, 400);
+
+  object = new ProjectsContainer(ctx, {});
+  const restored = await send('GET');
+  assert.equal(restored.headers.get('cache-control'), 'no-store');
+  assert.deepEqual(new Uint8Array(await restored.arrayBuffer()), ciphertext);
+  assert.equal((await worker.fetch(new Request(`https://${name}/grant`), env)).status, 404);
+
+  // Begin an old write before deletion, delaying its body until after removal.
+  let sendOldBody;
+  const delayed = internal.fetch(new Request(grantUrl, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/octet-stream', 'if-match': version },
+    body: new ReadableStream({
+      start(controller) {
+        sendOldBody = () => {
+          controller.enqueue(ciphertext);
+          controller.close();
+        };
+      },
+    }),
+    duplex: 'half',
+  }));
+  assert.equal((await send('DELETE', undefined, 'application/octet-stream', version)).status, 204);
+  object = new ProjectsContainer(ctx, {});
+  sendOldBody();
+  assert.equal((await delayed).status, 412);
+  const removed = await send('GET');
+  assert.equal(removed.status, 404);
+  assert.notEqual(removed.headers.get('etag'), version);
+  assert.notEqual(removed.headers.get('etag'), initialVersion);
+});
+
+test('container installs internal storage for any configured grant key', async () => {
+  const settings = Array.from({ length: 8 }, (_, flags) => [
+    Boolean(flags & 1), Boolean(flags & 2), Boolean(flags & 4),
+  ]);
+  for (const [policy, browser, connector] of settings) {
+    const ctx = context();
+    const env = Object.fromEntries([
+      'PROJECTS_SIGNING_JWK', 'PROJECTS_AUTHORITY_DID', 'PROJECTS_ROSTER',
+      'PROJECTS_PDS', 'PROJECTS_SPACE_KEY', 'PROJECTS_BIND',
+    ].map(key => [key, 'synthetic-fixture']));
+    if (policy) env.PROJECTS_POLICY_KEY_B64 = 'synthetic-policy-key';
+    if (browser) env.PROJECTS_BROWSER_KEY_B64 = 'synthetic-browser-key';
+    if (connector) env.PROJECTS_MCP_KEY_B64 = 'synthetic-connector-key';
+    if (policy || browser || connector) env.PROJECTS_ORIGIN = 'https://projects-rehearsal.example';
+
+    const calls = [];
+    const binding = {};
+    ctx.exports = { ProjectsPolicyStore: binding };
+    ctx.container = {
+      running: false,
+      images: { base: 'fixture-image' },
+      interceptOutboundHttp: async (host, handler) => {
+        assert.equal(host, 'projects-policy-store.internal');
+        assert.equal(handler, binding);
+        calls.push('intercept');
+      },
+      start: options => {
+        calls.push('start');
+        assert.equal(options.env.PROJECTS_POLICY_WORKER, policy ? '1' : undefined);
+        assert.equal(options.env.PROJECTS_POLICY_KEY_B64, env.PROJECTS_POLICY_KEY_B64);
+        assert.equal(options.env.PROJECTS_MCP_KEY_B64, env.PROJECTS_MCP_KEY_B64);
+        assert.equal(options.env.PROJECTS_BROWSER_WORKER, browser ? '1' : undefined);
+        assert.equal(options.env.PROJECTS_BROWSER_KEY_B64, env.PROJECTS_BROWSER_KEY_B64);
+        assert.equal(options.env.PROJECTS_RESOURCE, (policy || browser || connector) ? 'https://projects-rehearsal.example/mcp' : undefined);
+      },
+      setInactivityTimeout: async () => {},
+      getTcpPort: () => ({ fetch: async () => new Response(null, { status: 204 }) }),
+    };
+
+    await new ProjectsContainer(ctx, env).ready();
+    assert.deepEqual(calls, (policy || browser || connector) ? ['intercept', 'start'] : ['start']);
+  }
+});
+
+test('a rehearsal origin accepts its own routes and rejects the production host', async () => {
+  const rehearsalOrigin = 'https://projects-rehearsal.example';
+  const env = {
+    PROJECTS_ORIGIN: rehearsalOrigin,
+    PROJECTS: { getByName: () => ({
+      fetch: async () => new Response(null, { status: 204 }),
+    }) },
+  };
+  assert.equal((await worker.fetch(new Request(`${rehearsalOrigin}/healthz`), env)).status, 204);
+  assert.equal((await worker.fetch(new Request(`https://${name}/healthz`), env)).status, 404);
+});
+
+test('the Worker forwards the browser OAuth client metadata route', async () => {
+  const path = '/oauth/atproto/projects-browser-metadata.json';
+  const requests = [];
+  const env = {
+    PROJECTS: { getByName: () => ({
+      fetch: async request => {
+        requests.push(new URL(request.url).pathname);
+        return Response.json({ grant_types: ['authorization_code', 'refresh_token'] });
+      },
+    }) },
+  };
+  const response = await worker.fetch(new Request(`https://${name}${path}`), env);
+  assert.equal(response.status, 200);
+  assert.deepEqual(requests, [path]);
+});
+
+test('workspace policy grants survive reconstruction and removal is scoped', async () => {
+  const ctx = context();
+  let object = new ProjectsContainer(ctx, {});
+  const env = { PROJECTS: { getByName: () => object } };
+  let internal = new ProjectsPolicyStore(env);
+  const first = grantUrl + '/policy-' + 'a'.repeat(43);
+  const second = grantUrl + '/policy-' + 'b'.repeat(43);
+  const request = (url, method, version, body) => internal.fetch(new Request(url, {
+    method,
+    body,
+    headers: {
+      'content-type': 'application/octet-stream',
+      ...(version ? { 'if-match': version } : {}),
+    },
+  }));
+
+  for (const [url, body] of [[first, 'first grant'], [second, 'second grant']]) {
+    const empty = await request(url, 'GET');
+    assert.equal(empty.status, 404);
+    assert.equal((await request(url, 'PUT', empty.headers.get('etag'), body)).status, 204);
+  }
+
+  object = new ProjectsContainer(ctx, {});
+  internal = new ProjectsPolicyStore(env);
+  const restoredFirst = await request(first, 'GET');
+  const restoredSecond = await request(second, 'GET');
+  const firstVersion = restoredFirst.headers.get('etag');
+  const secondVersion = restoredSecond.headers.get('etag');
+  assert.equal(await restoredFirst.text(), 'first grant');
+  assert.equal(await restoredSecond.text(), 'second grant');
+  assert.notEqual(firstVersion, secondVersion);
+  assert.equal((await request(first, 'DELETE', secondVersion)).status, 412);
+  assert.equal((await request(first, 'DELETE', firstVersion)).status, 204);
+  assert.equal((await request(first, 'GET')).status, 404);
+  const neighbor = await request(second, 'GET');
+  assert.equal(neighbor.headers.get('etag'), secondVersion);
+  assert.equal(await neighbor.text(), 'second grant');
+  assert.equal((await request(grantUrl, 'GET')).status, 404);
+});
+
+test('browser sign-out preserves policy, connector, and neighboring browser sessions', async () => {
+  const ctx = context();
+  let object = new ProjectsContainer(ctx, {});
+  const env = { PROJECTS: { getByName: () => object } };
+  const internal = new ProjectsPolicyStore(env);
+  const session = suffix => new URL('/browser-session/' + suffix.repeat(43), grantUrl);
+  const connector = new URL('/connector-session/' + 'a'.repeat(43), grantUrl);
+  const request = (url, method, version, body) => internal.fetch(new Request(url, {
+    method,
+    body,
+    headers: {
+      'content-type': 'application/octet-stream',
+      ...(version ? { 'if-match': version } : {}),
+    },
+  }));
+  const disabled = await request(session('a'), 'GET');
+  assert.equal(disabled.status, 404);
+  assert.equal(disabled.headers.has('etag'), false);
+  env.PROJECTS_BROWSER_KEY_B64 = 'synthetic-browser-key';
+  env.PROJECTS_MCP_KEY_B64 = 'synthetic-connector-key';
+  for (const [url, ciphertext] of [
+    [grantUrl, 'policy ciphertext'],
+    [connector, 'connector ciphertext'],
+    [session('a'), 'first browser ciphertext'],
+    [session('b'), 'second browser ciphertext'],
+  ]) {
+    const empty = await request(url, 'GET');
+    assert.equal(empty.status, 404);
+    assert.equal((await request(url, 'PUT', empty.headers.get('etag'), ciphertext)).status, 204);
+  }
+
+  object = new ProjectsContainer(ctx, {});
+  const restored = await request(session('a'), 'GET');
+  const version = restored.headers.get('etag');
+  assert.equal(await restored.text(), 'first browser ciphertext');
+  assert.equal((await request(session('a'), 'DELETE', version)).status, 204);
+  assert.equal((await request(session('a'), 'PUT', version, 'stale ciphertext')).status, 412);
+  assert.equal((await request(session('a'), 'GET')).status, 404);
+  assert.equal(await (await request(session('b'), 'GET')).text(), 'second browser ciphertext');
+  assert.equal(await (await request(grantUrl, 'GET')).text(), 'policy ciphertext');
+  assert.equal(await (await request(connector, 'GET')).text(), 'connector ciphertext');
+  assert.equal((await worker.fetch(new Request(`https://${name}${session('a').pathname}`), env)).status, 404);
+});
+
+test('connector grants rotate and revoke independently across Worker reconstruction', async () => {
+  const ctx = context();
+  let object = new ProjectsContainer(ctx, {});
+  const env = { PROJECTS: { getByName: () => object } };
+  const first = new URL('/connector-session/' + 'a'.repeat(43), grantUrl);
+  const second = new URL('/connector-session/' + 'b'.repeat(43), grantUrl);
+  const browser = new URL('/browser-session/' + 'a'.repeat(43), grantUrl);
+  let internal = new ProjectsPolicyStore(env);
+  const request = (url, method, version, body) => internal.fetch(new Request(url, {
+    method,
+    body,
+    headers: {
+      'content-type': 'application/octet-stream',
+      ...(version ? { 'if-match': version } : {}),
+    },
+  }));
+  const disabled = await request(first, 'GET');
+  assert.equal(disabled.status, 404);
+  assert.equal(disabled.headers.has('etag'), false);
+  env.PROJECTS_MCP_KEY_B64 = 'synthetic-connector-key';
+  env.PROJECTS_BROWSER_KEY_B64 = 'synthetic-browser-key';
+  for (const [url, ciphertext] of [
+    [first, 'first encrypted grant'],
+    [second, 'other encrypted grant'],
+    [browser, 'browser ciphertext'],
+  ]) {
+    const empty = await request(url, 'GET');
+    assert.equal(empty.status, 404);
+    assert.equal((await request(url, 'PUT', empty.headers.get('etag'), ciphertext)).status, 204);
+  }
+
+  object = new ProjectsContainer(ctx, {});
+  internal = new ProjectsPolicyStore(env);
+  const original = await request(first, 'GET');
+  assert.equal(await original.text(), 'first encrypted grant');
+  const version = original.headers.get('etag');
+  assert.equal((await request(first, 'PUT', version, 'rotated encrypted grant')).status, 204);
+  assert.equal((await request(first, 'PUT', version, 'stale encrypted grant')).status, 412);
+  const rotated = await request(first, 'GET');
+  assert.equal(await rotated.text(), 'rotated encrypted grant');
+  assert.equal((await request(first, 'DELETE', rotated.headers.get('etag'))).status, 204);
+  assert.equal((await request(first, 'PUT', rotated.headers.get('etag'), 'late refresh')).status, 412);
+  assert.equal((await request(first, 'GET')).status, 404);
+  assert.equal(await (await request(second, 'GET')).text(), 'other encrypted grant');
+  assert.equal(await (await request(browser, 'GET')).text(), 'browser ciphertext');
+  assert.equal((await worker.fetch(new Request(`https://${name}${first.pathname}`), env)).status, 404);
+});

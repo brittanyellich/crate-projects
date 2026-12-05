@@ -1,0 +1,601 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Realign for 2027</title>
+<style>
+@font-face{font-family:Fraunces;src:url('/planner/assets/fraunces.woff2') format('woff2');font-weight:100 900;font-display:swap}
+@font-face{font-family:Jakarta;src:url('/planner/assets/plus-jakarta-sans.woff2') format('woff2');font-weight:200 800;font-display:swap}
+:root{color-scheme:light dark;--bg:light-dark(#f4f5fb,#17192a);--paper:light-dark(#fff,#23263b);--ink:light-dark(#1b1e3d,#eff0ff);--soft:light-dark(#5b6080,#bec4e2);--line:light-dark(#e6e8f4,#3b405e);--tab:#4f5bd5;--planner-accent:#4f5bd5;--planner-tint:light-dark(#e9ebff,#343766);--planner-gradient:linear-gradient(90deg,#4f5bd5,#6a5bd8)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Jakarta,system-ui,sans-serif;overflow-x:clip}
+h1,h2,h3{font-family:Fraunces,Georgia,serif,system-ui,sans-serif;font-weight:500;line-height:1.1;text-wrap:balance;margin:0}
+h1{font-size:clamp(30px,4vw,40px)}h2{font-size:clamp(26px,3.4vw,34px)}h3{font-size:19px}
+button{font:inherit;color:inherit;cursor:pointer}
+button:focus-visible,input:focus-visible,textarea:focus-visible,a:focus-visible{outline:2px solid var(--planner-accent);outline-offset:2px}
+:root{--planner-shell-width:1240px}
+.wrap{display:grid;grid-template-columns:330px minmax(0,1fr);max-width:1240px;margin:0 auto;min-height:100vh}
+aside{position:sticky;top:0;height:100vh;overflow:auto;padding:28px 22px;border-right:1px solid var(--line);background:var(--paper)}
+main{padding:clamp(24px,4vw,56px) max(5vw,18px) 80px;max-width:820px}
+.brand{font-family:Fraunces,Georgia,serif;font-size:22px;font-weight:500;margin-bottom:4px}
+.word{font-family:Caveat,cursive;font-size:30px;line-height:1;min-height:30px;color:var(--soft)}
+.wheel svg{width:100%;height:auto;display:block}
+.tabs{display:flex;flex-direction:column;gap:4px;margin-top:14px}
+.tab{display:flex;align-items:center;gap:10px;border:0;background:none;text-align:left;padding:9px 10px;border-radius:10px;min-height:44px;text-decoration:none;color:inherit}
+.tab i{width:12px;height:12px;border-radius:3px;flex:none}
+.tab span{flex:1}.tab small{color:var(--soft);font-size:13px}
+.tab[aria-current=true]{background:var(--planner-tint);box-shadow:inset 3px 0 0 var(--planner-accent)}
+.status{font-size:13px;color:var(--soft);margin-top:14px}
+.head{border-top:6px solid var(--planner-accent);padding-top:18px;margin-bottom:8px}
+.kicker{font-size:14px;color:var(--soft);margin-bottom:6px}
+.intro{color:var(--soft);max-width:62ch;margin:10px 0 26px}
+.f{margin:0 0 22px}
+.f label,.lbl{display:block;font-weight:700;margin-bottom:6px}
+.f .hint{font-size:14px;color:var(--soft);margin:-2px 0 8px}
+textarea,input[type=text]{width:100%;font:16px/1.5 inherit;font-family:inherit;color:var(--ink);background:var(--paper);border:1px solid var(--line);border-radius:10px;padding:10px 12px;resize:vertical}
+textarea{min-height:92px}
+.row3,.row5{display:grid;gap:8px;grid-template-columns:repeat(3,minmax(0,1fr))}
+.row5{grid-template-columns:repeat(5,minmax(0,1fr))}
+.scale{display:flex;gap:4px;flex-wrap:wrap}
+.scale button{width:40px;height:40px;border-radius:9px;border:1px solid var(--line);background:var(--paper)}
+.scale button[aria-pressed=true]{background:var(--c,var(--tab));border-color:transparent;color:#fff;font-weight:700}
+.ends{display:flex;justify-content:space-between;font-size:13px;color:var(--soft);max-width:440px;margin-top:4px}
+.nav{display:flex;justify-content:space-between;gap:12px;margin-top:36px;padding-top:20px;border-top:1px solid var(--line)}
+a.btn{color:inherit;text-decoration:none;display:inline-flex;align-items:center}.btn.go{color:#fff}
+.btn{border:1px solid var(--line);background:var(--paper);border-radius:999px;padding:10px 18px;min-height:44px}
+.btn.go{background:var(--planner-gradient);border-color:transparent;color:#fff;font-weight:700}
+.card{border:1px solid var(--line);border-radius:14px;padding:18px;margin:0 0 16px;background:var(--bg);border-left:6px solid var(--c)}
+.area{display:grid;gap:10px}
+.area-top{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.area-top h3{flex:1}
+.star{border:1px solid var(--line);background:var(--paper);border-radius:999px;padding:6px 12px;min-height:40px;font-size:14px}
+.star[aria-pressed=true]{background:var(--c);color:#fff;border-color:transparent}
+details summary{cursor:pointer;color:var(--soft);font-size:14px;min-height:32px}
+details ul{margin:6px 0 10px;padding-left:20px;color:var(--soft);font-size:15px}
+.goal{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:8px;align-items:center;margin-bottom:6px}
+.chip{border:0;border-radius:999px;padding:6px 10px;font-size:13px;font-weight:700;min-height:36px;min-width:86px;background:var(--paper);border:1px solid var(--line)}
+.chip.stretch{background:var(--c);color:#fff;border-color:transparent}
+.chip.progress{border-color:var(--c);color:var(--ink)}
+.x{border:0;background:none;color:var(--soft);font-size:22px;width:40px;height:40px;border-radius:8px}
+.tips{background:var(--paper);border-radius:14px;padding:16px 18px;margin-bottom:22px;font-size:15px}
+.tips ul{margin:6px 0 0;padding-left:20px}
+.rr{display:grid;grid-template-columns:repeat(5,minmax(0,1fr)) 40px;gap:6px;margin-bottom:6px;align-items:start}
+.rr.h{font-size:13px;color:var(--soft);font-weight:700}
+.rr textarea{min-height:64px;font-size:15px}
+.note{background:var(--paper);border-radius:14px;padding:18px 20px;margin:0 0 22px}
+.paths{display:grid;gap:10px;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));margin:18px 0 26px}
+.path{border:1px solid var(--line);border-radius:14px;padding:16px;text-align:left;background:var(--bg);min-height:44px}
+.path b{display:block;font-family:Fraunces,Georgia,serif;font-weight:500;font-size:18px;margin-bottom:4px}
+.path span{color:var(--soft);font-size:14px}
+.sum h3{margin:22px 0 8px}
+.sum p,.sum li{white-space:pre-wrap}
+.bigword{font-family:Caveat,cursive;font-size:clamp(48px,9vw,72px);line-height:1;margin:8px 0}
+.mwheel{display:none;max-width:440px;margin:0 auto 20px}
+.copyout{width:100%;min-height:200px;margin-top:12px;display:none}
+.mtabs{display:none}
+@media(max-width:900px){
+ .wrap{display:block}aside{display:none}
+ .mtabs{display:flex;gap:6px;overflow-x:auto;padding:10px max(5vw,14px);border-bottom:1px solid var(--line);position:sticky;top:0;background:var(--bg);z-index:2;scroll-snap-type:x proximity}
+ .mtabs .tab{flex:none;padding:8px 12px;border:1px solid var(--line);border-radius:999px;min-height:40px;scroll-snap-align:start}
+ .mtabs .tab[aria-current=true]{background:var(--planner-tint);color:var(--ink);border-color:var(--planner-accent);box-shadow:none}
+ .mtabs .tab small{display:none}
+ .mwheel{display:block}
+}
+@media(max-width:600px){.row5{grid-template-columns:minmax(0,1fr)}.row3{grid-template-columns:minmax(0,1fr)}
+ .rr{grid-template-columns:minmax(0,1fr) 40px}.rr.h{display:none}.rr textarea{grid-column:1}.rr .x{grid-column:2;grid-row:1}
+ .scale button{width:calc((100% - 36px)/10);min-width:28px}}
+@media(prefers-reduced-motion:no-preference){.wedge{transition:fill-opacity .25s}}
+
+.connection{max-width:1100px;margin:16px auto;padding:0 18px;display:flex;align-items:center;flex-wrap:wrap;gap:10px}
+.connection input[type=password]{width:min(100%,320px)}
+.connection label{font-weight:700}
+.connection .status{margin:0}
+.connection:not(:has(> :not([hidden], .status), > .status:not(:empty))){display:none}
+.weekly-review{max-width:720px;margin:20px auto;padding:0 18px}
+.weekly-review summary{cursor:pointer;font-weight:700}
+.weekly-review dd{white-space:pre-wrap;overflow-wrap:anywhere}
+[hidden]{display:none!important}
+.wrap{min-height:calc(100vh - 68px)}
+aside{border-radius:24px;margin-top:12px;border:1px solid var(--line)}
+main .note,main .path{background:var(--paper);border:1px solid var(--line);border-radius:24px}
+main .path{box-shadow:0 10px 26px #1b1e3d0c}
+.connection form{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+.connection input[type=password]{font:inherit;padding:10px;min-height:44px;border:1px solid var(--line);border-radius:10px}
+.connection button[type=submit]{background:linear-gradient(90deg,#4f5bd5,#6a5bd8);color:white;border-color:transparent}
+@font-face{font-family:Fraunces;src:url('/planner/assets/fraunces.woff2') format('woff2');font-weight:100 900;font-display:swap}
+@font-face{font-family:Jakarta;src:url('/planner/assets/plus-jakarta-sans.woff2') format('woff2');font-weight:200 800;font-display:swap}
+
+
+@media(min-width:800px){
+ html{font-size:15px}
+ main h1{font-size:clamp(2rem,4vw,3rem)}
+}
+html{scrollbar-gutter:stable}
+@media(min-width:800px){
+ body{font-size:14px}
+ main h1{font-size:clamp(1.85rem,3.6vw,2.65rem)}
+ main h2{font-size:1.45rem}
+}
+@media(min-width:901px){
+ .wrap{grid-template-columns:300px minmax(0,1fr)}
+ .wrap main{padding-top:12px}
+}
+</style>
+<link rel="icon" type="image/svg+xml" href="/planner/assets/logo.svg">
+<link rel="stylesheet" href="/planner/assets/header.css">
+<script src="/planner/assets/header.js" defer></script>
+</head>
+<body>
+<header class="planner-header"><nav aria-label="Planner"><a class="planner-brand" href="/home"><img src="/planner/assets/logo.svg" alt="">Planner</a><div class="planner-links"><a href="/home">Home</a><a href="/today">Today</a><a href="/review">Review</a><a href="/plan">Plan</a><a data-seasonal-realign href="/realign" aria-current="page">Realign</a></div><details class="planner-account"><summary aria-label="Account"><span class="planner-avatar" aria-hidden="true">P</span></summary><div class="planner-account-panel"><p>Signed in as <strong data-account-label>Demo account</strong></p><button type="button" data-connect-agent>Connect your agent</button><button type="button" data-sign-out>Sign out</button></div></details></nav></header>
+<div class="connection">
+  <form id="connect"><label for="token">Planner token</label>
+    <input id="token" type="password" autocomplete="off" required>
+    <button class="btn" type="submit">Connect</button>
+    <button class="btn" type="button" id="install">Install planner</button>
+  </form>
+  <button class="btn" type="button" id="retry" hidden>Retry save</button>
+  <div class="status" id="status" role="status" aria-live="polite"></div>
+</div>
+<details class="weekly-review" id="weekly-review" hidden>
+  <summary>Weekly review</summary>
+  <form id="weekly-form">
+    <div class="f"><label for="weekly-period">Week</label>
+      <input id="weekly-period" name="period" type="text" required
+        pattern="[0-9]{4}-W[0-9]{2}" placeholder="2027-W02" aria-describedby="week-format">
+      <div id="week-format" class="hint">Use the ISO week format, for example 2027-W02.</div>
+    </div>
+    <section id="weekly-evidence" aria-labelledby="weekly-evidence-heading" hidden>
+      <h2 id="weekly-evidence-heading">The week at a glance</h2>
+      <p id="weekly-counts"></p>
+      <ul id="weekly-days"></ul>
+      <fieldset><legend>Wins to carry forward</legend><div id="weekly-stars"></div></fieldset>
+    </section>
+    <div class="f"><label for="weekly-wins">What went well?</label><textarea id="weekly-wins" name="wins" maxlength="2048"></textarea></div>
+    <div class="f"><label for="weekly-worked">What worked?</label><textarea id="weekly-worked" name="worked" maxlength="2048"></textarea></div>
+    <div class="f"><label for="weekly-challenges">What did not work?</label><textarea id="weekly-challenges" name="challenges" maxlength="2048"></textarea></div>
+    <div class="f"><label for="weekly-lessons">What did you learn?</label><textarea id="weekly-lessons" name="lessons" maxlength="2048"></textarea></div>
+    <div class="f"><label for="weekly-adjustments">What will you adjust next week?</label><textarea id="weekly-adjustments" name="adjustments" maxlength="2048"></textarea></div>
+    <button class="btn go" type="submit">Save reflection</button>
+    <p id="weekly-status" role="status"></p>
+  </form>
+  <section aria-labelledby="saved-weekly-heading">
+    <h2 id="saved-weekly-heading">Saved reflections</h2>
+    <button class="btn" type="button" id="refresh-weekly">Refresh</button>
+    <p id="weekly-history-status" role="status"></p>
+    <div id="weekly-history"></div>
+  </section>
+</details>
+<nav class="mtabs" id="mtabs" aria-label="Sections"></nav>
+<div class="wrap">
+ <aside>
+  <div class="brand">Realign for 2027</div>
+  <div class="word" id="sideword"></div>
+  <div class="wheel" id="wheel"></div>
+  <nav class="tabs" id="tabs" aria-label="Sections"></nav>
+ </aside>
+ <main id="main"></main>
+</div>
+<script>
+for(const link of document.querySelectorAll('[data-seasonal-realign]')){
+ link.hidden=new Date().getMonth()<10;
+}
+const hostedPlanner=document.documentElement.hasAttribute("data-planner-hosted");
+const weeklyOnly=new URLSearchParams(location.search).get('view')==='weekly'||location.hash==='#weekly-review';
+if(!weeklyOnly&&new Date().getMonth()<10){
+ location.replace('/plan?rhythm=annual-plan');
+}
+if(weeklyOnly){
+ document.title='Weekly Review · Planner';
+ document.querySelector('.wrap').hidden=true;
+ document.getElementById('mtabs').hidden=true;
+ document.querySelector('[aria-current="page"]').removeAttribute('aria-current');
+ document.querySelector('.planner-links a[href="/review"]').setAttribute('aria-current','page');
+}
+const demoPlanner=document.documentElement.hasAttribute("data-planner-preview");
+{
+const AREAS=[
+ {k:'personal',n:'Personal',s:'Personal',c:'#DDB336',q:['Do I feel like myself on most days?','Is there something I\'m nurturing that is just mine?','How do I treat myself after a setback?']},
+ {k:'fun',n:'Fun + Recreation',s:'Fun',c:'#E68D68',q:['When did I last rest or play without feeling guilty?','Is there any unscheduled time left in my weeks?','Do I celebrate when things go well?']},
+ {k:'work',n:'Work + Learning',s:'Work',c:'#C45B5B',q:['Does my work use the things I\'m best at?','What does growth mean for me in this season?','Am I curious and learning, or coasting?']},
+ {k:'family',n:'Family + Relationships',s:'Family',c:'#746D89',q:['Where am I fully present, and where am I half there?','Are my boundaries holding?','Which relationships do I want to invest in more?']},
+ {k:'health',n:'Health + Wellness',s:'Health',c:'#506799',q:['Are sleep, food and movement supporting my energy?','Do I ask for what I need?','How resilient do I feel right now?']},
+ {k:'spirit',n:'Spiritual + Personal Growth',s:'Growth',c:'#6FA8AD',q:['What practices leave me feeling grounded?','Do my choices line up with what I value?','What am I grateful for lately?']},
+ {k:'money',n:'Financial',s:'Financial',c:'#9EB764',q:['How steady do I feel about money?','Do my systems reduce money stress or add to it?','Is there a plan for the next few years?']},
+ {k:'space',n:'Physical Environment',s:'Space',c:'#6F8384',q:['Do my spaces help me rest and focus?','What maintenance has been nagging at me?','Does home reflect this season of life?']}
+];
+const ALL_STEPS=[
+ {id:'start',n:'Start here',c:'#6F8384'},
+ {id:'check-in',n:'Check in',c:'#DDB336',t:'How are you, really?',i:'No grading and no right answers. If planning feels flat this year, that is worth noticing, so start with an honest pulse check.',f:[
+  ['checkin.word','One word for how 2026 felt','line'],
+  ['checkin.energy','Where is your energy right now?','scale','','Running on fumes','Buzzing'],
+  ['checkin.emo','Emotionally, I feel…','line'],['checkin.mental','Mentally, I feel…','line'],['checkin.phys','Physically, I feel…','line'],['checkin.spirit','Spiritually, I feel…','line'],
+  ['checkin.heavy','What\'s weighing on you?','text'],
+  ['checkin.lift','What\'s giving you a lift?','text'],
+  ['checkin.flat','If planning feels less exciting this year, what might be behind that?','text','Tired, busy, burned out on goals, already living the plan? Any of those is a fine answer.'],
+  ['checkin.feel','If 2027 could feel like one thing, what would it be?','line']]},
+ {id:'look-back',n:'Look back',c:'#E68D68',t:'2026, honestly',i:'Name what happened before deciding what comes next. Short answers are plenty.',f:[
+  ['look.words','Three words to describe 2026','three'],
+  ['look.felt','Three words for how you felt this year','three'],
+  ['look.wins','Wins, big and small','text','The tiny ones count.'],
+  ['look.highlights','Moments worth keeping','text'],
+  ['look.hard','The hard parts, and how you got through them','text'],
+  ['look.lessons','What did you learn about yourself?','text'],
+  ['look.growth','How have you grown? What are you proud of?','text'],
+  ['look.grateful','What are you grateful for?','text'],
+  ['look.working','What\'s working well right now?','text'],
+  ['look.notworking','What isn\'t working anymore?','text','Energy drains, obligations, goals that feel heavy.']]},
+ {id:'compass',n:'Life Compass',c:'#C45B5B',t:'Where are you now?',i:'Score each area from 1 to 10 for today, going with your first number. Then pick where you\'d like it to be by the end of 2027, and star up to three areas that need the most care.'},
+ {id:'release',n:'Release',c:'#746D89',t:'Set it down',i:'Some of what you\'re carrying was never yours. Old goals, other people\'s expectations, scripts about what a good year looks like.',f:[
+  ['release.goals','Goals or habits you\'re ready to retire, even ones that used to work','text'],
+  ['release.expect','Expectations you\'re carrying that don\'t belong to you','text'],
+  ['release.stories','Stories about yourself that stopped being true','text'],
+  ['release.prove','If you didn\'t have to prove anything to anyone, what would you stop doing?','text'],
+  ['release.permission','A permission note to yourself','text','Write it the way you\'d write to a friend who was starting over.']]},
+ {id:'sparks',n:'Follow the spark',c:'#506799',t:'Where is your energy pulling?',i:'Skip the "shoulds" for a minute. Curiosity is a decent compass when excitement is low.',f:[
+  ['spark.curious','What are you curious about or craving lately, even if it feels random?','text'],
+  ['spark.ignored','Sparks you keep ignoring because they don\'t seem productive','text'],
+  ['spark.play','If you let yourself play, what would you try first?','text'],
+  ['spark.excited','Anything about 2027 you\'re looking forward to, even a little?','text']]},
+ {id:'intentions',n:'Intentions',c:'#6FA8AD',t:'Set the tone for 2027',i:'Intentions come before goals. They\'re what you check new commitments against all year.',f:[
+  ['intent.feel','Three words for how you want 2027 to feel','three'],
+  ['intent.more','What could you use more of?','text'],['intent.less','What could you use less of?','text'],
+  ['intent.traits','Qualities you want to grow this year','line'],
+  ['intent.habits','Three habits you want to build','three'],
+  ['intent.yes','In 2027 I\'m saying yes to…','text'],['intent.no','In 2027 I\'m saying no to…','text'],
+  ['intent.needs','Personal needs I\'ll protect','text'],
+  ['intent.grace','I\'ll give myself grace for…','line'],['intent.letgo','I\'ll let go of…','line'],['intent.embrace','I\'ll embrace…','line'],
+  ['intent.values','My top five values going into 2027','five'],
+  ['intent.words','Word ideas','line','Brainstorm a handful from your answers above, then pick the one that holds them all.'],
+  ['intent.word','My word for 2027','line'],
+  ['intent.meaning','What the word means to me','text']]},
+ {id:'goals',n:'Goals',c:'#9EB764',t:'Goals for each area',i:'Start with your starred areas. Leave an area empty if it\'s fine as it is. Tap a goal\'s label to switch it between Stretch, Progress and Maintain.'},
+ {id:'rhythms',n:'Rhythms',c:'#DDB336',t:'Rhythms that hold it up',i:'Goals live or die in your week. Start small and fit it to the life you actually have.',f:[
+  ['rhythm.grounded','Routines that usually help you feel grounded or energized','text'],
+  ['rhythm.energy','When in the day do you have the most energy?','line','Emotionally, mentally, physically, or all three.'],
+  ['rhythm.over','Where do you tend to overextend?','text'],
+  ['rhythm.bounds','Boundaries that would protect your priorities','text'],
+  ['rhythm.noburn','What would supporting yourself without burning out look like?','text']]},
+ {id:'letter',n:'Letter',c:'#E68D68',t:'A letter for 2027',i:'Remind yourself what you\'re working toward and why. Be kind.',f:[
+  ['letter.letter','Dear me,','text'],
+  ['letter.affirm','Lines to come back to on hard days','text','Some starters: "I can begin again as many times as I need." "Small steps still move me." "Showing up imperfectly still counts."']]},
+ {id:'summary',n:'My 2027',c:'#6F8384',t:'Your 2027 at a glance'}
+];
+let STEPS=ALL_STEPS;
+let S={}, token='', revision=null, saving=false, dirty=false, tm=null, saveDue=0;
+const SAVE_DELAY=650;
+const goalKind=kind=>['stretch','progress','maintain'].includes(kind)?kind:'progress';
+const $=s=>document.querySelector(s);
+const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const get=p=>p.split('.').reduce((o,k)=>o==null?undefined:o[k],S);
+const set=(p,v)=>{const ks=p.split('.');let o=S;ks.slice(0,-1).forEach(k=>{if(typeof o[k]!=='object'||!o[k])o[k]={};o=o[k]});o[ks.at(-1)]=v};
+const A=k=>{S.compass=S.compass||{};S.compass[k]=S.compass[k]||{};return S.compass[k]};
+const G=k=>{S.goals=S.goals||{};S.goals[k]=S.goals[k]||{items:[]};S.goals[k].items=S.goals[k].items||[];return S.goals[k]};
+const filled=v=>v!=null&&String(v).trim()!=='';
+function status(message){$('#status').textContent=message}
+async function api(path='', method='GET', body){
+ const response=await fetch('/realign/api'+path,{method,headers:{...(hostedPlanner?{}:{Authorization:'Bearer '+token}),...(body===undefined?{}:{'Content-Type':'application/json'})},body:body===undefined?undefined:JSON.stringify(body)});
+ const data=await response.json().catch(()=>({}));
+ if(!response.ok)throw Error(data.error||'Planner request failed ('+response.status+')');
+ return data;
+}
+function scheduleSave(){
+ clearTimeout(tm);
+ tm=setTimeout(flush,Math.max(0,saveDue-performance.now()));
+}
+function save(){
+ S.resumeStep=cur().id;S.updatedAt=Date.now();dirty=true;
+ saveDue=performance.now()+SAVE_DELAY;
+ status('Unsaved changes');
+ if(!saving)scheduleSave();
+}
+async function flush(){
+ if(!token||!dirty||saving)return;
+ clearTimeout(tm);
+ saving=true;dirty=false;status('Saving…');$('#retry').hidden=true;
+ try{
+  const result=await api('','PUT',{state:S,revision});revision=result.revision;
+  status(dirty?'Unsaved changes':'Saved to your planner Space');
+ }catch(e){
+  dirty=true;$('#retry').hidden=false;status(e.message+' · Draft still available in this tab');return;
+ }finally{saving=false}
+ if(dirty)scheduleSave();
+}
+function useDraft(result){
+  S=result.state;revision=result.revision;
+  const reviewed=S.skipLookBack===true||(revision===null&&result.skipLookBack===true);
+  if(reviewed){
+   S.skipLookBack=true;
+   STEPS=ALL_STEPS.filter(step=>step.id!=='look-back');
+   if(!location.hash&&revision===null)history.replaceState(null,'','#check-in');
+  }else{
+   STEPS=ALL_STEPS;
+  }
+}
+async function connect(install=false){
+ const supplied=hostedPlanner?'workspace':$('#token').value.trim();
+ if(!supplied)return status('Enter your planner token first');
+ token=supplied;
+ try{
+  if(install)await api('/install','POST');
+  const result=await api();
+  useDraft(result);
+  $('#token').value='';$('#connect').hidden=true;
+  $('#weekly-review').hidden=!weeklyOnly;
+  if(weeklyOnly){$('#weekly-review').open=true;loadWeeklyReviews();}
+  else if($('#weekly-review').open)loadWeeklyReviews();
+  $('#main').inert=false;
+  render();status(result.reviewHistoryUnavailable?'Annual review history could not be checked.':'');
+ }catch(e){token='';status(e.message)}
+}
+const weeklyForm=$('#weekly-form');
+const today=new Date();
+const weekDate=new Date(Date.UTC(today.getFullYear(),today.getMonth(),today.getDate()));
+weekDate.setUTCDate(weekDate.getUTCDate()+4-(weekDate.getUTCDay()||7));
+const weekYear=weekDate.getUTCFullYear();
+const weekNumber=Math.ceil((1+(weekDate-Date.UTC(weekYear,0,1))/86400000)/7);
+const requestedWeek=new URLSearchParams(location.search).get('week');
+$('#weekly-period').value=/^\d{4}-W\d{2}$/.test(requestedWeek||'')?requestedWeek:weekYear+'-W'+String(weekNumber).padStart(2,'0');
+let weeklyLoad=0;
+let weeklyEvidence=null;
+function showWeeklyEvidence(period,data){
+ const tasks=data.tasks.map(row=>row.value);
+ const done=tasks.filter(task=>task.status==='done');
+ const open=tasks.filter(task=>task.status!=='done'&&task.status!=='dropped');
+ const carried=open.filter(task=>(task.carryCount||0)>2);
+ const rows=data.days.map(row=>row.value);
+ const stats={tasksDone:done.length,tasksOpen:open.length,tasksCarried:carried.length};
+ const logs=data.routineLogs||[];
+ if(logs.length)stats.routinesKept=new Set(logs.filter(row=>row.value.completed)
+   .map(row=>row.value.day+'/'+row.value.routine)).size;
+ const previous=new Set([...$('#weekly-stars').querySelectorAll('input:checked')].map(box=>box.value));
+ $('#weekly-counts').textContent=done.length+' done · '+open.length+' open · '+carried.length+' carried more than twice'+(stats.routinesKept==null?'':' · '+stats.routinesKept+' routines kept');
+ $('#weekly-days').replaceChildren(...rows.filter(day=>day.energy||day.wrapNote).map(day=>{
+  const li=document.createElement('li');
+  li.textContent=day.date+(day.energy?' · Energy '+day.energy:'')+(day.wrapNote?' · '+day.wrapNote:'');
+  return li;
+ }));
+ for(const row of data.triageEvidence||[]){
+  for(const event of row.events){
+   const li=document.createElement('li');
+   li.textContent=event.date+' · '+row.title+' · '+{carry:'Carried',date:'Scheduled',someday:'Someday',dropped:'Dropped',waiting:'Waiting'}[event.action];
+   $('#weekly-days').append(li);
+  }
+ }
+ $('#weekly-stars').replaceChildren(...data.tasks.filter(row=>row.value.status==='done'&&row.value.win).map(row=>{
+  const label=document.createElement('label'),box=document.createElement('input');
+  box.type='checkbox';box.value=JSON.stringify({text:row.value.title,source:row.rkey});
+  box.checked=weeklyEvidence?.period===period?previous.has(box.value):true;
+  label.append(box,' '+row.value.title);return label;
+ }));
+ $('#weekly-evidence').hidden=!rows.length&&!tasks.length&&!data.triageEvidence?.length;
+ weeklyEvidence={period,stats};
+}
+async function loadWeeklyReviews(){
+ const request=++weeklyLoad;
+ const period=$('#weekly-period');
+ const list=$('#weekly-history');
+ const message=$('#weekly-history-status');
+ list.replaceChildren();
+ if(!period.validity.valid){
+  message.textContent='Choose a week to see its saved reflections.';
+  return;
+ }
+ message.textContent='Loading reflections…';
+ const selected=period.value;
+ fetch('/planner/api/daily/'+encodeURIComponent(selected),{headers:hostedPlanner?{}:{Authorization:'Bearer '+token}})
+  .then(response=>response.ok?response.json():null)
+  .then(data=>{if(data&&request===weeklyLoad)showWeeklyEvidence(selected,data)})
+  .catch(()=>{});
+ try{
+  const result=await api('/weekly-review/'+encodeURIComponent(period.value));
+  if(request!==weeklyLoad)return;
+  message.textContent=result.reflections.length?'':'No saved reflections for this week.';
+  for(const answers of result.reflections){
+   const reflection=document.createElement('dl');
+   for(const {prompt, answer} of answers){
+    const term=document.createElement('dt');
+    const detail=document.createElement('dd');
+    term.textContent=prompt;
+    detail.textContent=answer;
+    reflection.append(term,detail);
+   }
+   list.append(reflection);
+  }
+ }catch(error){
+  if(request===weeklyLoad)message.textContent=error.message;
+ }
+}
+$('#weekly-review').addEventListener('toggle',()=>{
+ if(token&&$('#weekly-review').open)loadWeeklyReviews();
+});
+$('#weekly-period').addEventListener('input',()=>{
+ weeklyLoad++;weeklyEvidence=null;$('#weekly-evidence').hidden=true;
+ $('#weekly-history').replaceChildren();
+ $('#weekly-history-status').textContent='';
+});
+$('#weekly-period').addEventListener('change',loadWeeklyReviews);
+$('#refresh-weekly').addEventListener('click',loadWeeklyReviews);
+let weeklyDirty=false;
+weeklyForm.addEventListener('input',()=>{
+ weeklyDirty=true;
+ $('#weekly-status').textContent='Unsaved reflection';
+});
+weeklyForm.addEventListener('submit',async event=>{
+ event.preventDefault();
+ const controls=Array.from(weeklyForm.elements);
+ const review=Object.fromEntries(new FormData(weeklyForm));
+ if(weeklyEvidence?.period===review.period&&!$('#weekly-evidence').hidden){
+  review.snapshot_stats=weeklyEvidence.stats;
+  review.selected_wins=[...$('#weekly-stars').querySelectorAll('input:checked')].map(box=>JSON.parse(box.value));
+ }
+ controls.forEach(control=>control.disabled=true);
+ weeklyDirty=true;
+ $('#weekly-status').textContent='Saving reflection…';
+ try{
+  await api('/weekly-review','POST',review);
+  weeklyDirty=false;
+  $('#weekly-status').textContent='Reflection saved to your planner Space. Your agent can read it there.';
+  void loadWeeklyReviews();
+ }catch(error){
+  $('#weekly-status').textContent=error.message;
+ }finally{
+  controls.forEach(control=>control.disabled=false);
+ }
+});
+$('#connect').addEventListener('submit',e=>{e.preventDefault();connect()});
+$('#install').addEventListener('click',()=>connect(true));
+$('#retry').addEventListener('click',flush);
+addEventListener('beforeunload',e=>{if(dirty||saving||weeklyDirty){e.preventDefault();e.returnValue=''}});
+const compassScore=value=>Number.isInteger(value)&&value>=1&&value<=10?value:null;
+function prog(st){
+ if(st.f){const n=st.f.filter(f=>{const v=get(f[0]);return f[2]==='three'||f[2]==='five'?v&&Object.values(v).some(filled):filled(v)}).length;return [n,st.f.length]}
+ if(st.id==='compass')return [AREAS.filter(a=>compassScore(S.compass?.[a.k]?.now)).length,8];
+ if(st.id==='goals')return [AREAS.filter(a=>(S.goals?.[a.k]?.items||[]).length).length,8];
+ return null}
+function wheel(){
+ const cx=240,cy=200,r0=22,R=128;let g='';
+ AREAS.forEach((a,i)=>{const now=compassScore(S.compass?.[a.k]?.now)??0,goal=compassScore(S.compass?.[a.k]?.goal),star=(S.focus||[]).includes(a.k);
+  const a0=(-90+i*45)*Math.PI/180,a1=(-90+(i+1)*45)*Math.PI/180;
+  for(let l=1;l<=10;l++){const ri=r0+(R-r0)*(l-1)/10,ro=r0+(R-r0)*l/10;
+   const p=(r,t)=>`${(cx+r*Math.cos(t)).toFixed(1)} ${(cy+r*Math.sin(t)).toFixed(1)}`;
+   g+=`<path class="wedge" data-a="${a.k}" data-l="${l}" d="M${p(ri,a0)}L${p(ro,a0)}A${ro} ${ro} 0 0 1 ${p(ro,a1)}L${p(ri,a1)}A${ri} ${ri} 0 0 0 ${p(ri,a0)}Z" fill="${a.c}" fill-opacity="${l<=now?(.55+.045*l).toFixed(2):'.09'}" stroke="var(--bg)" stroke-width="1.2" style="cursor:pointer"><title>${esc(a.n)}: ${l}</title></path>`}
+  const m=(a0+a1)/2;
+  if(goal){const rg=r0+(R-r0)*(goal-.5)/10;g+=`<circle cx="${(cx+rg*Math.cos(m)).toFixed(1)}" cy="${(cy+rg*Math.sin(m)).toFixed(1)}" r="5" fill="var(--bg)" stroke="var(--ink)" stroke-width="2" pointer-events="none"/>`}
+  const lr=R+14,x=cx+lr*Math.cos(m),y=cy+lr*Math.sin(m)+4,anc=Math.cos(m)>.1?'start':Math.cos(m)<-.1?'end':'middle';
+  g+=`<text x="${x.toFixed(1)}" y="${y.toFixed(1)}" text-anchor="${anc}" font-size="14" font-family=Jakarta fill="var(--ink)" font-weight="${star?700:400}">${star?'★ ':''}${esc(a.s)}${now?' '+now:''}</text>`});
+ return `<svg viewBox="30 45 420 315" role="img" aria-label="Life Compass wheel. Tap a ring to set today's score; outlined dots mark your end-of-2027 targets.">${g}</svg>`}
+function bindWheel(el){el.onclick=e=>{const w=e.target.closest('.wedge');if(!w)return;A(w.dataset.a).now=+w.dataset.l;save();refresh();if(cur().id==='compass')render()}}
+function side(){
+ $('#wheel').innerHTML=wheel();bindWheel($('#wheel'));
+ const w=S.intent?.word;$('#sideword').textContent=filled(w)?w:'';
+ const id=cur().id;
+ $('#tabs').innerHTML=STEPS.map(s=>{const p=prog(s);return `<a class="tab" href="#${s.id}" style="--c:${s.c}" aria-current="${s.id===id}"><i style="background:${s.c}"></i><span>${s.n}</span>${p?`<small>${p[0]}/${p[1]}</small>`:''}</a>`}).join('');
+ $('#mtabs').innerHTML=STEPS.map(s=>`<a class="tab" href="#${s.id}" style="--c:${s.c}" aria-current="${s.id===id}"><span>${s.n}</span></a>`).join('');
+ const tabs=$('#mtabs'),active=tabs.querySelector('[aria-current=true]');
+ if(active&&tabs.clientWidth)tabs.scrollLeft+=active.getBoundingClientRect().left-tabs.getBoundingClientRect().left;}
+function refresh(){side();const mw=$('#mwheel');if(mw){mw.innerHTML=wheel();bindWheel(mw)}}
+const cur=()=>STEPS.find(s=>s.id===location.hash.slice(1))||STEPS[0];
+function field([k,l,t,h,lo,hi]){
+ const H=h?`<div class="hint">${esc(h)}</div>`:'';const v=get(k);
+ if(t==='line')return `<div class="f"><label for="${k}">${esc(l)}</label>${H}<input type="text" id="${k}" data-k="${k}" value="${esc(v)}"></div>`;
+ if(t==='text')return `<div class="f"><label for="${k}">${esc(l)}</label>${H}<textarea id="${k}" data-k="${k}">${esc(v)}</textarea></div>`;
+ if(t==='three'||t==='five'){const n=t==='three'?3:5;return `<div class="f"><span class="lbl">${esc(l)}</span>${H}<div class="row${n}">${Array.from({length:n},(_,i)=>`<input type="text" aria-label="${esc(l)} ${i+1}" data-k="${k}.${i}" value="${esc(v?.[i])}" placeholder="${i+1}.">`).join('')}</div></div>`}
+ if(t==='scale')return `<div class="f"><span class="lbl">${esc(l)}</span><div class="scale" data-scale="${k}">${Array.from({length:10},(_,i)=>`<button type="button" data-v="${i+1}" aria-pressed="${v==i+1}">${i+1}</button>`).join('')}</div><div class="ends"><span>${esc(lo)}</span><span>${esc(hi)}</span></div></div>`}
+function sc(path,val,c){const score=compassScore(val);return `<div class="scale" data-scale="${path}" style="--c:${c}">${Array.from({length:10},(_,i)=>`<button type="button" data-v="${i+1}" aria-pressed="${score===i+1}">${i+1}</button>`).join('')}</div>`}
+function compass(){
+ const f=S.focus||[];
+ return `<div class="mwheel" id="mwheel"></div>`+AREAS.map(a=>{const d=S.compass?.[a.k]||{},on=f.includes(a.k);return `<div class="card area" style="--c:${a.c}">
+ <div class="area-top"><h3>${esc(a.n)}</h3><button type="button" class="star" data-star="${a.k}" aria-pressed="${on}">${on?'★ Needs care':'☆ Star'}</button></div>
+ <div><span class="lbl">Today</span>${sc('compass.'+a.k+'.now',d.now,a.c)}</div>
+ <div><span class="lbl">End of 2027</span>${sc('compass.'+a.k+'.goal',d.goal,a.c)}</div>
+ <details><summary>Questions to consider</summary><ul>${a.q.map(q=>`<li>${esc(q)}</li>`).join('')}</ul></details>
+ <textarea aria-label="${esc(a.n)} notes" data-k="compass.${a.k}.note" placeholder="What would it take to reach your end-of-year number? What would it feel like?" style="min-height:70px">${esc(d.note)}</textarea></div>`}).join('')
+ +field(['compassq.surprise','Which score surprised you, and why?','text'])
+ +field(['compassq.tenpct','What would 10% more attention to one starred area look like?','text'])}
+function goals(){
+ const st=AREAS.reduce((n,a)=>n+(S.goals?.[a.k]?.items||[]).filter(g=>g.type==='stretch').length,0);
+ const order=[...AREAS].sort((x,y)=>((S.focus||[]).includes(y.k))-((S.focus||[]).includes(x.k)));
+ return `<div class="tips"><b>Before you commit to a goal</b><ul><li>Does it fit your intentions${filled(S.intent?.word)?` and your word, <em>${esc(S.intent.word)}</em>`:''}?</li><li>Did you choose it, or did someone else?</li><li>Can you picture yourself finishing it, in the time you actually have?</li><li>Keep it short, phrase it as something to do (not avoid), and make it measurable.</li></ul>
+ <p style="margin:10px 0 0"><b>Stretch</b> is a thrilling reach (one to three for the whole year; you have ${st}${st>3?', which is a lot':''}). <b>Progress</b> moves an area toward your end-of-year number. <b>Maintain</b> keeps what already works.</p></div>`
+ +order.map(a=>{const g=S.goals?.[a.k]||{},items=g.items||[],d=S.compass?.[a.k],now=compassScore(d?.now),goal=compassScore(d?.goal),on=(S.focus||[]).includes(a.k);
+ return `<div class="card area" style="--c:${a.c}" data-area="${a.k}"><div class="area-top"><h3>${on?'★ ':''}${esc(a.n)}</h3><small style="color:var(--soft)">${now?`Today ${now}`:''}${goal?` → goal ${goal}`:''}</small></div>
+ <input type="text" aria-label="${esc(a.n)} focus" data-k="goals.${a.k}.focus" value="${esc(g.focus)}" placeholder="Focus or mantra for this area">
+ <div>${items.map((it,i)=>`<div class="goal"><button type="button" class="chip ${goalKind(it.type)}" data-type="${a.k}.${i}">${{stretch:'Stretch',progress:'Progress',maintain:'Maintain'}[goalKind(it.type)]}</button><input type="text" aria-label="Goal" data-goal="${a.k}.${i}" value="${esc(it.t)}"><button type="button" class="x" data-del="${a.k}.${i}" aria-label="Remove goal">×</button></div>`).join('')}
+ <input type="text" data-add="${a.k}" placeholder="Add a goal and press Enter" aria-label="Add a goal for ${esc(a.n)}"></div>
+ <textarea aria-label="Why these goals matter" data-k="goals.${a.k}.why" placeholder="How will life be different? Why does this matter to you?" style="min-height:64px">${esc(g.why)}</textarea></div>`}).join('')}
+function reviewCadence(){
+ const cadence=S.reviewCadence||{};
+ const choices=(items,chosen)=>items.map(([key,label])=>`<option value="${key}"${String(chosen)===String(key)?' selected':''}>${label}</option>`).join('');
+ return `<h3>Review cadence</h3>
+ <label>Weekly review day <select data-k="reviewCadence.weeklyDay">${choices([[1,'Monday'],[2,'Tuesday'],[3,'Wednesday'],[4,'Thursday'],[5,'Friday'],[6,'Saturday'],[7,'Sunday']],cadence.weeklyDay||1)}</select></label>
+ <label>Monthly review timing <select data-k="reviewCadence.monthlyTiming">${choices([['lastDay','Last day of the month'],['firstWeekend','First weekend of the next month']],cadence.monthlyTiming||'lastDay')}</select></label>`;
+}
+function rhythms(st){
+ const rows=S.routines||[];
+ return st.f.map(field).join('')+reviewCadence()+`<h3 style="margin:30px 0 6px">Routine builder</h3><p class="intro" style="margin:0 0 14px">Tie each habit to something you already do. Check in on these weekly; consistency means coming back, not never missing.</p>
+ <div class="rr h"><span>Intention it supports</span><span>Habit or routine</span><span>When, how often</span><span>Anchor or trigger</span><span>Why it matters</span><span></span></div>
+ ${rows.map((r,i)=>`<div class="rr">${['intent','habit','when','anchor','why'].map(c=>`<textarea data-k="routines.${i}.${c}" aria-label="${c}" placeholder="${{intent:'Intention',habit:'Habit',when:'When',anchor:'After…',why:'Why'}[c]}">${esc(r[c])}</textarea>`).join('')}<button type="button" class="x" data-rdel="${i}" aria-label="Remove routine">×</button></div>`).join('')}
+ <button type="button" class="btn" id="radd">Add a routine</button>`}
+function start(){
+ const resume=STEPS.find(step=>step.id!=='start'&&step.id===S.resumeStep);
+ return `<div class="note"><p style="margin:0">This follows the planner flow you like: check in, ${STEPS.some(step=>step.id==='look-back')?'look back, ':''}score your Life Compass, let go of what's heavy, set intentions and a word, then goals by area and the rhythms that support them.</p>
+ <p style="margin:10px 0 0">Go in any order and in short sittings. Everything saves as you type, and blank answers are fine.</p></div>
+ ${resume?`<p><a class="btn go" href="#${resume.id}">Resume ${esc(resume.n)}</a></p>`:''}
+ <h3>Not feeling the planning buzz?</h3><p class="intro" style="margin:6px 0 0">Pick a smaller path and stop whenever.</p>
+ <div class="paths">
+  <button type="button" class="path" data-go="check-in"><b>Twenty minutes</b><span>Check in, score your Compass, pick a word. That's a real start.</span></button>
+  ${STEPS.some(step=>step.id==='look-back')?`<button type="button" class="path" data-go="look-back"><b>One evening</b><span>Add the look back and release before setting intentions.</span></button>`:''}
+  <button type="button" class="path" data-go="goals"><b>Ready for goals</b><span>Jump to goals by area, starred areas first.</span></button>
+ </div>`}
+function list(arr){const a=Object.values(arr||{}).filter(filled);return a.length?a.map(esc).join(' · '):''}
+function summary(){
+ const I=S.intent||{},blk=(h,v)=>filled(v)?`<h3>${h}</h3><p>${esc(v)}</p>`:'';
+ const focus=(S.focus||[]).map(k=>AREAS.find(a=>a.k===k)?.n).filter(Boolean);
+ let gl='';AREAS.forEach(a=>{const g=S.goals?.[a.k];const it=(g?.items||[]).filter(x=>filled(x.t));if(!it.length&&!filled(g?.focus))return;
+  gl+=`<div class="card" style="--c:${a.c}"><h3 style="margin:0 0 6px">${esc(a.n)}</h3>${filled(g?.focus)?`<p style="margin:0 0 6px;color:var(--soft)">${esc(g.focus)}</p>`:''}<ul style="margin:0;padding-left:20px">${it.map(x=>`<li>${esc(x.t)} <small style="color:var(--soft)">${goalKind(x.type)}</small></li>`).join('')}</ul>${filled(g?.why)?`<p style="margin:8px 0 0;font-size:15px"><b>Why:</b> ${esc(g.why)}</p>`:''}</div>`});
+ const rt=(S.routines||[]).filter(r=>filled(r.habit));
+ return `<div class="sum"><div class="mwheel" id="mwheel"></div>
+ ${filled(I.word)?`<div class="bigword">${esc(I.word)}</div>`:'<p class="intro">Pick your word in Intentions and it will show up here.</p>'}${filled(I.meaning)?`<p>${esc(I.meaning)}</p>`:''}
+ ${list(I.feel)?`<h3>How I want 2027 to feel</h3><p>${list(I.feel)}</p>`:''}
+ ${focus.length?`<h3>Areas getting extra care</h3><p>${focus.map(esc).join(' · ')}</p>`:''}
+ ${list(I.values)?`<h3>Values</h3><p>${list(I.values)}</p>`:''}
+ ${blk('Saying yes to',I.yes)}${blk('Saying no to',I.no)}
+ ${gl?`<h3>Goals</h3>${gl}`:''}
+ ${rt.length?`<h3>Rhythms</h3><ul>${rt.map(r=>`<li>${esc(r.habit)}${filled(r.when)?` (${esc(r.when)})`:''}${filled(r.anchor)?`, after ${esc(r.anchor)}`:''}</li>`).join('')}</ul>`:''}
+ ${blk('Lines for hard days',S.letter?.affirm)}
+ <div class="nav" style="justify-content:flex-start"><button type="button" class="btn go" id="copy">Copy as Markdown</button></div>
+ <textarea class="copyout" id="copyout" aria-label="Markdown copy" readonly></textarea></div>`}
+function md(){
+ const I=S.intent||{},L=[`# My 2027`,''];const add=(h,v)=>{if(filled(v))L.push(`## ${h}`,'',String(v),'')};
+ add('Word',I.word);add('What it means',I.meaning);add('How I want it to feel',Object.values(I.feel||{}).filter(filled).join(', '));
+ L.push('## Life Compass','');AREAS.forEach(a=>{const d=S.compass?.[a.k]||{};L.push(`- ${a.n}: ${compassScore(d.now)??'-'} now, ${compassScore(d.goal)??'-'} goal${(S.focus||[]).includes(a.k)?' (focus)':''}`)});L.push('');
+ add('Values',Object.values(I.values||{}).filter(filled).join(', '));add('Saying yes to',I.yes);add('Saying no to',I.no);
+ AREAS.forEach(a=>{const g=S.goals?.[a.k];const it=(g?.items||[]).filter(x=>filled(x.t));if(!it.length)return;L.push(`## ${a.n}`,'');if(filled(g.focus))L.push(`Focus: ${g.focus}`,'');it.forEach(x=>L.push(`- [ ] ${x.t} (${x.type})`));if(filled(g.why))L.push('',`Why: ${g.why}`);L.push('')});
+ const rt=(S.routines||[]).filter(r=>filled(r.habit));if(rt.length){L.push('## Rhythms','');rt.forEach(r=>L.push(`- ${r.habit}${filled(r.when)?` (${r.when})`:''}${filled(r.anchor)?`, after ${r.anchor}`:''}`));L.push('')}
+ add('Letter to me',S.letter?.letter);add('Lines for hard days',S.letter?.affirm);return L.join('\n')}
+async function finishRealign(button){
+ if(saving)return status('Wait for the draft to finish saving.');
+ if(dirty)await flush();
+ if(dirty||!revision)return status('Save your annual draft first.');
+ button.disabled=true;
+ try{
+  const result=await api('/finish','POST',{revision});
+  status('Annual plan saved to your Planner Space. '+result.created+' added, '+result.unchanged+' already saved.'
+   +(result.unprojectedRecords?' Some incomplete fields stayed in the draft.':''));
+ }catch(error){status(error.message)}
+ finally{button.disabled=false}
+}
+function render(){
+ const st=cur(),i=STEPS.indexOf(st);document.documentElement.style.setProperty('--tab',st.c);
+ let body=st.id==='start'?start():st.id==='compass'?compass():st.id==='goals'?goals():st.id==='rhythms'?rhythms(st):st.id==='summary'?summary()+`<button class="btn go" type="button" id="finish-realign">Save annual plan</button>`:st.f.map(field).join('');
+ const prev=STEPS[i-1],next=STEPS[i+1];
+ $('#main').innerHTML=`<div class="head"><div class="kicker">${st.id==='start'?'Realign for 2027':`${i} of ${STEPS.length-1} · ${esc(st.n)}`}</div><h1>${esc(st.t||'Plan 2027 at your own pace')}</h1></div>${st.i?`<p class="intro">${esc(st.i)}</p>`:''}${body}
+ <div class="nav">${prev?`<a class="btn" href="#${prev.id}">← ${esc(prev.n)}</a>`:'<span></span>'}${next?`<a class="btn go" href="#${next.id}" style="text-decoration:none">${esc(next.n)} →</a>`:''}</div>`;
+ $('#main').querySelectorAll('.nav a').forEach(a=>a.style.textDecoration='none');
+ refresh()}
+const main=$('#main');
+main.addEventListener('input',e=>{const t=e.target;
+ if(t.dataset.k){set(t.dataset.k,t.dataset.k==='reviewCadence.weeklyDay'?Number(t.value):t.value);if(t.dataset.k==='intent.word')side();else{const s=cur();if(s.f)side()}save()}
+ else if(t.dataset.goal){const[k,i]=t.dataset.goal.split('.');G(k).items[+i].t=t.value;save()}});
+main.addEventListener('keydown',e=>{const t=e.target;if(t.dataset.add&&e.key==='Enter'&&t.value.trim()){e.preventDefault();const k=t.dataset.add;G(k).items.push({t:t.value.trim(),type:'progress'});save();render();main.querySelector(`[data-add="${k}"]`)?.focus()}});
+main.addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;
+ const s=b.closest('[data-scale]');if(s){const p=s.dataset.scale,v=+b.dataset.v;set(p,get(p)===v?null:v);save();s.querySelectorAll('button').forEach(x=>x.setAttribute('aria-pressed',x===b&&get(p)===v));refresh();return}
+ if(b.dataset.star){const f=S.focus=S.focus||[],k=b.dataset.star,i=f.indexOf(k);if(i>=0)f.splice(i,1);else{if(f.length>=3)f.shift();f.push(k)}save();render();return}
+ if(b.dataset.type){const[k,i]=b.dataset.type.split('.');const it=G(k).items[+i],o=['progress','stretch','maintain'];it.type=o[(o.indexOf(it.type)+1)%3];save();render();return}
+ if(b.dataset.del){const[k,i]=b.dataset.del.split('.');G(k).items.splice(+i,1);save();render();return}
+ if(b.id==='radd'){(S.routines=S.routines||[]).push({});save();render();return}
+ if(b.dataset.rdel){S.routines.splice(+b.dataset.rdel,1);save();render();return}
+ if(b.dataset.go){location.hash=b.dataset.go;return}
+ if(b.id==='finish-realign'){void finishRealign(b);return}
+ if(b.id==='copy'){const txt=md(),o=$('#copyout');navigator.clipboard?.writeText(txt).then(()=>{b.textContent='Copied'},()=>{o.style.display='block';o.value=txt;o.select()})??(o.style.display='block',o.value=txt,o.select())}});
+addEventListener('hashchange',()=>{render();scrollTo(0,0)});
+render();$('#main').inert=true;
+if(!hostedPlanner&&!demoPlanner)status('Connect to your planner Space');
+if(hostedPlanner||demoPlanner){
+ if(demoPlanner)document.getElementById('token').value='a'.repeat(64);$('#connect').hidden=true;void connect();}
+}
+</script>
+</body>
+</html>

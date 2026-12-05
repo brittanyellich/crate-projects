@@ -1,0 +1,91 @@
+@font-face{font-family:Fraunces;src:url("/weekly/assets/fraunces.woff2") format("woff2");font-weight:100 900;font-display:swap}
+@font-face{font-family:"Plus Jakarta Sans";src:url("/weekly/assets/plus-jakarta-sans.woff2") format("woff2");font-weight:200 800;font-display:swap}
+:root{color:#1b1e3d;background:#f4f5fb;font:16px/1.5 "Plus Jakarta Sans",system-ui,sans-serif;--muted:#5b6080;--line:#e6e8f4;--accent:#3b47b8}
+*{box-sizing:border-box}
+body{margin:0}
+a{color:var(--accent)}
+a:focus-visible,button:focus-visible,summary:focus-visible,input:focus-visible,textarea:focus-visible{outline:3px solid #4f5bd5;outline-offset:3px}
+h1,h2,.brand{font-family:Fraunces,Georgia,serif;line-height:1.1;margin:0}
+h1{font-size:clamp(2.1rem,5vw,3.5rem)}
+h2{font-size:clamp(1.5rem,3vw,1.9rem)}
+p{margin:.5rem 0 0}
+header{background:white;border-bottom:1px solid var(--line)}
+header .bar,main{max-width:1200px;margin:auto;padding-inline:clamp(16px,4vw,32px)}
+.bar{min-height:68px;display:flex;flex-wrap:wrap;align-items:center;gap:12px 24px;padding-block:10px}
+.brand,.actions,.hero,.week,.saved-head,.footer{display:flex;align-items:center;gap:12px}
+.brand{font-size:1.5rem;font-weight:700;text-decoration:none;color:inherit}
+.brand img{width:32px;height:35px}
+.actions{margin-left:auto;flex-wrap:wrap}
+main{padding-block:clamp(24px,5vw,48px) 56px}
+.hero{justify-content:space-between;flex-wrap:wrap;gap:24px;margin-bottom:32px}
+.hero-title{display:flex;align-items:center;gap:20px}
+.hero-title img{width:clamp(62px,10vw,100px);height:auto}
+.muted{color:var(--muted)}
+.pill,.button{display:inline-flex;align-items:center;justify-content:center;min-height:44px;padding:0 16px;border-radius:999px;background:#e9ebff;border:1px solid transparent;color:#2a3390;font:600 .9rem "Plus Jakarta Sans",system-ui,sans-serif;text-decoration:none;cursor:pointer}
+.button:hover{background:#dfe2ff}
+.button.primary{color:white;background:linear-gradient(90deg,#4f5bd5,#6a5bd8);box-shadow:0 4px 12px #4f5bd540}
+.button.subtle{color:inherit;background:transparent}
+.button.outline{background:white;border-color:#d5d9f0}
+.week{background:white;border:1px solid var(--line);border-radius:28px;padding:8px;justify-content:space-between;text-align:center}
+.week-label{min-width:12rem;padding:0 5px}
+.week-label strong{display:block}
+.week .button{padding:0;width:44px}
+.jump{margin-top:8px;font-size:.875rem}
+.jump form{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:8px}
+input{font:inherit;border:1px solid #c8cdeb;border-radius:8px;padding:10px;background:white;color:inherit}
+.columns{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,2fr);align-items:start;gap:32px}
+.card{background:white;border:1px solid var(--line);border-radius:24px;padding:clamp(18px,4vw,32px);box-shadow:0 10px 26px #1b1e3d0c}
+.field{margin-top:24px}
+.field label{display:flex;align-items:center;gap:12px;font-weight:700;margin-bottom:8px}
+.badge{display:inline-grid;place-items:center;width:36px;height:36px;border-radius:12px;background:#fff1cc;color:#7a4e00}
+.field:nth-of-type(2) .badge{background:#ddf4e4;color:#1f6b3a}
+.field:nth-of-type(3) .badge{background:#e5e7f4;color:#3e4466}
+.field:nth-of-type(4) .badge{background:#ffe3ea;color:#9b2c48}
+.field:nth-of-type(5) .badge{background:#e3e6ff;color:#3b47b8}
+textarea{display:block;width:100%;min-height:96px;padding:14px 16px;border:2px solid #daddf0;border-radius:16px;background:#fafbff;font:inherit;color:inherit;resize:vertical}
+.footer{margin-top:24px;padding-top:20px;border-top:2px dashed var(--line);flex-wrap:wrap}
+.saved-head{justify-content:space-between;flex-wrap:wrap;margin-bottom:12px}
+.hint,.notice{border-radius:16px;padding:12px 16px;background:#ecedfd;color:#2a3390;margin-bottom:16px}
+.notice{background:#fff0f3;color:#8c2239;border:1px solid #efbbc7}
+.saved dl{margin:0 0 12px}
+.saved dt{font-size:.875rem;font-weight:700;color:#3e4466}
+.saved dd{margin:3px 0 14px;white-space:pre-wrap;overflow-wrap:anywhere}
+.saved dd:last-child{margin-bottom:0}
+.empty,.signed-out{text-align:center}
+.signed-out{max-width:580px;margin:3vh auto}
+.signed-out img,.empty img{width:94px}
+.signed-out .button{margin-top:22px}
+dialog{max-width:min(32rem,calc(100% - 32px));width:100%;color:inherit}
+dialog::backdrop{background:#1b1e3d66}
+dialog form{margin-top:16px}
+.agent-url{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-block:16px}
+.agent-url input{flex:1;min-width:0}
+@media(max-width:760px){.columns{grid-template-columns:1fr;gap:24px}.hero{margin-bottom:24px}.bar{gap:8px 12px}.bar .pill{display:none}.actions{gap:4px}.week{width:100%}.week-label{min-width:0}}
+
+.landing-bar{justify-content:space-between}
+.landing-bar>a:last-child{font-weight:650;font-size:.9rem}
+.landing{max-width:1100px}
+.landing-hero{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr);align-items:center;gap:clamp(22px,5vw,64px);padding:clamp(12px,4vw,40px) 0}
+.landing-intro img{width:74px;height:auto;margin-bottom:12px}
+.landing-lede{font-size:clamp(1.1rem,2.2vw,1.45rem);margin-top:12px}
+.landing-intro .muted{max-width:38ch;margin-top:10px}
+.landing-sign-in .field{margin:16px 0}
+.landing-sign-in input,.landing-sign-in .primary{width:100%}
+.landing-previews{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;margin-top:12px}
+.landing-previews h2{font-size:1.4rem}
+.landing-example{display:grid;gap:5px;margin-top:14px;border-radius:12px;background:#f4f5fb;padding:12px 14px;font-size:.88rem}
+.landing-connectors{margin-top:16px}
+.landing-connectors ul{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,10rem),1fr));gap:12px;list-style:none;padding:0}
+.landing-connectors li{display:grid;gap:4px;align-content:start}
+.landing-connectors a{font-weight:700}
+.landing-footer{margin-top:22px;color:var(--muted);font-size:.9rem}
+@media(max-width:680px){.landing-hero,.landing-previews{grid-template-columns:1fr}.landing-hero{padding-top:0}.landing-intro img{width:56px}}
+
+
+/* Weekly reflection workspace */
+.hero .week{background:#fff;border:1px solid var(--line);border-radius:18px;padding:8px;box-shadow:0 5px 14px #1b1e3d0a}
+.hero .week-label{padding-inline:8px}
+#reflection-form textarea{min-height:6rem}
+.saved .empty{display:grid;justify-items:center;align-content:center;min-height:12rem;text-align:center}
+.saved .empty img{width:70px;height:auto}
+@media(max-width:760px){.hero>div:last-child,.hero .week{width:100%}.hero .week{box-sizing:border-box}}

@@ -1,0 +1,594 @@
+use std::sync::{Arc, Mutex};
+
+use atproto_space::{
+    CommitContext, LtHash, MacProfile, SerializedRecord, SetHash, commit_mac_headers,
+    create_commit, create_space_credential, decapsulate, parse_mac_request, serialize_repo,
+    set_hash::record_element_bytes,
+};
+use atrium_xrpc::{
+    HttpClient,
+    http::{Request, Response},
+};
+use axum::{
+    Json, Router,
+    extract::{Path, Query, State},
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response as AxumResponse},
+    routing::{get, post},
+};
+
+use super::*;
+use crate::TemplatePackage;
+
+const OWNER: &str = "did:plc:abcdefghijklmnopqrstuvwx";
+const MEMBER: &str = "did:plc:bcdefghijklmnopqrstuvwxy";
+const GROCERY: &str = "social.crate.meal.grocery";
+const RKEY: &str = "3jzfcijpj2z2a";
+const KEY: &str = "m5-fixture";
+
+#[derive(Default)]
+struct Room {
+    installed: bool,
+    member: bool,
+    record: Option<Value>,
+    corrupt: bool,
+    create_receipt: Option<Value>,
+    repo_reads: usize,
+    delegations: usize,
+    policy: Option<Value>,
+    repeat_writer_cursor: bool,
+}
+
+struct Session {
+    did: &'static str,
+    origin: Url,
+    room: Arc<Mutex<Room>>,
+}
+
+impl XrpcClient for Session {
+    fn base_uri(&self) -> String {
+        self.origin.to_string()
+    }
+}
+
+impl HttpClient for Session {
+    async fn send_http(
+        &self,
+        request: Request<Vec<u8>>,
+    ) -> Result<Response<Vec<u8>>, Box<dyn std::error::Error + Send + Sync>> {
+        let url = Url::parse(&request.uri().to_string())?;
+        assert_eq!(url.origin(), self.origin.origin());
+        let input = if request.method() == atrium_xrpc::http::Method::GET {
+            json!(url.query_pairs().collect::<BTreeMap<_, _>>())
+        } else {
+            serde_json::from_slice(request.body())?
+        };
+        let mut room = self.room.lock().unwrap();
+        let space = space_uri();
+        let result = match url.path().rsplit('.').next().unwrap() {
+            "createSpace" => {
+                assert_eq!(self.did, OWNER);
+                assert_eq!(input["skey"], KEY);
+                assert_eq!(input["policy"]["publicRead"], false);
+                assert_eq!(input["policy"]["publicWrite"], false);
+                assert_eq!(input["policy"]["publishPolicy"], false);
+                assert_eq!(input["policy"]["publishMembers"], false);
+                if room.installed {
+                    return Ok(Response::builder()
+                        .status(400)
+                        .header("content-type", "application/json")
+                        .body(serde_json::to_vec(&json!({"error":"SpaceAlreadyExists"}))?)?);
+                }
+                room.installed = true;
+                json!({"space":space})
+            }
+            "getSpace" => {
+                assert_eq!(self.did, OWNER);
+                assert!(room.installed);
+                assert_eq!(input["space"], space);
+                let policy = room.policy.clone().unwrap_or_else(private_policy);
+                json!({"space":space,"policy":policy})
+            }
+            "putMembers" => {
+                assert_eq!(self.did, OWNER);
+                assert_eq!(input["space"], space);
+                assert_eq!(
+                    input["members"],
+                    json!([{"did":MEMBER,"read":true,"write":true}])
+                );
+                room.member = true;
+                Value::Null
+            }
+            "listMembers" => {
+                assert_eq!(self.did, OWNER);
+                assert_eq!(input["space"], space);
+                json!({"members": if room.member {json!([{"did":MEMBER,"read":true,"write":true}])} else {json!([])}})
+            }
+            "removeMembers" => {
+                assert_eq!(self.did, OWNER);
+                assert_eq!(input["space"], space);
+                assert_eq!(input["dids"], json!([MEMBER]));
+                room.member = false;
+                Value::Null
+            }
+            "getDelegationToken" => {
+                room.delegations += 1;
+                assert_eq!(input["space"], space);
+                json!({"token":self.did})
+            }
+            "createRecord" => {
+                assert_eq!(self.did, MEMBER);
+                assert_eq!(input["space"], space);
+                assert_eq!(input["repo"], MEMBER);
+                assert_eq!(input["collection"], GROCERY);
+                assert!(room.member);
+                room.record = Some(input["record"].clone());
+                room.create_receipt
+                    .take()
+                    .unwrap_or_else(|| json!({"uri":format!("{space}/{MEMBER}/{GROCERY}/{RKEY}")}))
+            }
+            _ => panic!("unexpected synthetic OAuth XRPC"),
+        };
+        Ok(Response::builder()
+            .status(200)
+            .header("content-type", "application/json")
+            .body(serde_json::to_vec(&result)?)?)
+    }
+}
+
+struct Fixture {
+    room: Arc<Mutex<Room>>,
+    origin: Url,
+    writer_origin: Url,
+    signing_key: KeyData,
+    kem_key: KeyData,
+}
+
+async fn document(State(f): State<Arc<Fixture>>, Path(did): Path<String>) -> Json<Value> {
+    assert!(did == OWNER || did == MEMBER);
+    let key = to_public(&f.kem_key).unwrap().to_string();
+    let origin = if did == OWNER {
+        &f.origin
+    } else {
+        &f.writer_origin
+    };
+    Json(json!({
+        "id":did,
+        "service":[{"id":"#atproto_pds","type":"AtprotoPersonalDataServer","serviceEndpoint":origin.as_str()}],
+        "verificationMethod":[{"id":format!("{did}#atproto_kem"),"type":"Multikey",
+            "controller":did,"publicKeyMultibase":key.strip_prefix("did:key:").unwrap()}]
+    }))
+}
+
+async fn authorize(
+    State(f): State<Arc<Fixture>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> AxumResponse {
+    assert!(!headers.contains_key("authorization"));
+    assert!(!headers.contains_key("dpop"));
+    assert_eq!(body["space"], space_uri());
+    let room = f.room.lock().unwrap();
+    if !room.installed
+        || !(body["delegationToken"] == OWNER || body["delegationToken"] == MEMBER && room.member)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"SpaceNotFound"})),
+        )
+            .into_response();
+    }
+    let minted = create_space_credential(
+        OWNER,
+        &SpaceUri::parse(&space_uri()).unwrap(),
+        body["credentialKey"].as_str().unwrap(),
+        None,
+        &f.signing_key,
+        60,
+    )
+    .unwrap();
+    Json(json!({"credential":minted.token})).into_response()
+}
+
+async fn writers(
+    State(f): State<Arc<Fixture>>,
+    headers: HeaderMap,
+    Query(query): Query<BTreeMap<String, String>>,
+) -> Json<Value> {
+    assert_eq!(query["space"], space_uri());
+    assert_eq!(headers["atproto-space-audience"], OWNER);
+    assert!(headers.contains_key("signature"));
+    let room = f.room.lock().unwrap();
+    match query.get("cursor").map(String::as_str) {
+        None => return Json(json!({"repos":[],"cursor":"z-page"})),
+        Some("z-page") => return Json(json!({"repos":[],"cursor":"a-page"})),
+        Some("a-page") if room.repeat_writer_cursor => {
+            return Json(json!({"repos":[],"cursor":"z-page"}));
+        }
+        Some("a-page") => {}
+        _ => panic!("unexpected fixture writer cursor"),
+    }
+    let repos = if room.record.is_none() {
+        json!([])
+    } else if room.member {
+        json!([{"$type":"com.atproto.space.defs#repoWrite","repo":MEMBER,
+            "repoRev":RKEY,"spaceRev":RKEY,"data":{"$bytes":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}}])
+    } else {
+        json!([{"$type":"com.atproto.space.defs#repoRemoved","repo":MEMBER,"spaceRev":RKEY}])
+    };
+    Json(json!({"repos":repos}))
+}
+
+async fn repo(
+    State(f): State<Arc<Fixture>>,
+    headers: HeaderMap,
+    Query(query): Query<BTreeMap<String, String>>,
+) -> AxumResponse {
+    assert_eq!(query["space"], space_uri());
+    assert_eq!(query["repo"], MEMBER);
+    assert_eq!(headers["atproto-space-audience"], MEMBER);
+    assert!(headers.contains_key("signature"));
+    let mut room = f.room.lock().unwrap();
+    room.repo_reads += 1;
+    let row = SerializedRecord::encode(GROCERY, RKEY, room.record.as_ref().unwrap()).unwrap();
+    let mut hash = LtHash::empty();
+    hash.add(&record_element_bytes(GROCERY, RKEY, &row.cid.to_string()));
+    let commit = create_commit(
+        &hash,
+        &CommitContext {
+            space: space_uri(),
+            repo: MEMBER.into(),
+            rev: RKEY.into(),
+        },
+    );
+    let want = parse_mac_request(
+        Some(headers["accept-signature"].to_str().unwrap()),
+        MacProfile::Commit,
+    )
+    .unwrap()
+    .unwrap();
+    let secret = decapsulate(&f.kem_key, &want.key_share).unwrap();
+    let response_mac = commit_mac_headers(&commit, &want, &secret).unwrap();
+    let mut archive = serialize_repo(&commit, [row]).unwrap();
+    if room.corrupt {
+        archive.pop();
+    }
+    Response::builder()
+        .header("content-type", "application/vnd.dasl.star")
+        .header(response_mac.covered_name, response_mac.covered)
+        .header("signature-input", response_mac.signature_input)
+        .header("signature", response_mac.signature)
+        .body(axum::body::Body::from(archive))
+        .unwrap()
+}
+
+fn private_policy() -> Value {
+    json!({"$type":"com.atproto.memberspace.policy","publicRead":false,"publicWrite":false,
+        "publishPolicy":false,"publishMembers":false})
+}
+
+fn space_uri() -> String {
+    format!("at:space/{OWNER}/{}/{KEY}", crate::shared::SPACE_TYPE)
+}
+
+#[tokio::test]
+async fn second_member_write_is_verified_and_removal_revokes_fresh_access() {
+    let package = TemplatePackage::load(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("templates/meal-planner")
+            .as_path(),
+    )
+    .unwrap();
+    let owner = Household::new(&package, OWNER, OWNER, KEY).unwrap();
+    let member = Household::new(&package, MEMBER, OWNER, KEY).unwrap();
+    let room = Arc::new(Mutex::new(Room::default()));
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let origin = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    let writer_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let writer_origin = Url::parse(&format!(
+        "http://{}/",
+        writer_listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    assert_ne!(origin, writer_origin);
+    let owner_pds = Session {
+        did: OWNER,
+        origin: origin.clone(),
+        room: room.clone(),
+    };
+    let member_pds = Session {
+        did: MEMBER,
+        origin: writer_origin.clone(),
+        room: room.clone(),
+    };
+    let fixture = Arc::new(Fixture {
+        room: room.clone(),
+        origin: origin.clone(),
+        writer_origin: writer_origin.clone(),
+        signing_key: generate_key(KeyType::P256Private).unwrap(),
+        kem_key: generate_key(KeyType::P256Private).unwrap(),
+    });
+    let router = Router::new()
+        .route("/plc/{did}", get(document))
+        .route(
+            "/xrpc/com.atproto.space.authorizeSpaceSync",
+            post(authorize),
+        )
+        .route("/xrpc/com.atproto.space.listWriters", get(writers))
+        .with_state(fixture.clone());
+    let writer_router = Router::new()
+        .route("/xrpc/com.atproto.space.getRepo", get(repo))
+        .with_state(fixture);
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let writer_server =
+        tokio::spawn(async move { axum::serve(writer_listener, writer_router).await.unwrap() });
+    let mut sync = SharedSync {
+        projects_snapshot_http: None,
+        http: reqwest::Client::builder().no_proxy().build().unwrap(),
+        origins: BTreeSet::from([origin.clone()]),
+        plc_directory: origin.join("./plc/").unwrap(),
+        authority_origin: origin,
+    };
+
+    use crate::shared::Permission;
+    assert!(member.scope(Permission::ManageMembers).is_err());
+    assert!(
+        member
+            .scope(Permission::Create("com.example.other"))
+            .is_err()
+    );
+    let scope = member.scope(Permission::Create(GROCERY)).unwrap();
+    let filters: Vec<_> =
+        url::form_urlencoded::parse(scope.split_once('?').unwrap().1.as_bytes()).collect();
+    assert_eq!(
+        filters,
+        [
+            ("authority".into(), OWNER.into()),
+            ("skey".into(), KEY.into()),
+            ("action".into(), "read".into()),
+            ("action".into(), "create".into()),
+            ("collection".into(), GROCERY.into())
+        ]
+    );
+
+    let isolated = Household::new(&package, OWNER, OWNER, "m5-fixture").unwrap();
+    assert!(isolated.uri().ends_with("/m5-fixture"));
+    assert!(
+        isolated
+            .scope(Permission::Read)
+            .unwrap()
+            .contains("skey=m5-fixture")
+    );
+    assert!(Household::new(&package, OWNER, OWNER, "two/keys").is_err());
+
+    owner.install(&owner_pds, true).await.unwrap();
+    assert!(owner.install(&owner_pds, true).await.is_err());
+    owner.install(&owner_pds, false).await.unwrap();
+    for field in [
+        "publicRead",
+        "publicWrite",
+        "publishPolicy",
+        "publishMembers",
+    ] {
+        for replacement in [
+            None,
+            Some(Value::Null),
+            Some(json!("false")),
+            Some(json!(true)),
+        ] {
+            let mut policy = private_policy();
+            if let Some(value) = replacement {
+                policy[field] = value;
+            } else {
+                policy.as_object_mut().unwrap().remove(field);
+            }
+            room.lock().unwrap().policy = Some(policy);
+            assert!(
+                owner.add_member(&owner_pds, MEMBER).await.is_err(),
+                "{field}"
+            );
+            assert!(!room.lock().unwrap().member);
+        }
+    }
+    room.lock().unwrap().policy = None;
+    owner.add_member(&owner_pds, MEMBER).await.unwrap();
+    assert_eq!(
+        owner.list_members(&owner_pds).await.unwrap()["members"][0]["did"],
+        MEMBER
+    );
+    assert_eq!(
+        sync.pull(&owner_pds, &owner_pds, &owner).await.unwrap()["records"],
+        json!([])
+    );
+    room.lock().unwrap().repeat_writer_cursor = true;
+    let error = sync.pull(&owner_pds, &owner_pds, &owner).await.unwrap_err();
+    assert!(error.contains("cursor was empty or repeated"), "{error}");
+    room.lock().unwrap().repeat_writer_cursor = false;
+    let grocery = json!({"$type":GROCERY, "name":"Synthetic beans", "checked":false});
+    assert!(
+        owner
+            .scope(Permission::Read)
+            .unwrap()
+            .ends_with("action=read&action=read_self")
+    );
+    assert!(
+        owner
+            .scope(Permission::Create(GROCERY))
+            .unwrap()
+            .ends_with("action=read_self")
+    );
+    let error = sync
+        .pull(&member_pds, &member_pds, &member)
+        .await
+        .unwrap_err();
+    assert!(
+        error.contains("outside the verified authority PDS origin"),
+        "{error}"
+    );
+    let delegations_before_drift = room.lock().unwrap().delegations;
+    for field in [
+        "publicRead",
+        "publicWrite",
+        "publishPolicy",
+        "publishMembers",
+    ] {
+        let mut policy = private_policy();
+        policy[field] = json!(true);
+        room.lock().unwrap().policy = Some(policy);
+        for (actor_pds, household) in [(&owner_pds, &owner), (&member_pds, &member)] {
+            let error = sync
+                .pull(actor_pds, &owner_pds, household)
+                .await
+                .unwrap_err();
+            assert!(
+                error.contains("exact private household"),
+                "{field}: {error}"
+            );
+            let error = sync
+                .create_record(actor_pds, &owner_pds, household, GROCERY, grocery.clone())
+                .await
+                .unwrap_err();
+            assert!(
+                error.contains("exact private household"),
+                "{field}: {error}"
+            );
+        }
+    }
+    assert_eq!(room.lock().unwrap().repo_reads, 0);
+    assert_eq!(room.lock().unwrap().delegations, delegations_before_drift);
+    assert!(room.lock().unwrap().record.is_none());
+    room.lock().unwrap().policy = None;
+    let receipt = sync
+        .create_record(&member_pds, &owner_pds, &member, GROCERY, grocery.clone())
+        .await
+        .unwrap();
+    let expected_uri = format!("{}/{MEMBER}/{GROCERY}/{RKEY}", space_uri());
+    assert_eq!(receipt["uri"], expected_uri);
+    for bad in [
+        json!({}),
+        json!({"uri": false}),
+        json!({"uri": format!("at:space/{OWNER}/{}/different/{MEMBER}/{GROCERY}/{RKEY}", crate::shared::SPACE_TYPE)}),
+        json!({"uri": format!("{}/{OWNER}/{GROCERY}/{RKEY}", space_uri())}),
+        json!({"uri": format!("{}/{MEMBER}/social.crate.meal.meal/{RKEY}", space_uri())}),
+        json!({"uri": format!("{}/{MEMBER}/{GROCERY}/bad key", space_uri())}),
+        json!({"uri": format!("{}/{MEMBER}/{GROCERY}/valid-record-key-but-no-tid", space_uri())}),
+        json!({"uri": format!("{expected_uri}/extra")}),
+    ] {
+        room.lock().unwrap().create_receipt = Some(bad);
+        let error = sync
+            .create_record(&member_pds, &owner_pds, &member, GROCERY, grocery.clone())
+            .await
+            .unwrap_err();
+        assert!(error.contains("the write may have committed"), "{error}");
+    }
+    let error = sync.pull(&owner_pds, &owner_pds, &owner).await.unwrap_err();
+    assert!(error.contains("outside the approved origins"), "{error}");
+    assert_eq!(room.lock().unwrap().repo_reads, 0);
+    sync.origins.insert(writer_origin);
+    assert_eq!(
+        sync.pull(&owner_pds, &owner_pds, &owner).await.unwrap()["records"],
+        json!([{"repo":MEMBER,"collection":GROCERY,"rkey":RKEY,"value":grocery}])
+    );
+
+    assert_eq!(
+        sync.pull(&member_pds, &owner_pds, &member).await.unwrap()["records"],
+        json!([{"repo":MEMBER,"collection":GROCERY,"rkey":RKEY,"value":grocery}])
+    );
+
+    room.lock().unwrap().corrupt = true;
+    assert!(sync.pull(&owner_pds, &owner_pds, &owner).await.is_err());
+    room.lock().unwrap().corrupt = false;
+    assert!(
+        owner
+            .remove_member(&owner_pds, MEMBER, "wrong target")
+            .await
+            .is_err()
+    );
+    owner
+        .remove_member(&owner_pds, MEMBER, &owner.removal_target(MEMBER).unwrap())
+        .await
+        .unwrap();
+    assert!(sync.pull(&member_pds, &owner_pds, &member).await.is_err());
+    assert!(
+        sync.create_record(&member_pds, &owner_pds, &member, GROCERY, grocery)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        sync.pull(&owner_pds, &owner_pds, &owner).await.unwrap()["records"],
+        json!([])
+    );
+    assert!(
+        room.lock().unwrap().record.is_some(),
+        "membership removal is not remote record deletion"
+    );
+    server.abort();
+    writer_server.abort();
+}
+
+#[test]
+fn explicit_writer_origins_require_bare_https() {
+    let owner = "https://owner.example";
+    assert!(SharedSync::new(owner, owner, &["https://writer.example"]).is_ok());
+    for origin in [
+        "http://writer.example",
+        "https://writer.example/path",
+        "https://user@writer.example",
+        "https://writer.example/?q=1",
+    ] {
+        assert!(
+            SharedSync::new(owner, owner, &[origin]).is_err(),
+            "{origin}"
+        );
+    }
+}
+
+#[test]
+fn snapshot_validates_declared_record_keys_without_restricting_space_keys() {
+    let package = TemplatePackage::load(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("templates/meal-planner"),
+    )
+    .unwrap();
+    let household = Household::new(&package, OWNER, OWNER, "named-household").unwrap();
+    assert!(household.uri().ends_with("/named-household"));
+    for (collection, value) in [
+        (
+            GROCERY,
+            json!({"$type":GROCERY,"name":"Synthetic beans","checked":false}),
+        ),
+        (
+            "social.crate.meal.meal",
+            json!({"$type":"social.crate.meal.meal","date":"2027-01-12","name":"Tomato soup"}),
+        ),
+    ] {
+        let row = |rkey: &str| SharedRecord {
+            repo: MEMBER.into(),
+            collection: collection.into(),
+            rkey: rkey.into(),
+            verified_cid: None,
+            value: value.clone(),
+        };
+        assert_eq!(
+            household.checked_snapshot(vec![row(RKEY)]).unwrap()["records"][0]["rkey"],
+            RKEY
+        );
+        let err = household
+            .checked_snapshot(vec![row("named-record")])
+            .unwrap_err();
+        assert!(err.contains("require TID keys"), "{err}");
+    }
+    let snapshot = household
+        .checked_snapshot(vec![SharedRecord {
+            repo: MEMBER.into(),
+            collection: "com.example.other".into(),
+            rkey: "named-record".into(),
+            verified_cid: None,
+            value: json!({"$type":"com.example.other"}),
+        }])
+        .unwrap();
+    assert_eq!(snapshot["records"], json!([]));
+}

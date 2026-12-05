@@ -1,0 +1,14 @@
+{
+  "lexicon": 1,
+  "id": "org.independent-publisher.reading.library",
+  "defs": {
+    "main": {
+      "type": "space",
+      "key": "literal:self",
+      "title": "Reading-List",
+      "collections": [
+        "org.example.books.readingEntry"
+      ]
+    }
+  }
+}

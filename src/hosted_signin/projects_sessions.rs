@@ -1,0 +1,631 @@
+//! Optional local browser sessions. Each OAuth session and DPoP key is bound to
+//! an opaque cookie fingerprint and to this exact Projects deployment.
+use std::{
+    fs,
+    io::{self, ErrorKind},
+    path::PathBuf,
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use atrium_api::types::string::Did;
+use atrium_common::store::Store;
+use atrium_oauth::store::session::{Session, SessionStore};
+use ring::aead::LessSafeKey;
+use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq;
+use tokio::sync::Mutex;
+use url::Url;
+
+use crate::backup_job::storage::{
+    atomic_private_write, encryption_key, lock_directory, read_private, seal, unseal,
+};
+
+use super::{URL_SAFE_NO_PAD, fingerprint, opaque};
+use base64::Engine as _;
+
+pub(super) const MAX_AGE: u64 = 400 * 24 * 60 * 60;
+pub(super) const CONNECTOR_MAX_AGE: u64 = 30 * 24 * 60 * 60;
+const HOSTED_BROWSER_MAX_AGE: u64 = 7 * 24 * 60 * 60;
+const MAX_BYTES: usize = 64 * 1024;
+
+pub(super) struct BrowserSessions(Arc<Storage>);
+
+struct Storage {
+    backend: Backend,
+    key: LessSafeKey,
+    pds: Url,
+    scopes: Vec<String>,
+    owned_browser_scopes: Option<Vec<String>>,
+    binding: Vec<u8>,
+    max_age: u64,
+    // Restored SDK clients have independent refresh locks. Serialize operations
+    // through the shared store, including logout, to prevent competing rotations.
+    operations: Mutex<()>,
+}
+
+enum Backend {
+    Directory {
+        path: PathBuf,
+        _process_lock: fs::File,
+    },
+    Worker {
+        client: reqwest::Client,
+    },
+}
+
+const POLICY_ENDPOINT: &str = "http://projects-policy-store.internal/grant";
+
+#[derive(Clone)]
+pub(super) struct Slot {
+    storage: Arc<Storage>,
+    id: String,
+    worker_endpoint: Option<String>,
+    worker_version: Arc<std::sync::Mutex<Option<reqwest::header::HeaderValue>>>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Record {
+    expires: u64,
+    session: Session,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    connector_secret: Option<[u8; 32]>,
+}
+
+impl Record {
+    fn matches_connector_secret(&self, secret: &str) -> bool {
+        self.connector_secret
+            .is_some_and(|digest| opaque(secret) && bool::from(digest.ct_eq(&fingerprint(secret))))
+    }
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+pub(super) struct ConnectorBinding<'a> {
+    pub(super) family: &'a str,
+    pub(super) client: &'a str,
+    pub(super) resource: &'a str,
+    pub(super) invitation: &'a str,
+}
+
+impl BrowserSessions {
+    pub(super) fn open(
+        path: PathBuf,
+        key: PathBuf,
+        pds: Url,
+        client: &str,
+        scopes: Vec<String>,
+    ) -> io::Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        if fs::symlink_metadata(&path)?.uid() != rustix::process::geteuid().as_raw() {
+            return Err(io::Error::other(
+                "browser session directory must be owned by Projects",
+            ));
+        }
+        let lock = lock_directory(&path)?;
+        let binding = serde_json::to_vec(&("projects-browser-v1", pds.as_str(), client, &scopes))
+            .map_err(io::Error::other)?;
+        Ok(Self(Arc::new(Storage {
+            backend: Backend::Directory {
+                path,
+                _process_lock: lock,
+            },
+            key: encryption_key(&key)?,
+            pds,
+            scopes,
+            owned_browser_scopes: None,
+            binding,
+            max_age: MAX_AGE,
+            operations: Mutex::new(()),
+        })))
+    }
+
+    pub(super) fn open_worker_policy(
+        key: PathBuf,
+        pds: Url,
+        client: &str,
+        scopes: Vec<String>,
+    ) -> io::Result<Self> {
+        Self::open_worker(
+            key,
+            pds,
+            client,
+            scopes,
+            "projects-policy-worker-v1",
+            MAX_AGE,
+        )
+    }
+
+    pub(super) fn open_worker_browser(
+        key: PathBuf,
+        pds: Url,
+        client: &str,
+        scopes: Vec<String>,
+        owned_scopes: Vec<String>,
+    ) -> io::Result<Self> {
+        let mut store = Self::open_worker(
+            key,
+            pds,
+            client,
+            scopes,
+            "projects-browser-worker-v1",
+            HOSTED_BROWSER_MAX_AGE,
+        )?;
+        Arc::get_mut(&mut store.0)
+            .expect("new browser store")
+            .owned_browser_scopes = Some(owned_scopes);
+        Ok(store)
+    }
+
+    fn open_worker(
+        key: PathBuf,
+        pds: Url,
+        client: &str,
+        scopes: Vec<String>,
+        purpose: &str,
+        max_age: u64,
+    ) -> io::Result<Self> {
+        let backend = Backend::Worker {
+            client: reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(std::time::Duration::from_secs(5))
+                .build()
+                .map_err(io::Error::other)?,
+        };
+        let binding = serde_json::to_vec(&(purpose, pds.as_str(), client, &scopes))
+            .map_err(io::Error::other)?;
+        Ok(Self(Arc::new(Storage {
+            backend,
+            key: encryption_key(&key)?,
+            pds,
+            scopes,
+            owned_browser_scopes: None,
+            binding,
+            max_age,
+            operations: Mutex::new(()),
+        })))
+    }
+
+    pub(super) fn connector_slot(
+        key: PathBuf,
+        pds: Url,
+        upstream_client: &str,
+        scopes: Vec<String>,
+        binding: ConnectorBinding<'_>,
+    ) -> io::Result<Slot> {
+        if !opaque(binding.family) {
+            return Err(io::Error::other("invalid Projects connector family"));
+        }
+        let mut store = Self::open_worker_policy(key, pds, upstream_client, scopes)?;
+        let storage = Arc::get_mut(&mut store.0).expect("newly opened Projects store");
+        storage.binding = serde_json::to_vec(&(
+            "projects-connector-v1",
+            &storage.binding,
+            binding.client,
+            binding.resource,
+            binding.invitation,
+        ))
+        .map_err(io::Error::other)?;
+        let id = URL_SAFE_NO_PAD.encode(fingerprint(binding.family));
+        Ok(Slot {
+            storage: store.0,
+            worker_endpoint: Some(format!(
+                "http://projects-policy-store.internal/connector-session/{id}"
+            )),
+            worker_version: Default::default(),
+            id,
+        })
+    }
+
+    pub(super) fn is_worker(&self) -> bool {
+        matches!(self.0.backend, Backend::Worker { .. })
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_test_owned_browser_scopes(mut self, scopes: Vec<String>) -> Self {
+        let storage = Arc::get_mut(&mut self.0).expect("new browser store");
+        storage.owned_browser_scopes = Some(scopes);
+        storage.max_age = HOSTED_BROWSER_MAX_AGE;
+        self
+    }
+
+    pub(super) fn owner_policy_slot(&self, space: &str, scoped: bool) -> Slot {
+        let id = format!("policy-{}", URL_SAFE_NO_PAD.encode(fingerprint(space)));
+        Slot {
+            storage: self.0.clone(),
+            worker_endpoint: scoped.then(|| format!("{POLICY_ENDPOINT}/{id}")),
+            worker_version: Default::default(),
+            id,
+        }
+    }
+
+    pub(super) fn slot(&self, cookie: &str) -> Option<Slot> {
+        opaque(cookie).then(|| {
+            let id = URL_SAFE_NO_PAD.encode(fingerprint(cookie));
+            let worker_endpoint = matches!(self.0.backend, Backend::Worker { .. })
+                .then(|| format!("http://projects-policy-store.internal/browser-session/{id}"));
+            Slot {
+                storage: self.0.clone(),
+                id,
+                worker_endpoint,
+                worker_version: Default::default(),
+            }
+        })
+    }
+}
+
+impl Slot {
+    #[cfg(test)]
+    pub(super) async fn connector_expiry_for_test(&self) -> Option<u64> {
+        self.read().await.unwrap().map(|record| record.expires)
+    }
+
+    #[cfg(test)]
+    pub(super) async fn expire_for_test(&self) {
+        let mut record = self.read().await.unwrap().expect("fixture session");
+        record.expires = now();
+        self.write(record, true).await.unwrap();
+    }
+
+    fn is_owned_browser_session(&self, session: &Session) -> bool {
+        self.storage
+            .owned_browser_scopes
+            .as_ref()
+            .is_some_and(|scopes| {
+                crate::oauth_scopes::same_scopes(
+                    scopes.iter().map(String::as_str),
+                    session.token_set.scope.as_deref().unwrap_or_default(),
+                    session.token_set.sub.as_str(),
+                )
+            })
+    }
+
+    pub(super) async fn browser_identity(&self) -> io::Result<Option<(Did, bool)>> {
+        Ok(self.read().await?.map(|record| {
+            let owned = self.is_owned_browser_session(&record.session);
+            (record.session.token_set.sub, owned)
+        }))
+    }
+
+    pub(super) fn max_age(&self) -> u64 {
+        self.storage.max_age
+    }
+
+    fn path(&self, directory: &std::path::Path) -> PathBuf {
+        directory.join(format!("{}.enc", self.id))
+    }
+
+    fn aad(&self) -> Vec<u8> {
+        [self.storage.binding.as_slice(), self.id.as_bytes()].concat()
+    }
+
+    pub(super) async fn lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        if self.worker_endpoint.is_some() {
+            // OAuth rotation must be serialized before contacting the PDS,
+            // even when separate requests reconstruct the same workspace slot.
+            const STRIPES: usize = 64;
+            static POLICY_LOCKS: [Mutex<()>; STRIPES] = [const { Mutex::const_new(()) }; STRIPES];
+            static CONNECTOR_LOCKS: [Mutex<()>; STRIPES] =
+                [const { Mutex::const_new(()) }; STRIPES];
+            // Connector restoration can run a policy read while holding its lock.
+            let locks = if self.id.starts_with("policy-") {
+                &POLICY_LOCKS
+            } else {
+                &CONNECTOR_LOCKS
+            };
+            let digest = fingerprint(&self.id);
+            return locks[usize::from(digest[0]) % STRIPES].lock().await;
+        }
+        self.storage.operations.lock().await
+    }
+
+    fn validate(&self, session: &Session, subject: &Did) -> io::Result<()> {
+        let token = &session.token_set;
+        if &token.sub == subject
+            && Url::parse(&token.iss).ok().as_ref() == Some(&self.storage.pds)
+            && Url::parse(&token.aud).ok().as_ref() == Some(&self.storage.pds)
+            && (self.is_owned_browser_session(session)
+                || crate::oauth_scopes::same_scopes(
+                    self.storage.scopes.iter().map(String::as_str),
+                    token.scope.as_deref().unwrap_or_default(),
+                    subject.as_str(),
+                ))
+            && serde_json::to_value(&token.token_type).ok() == Some(serde_json::json!("DPoP"))
+            && !token.access_token.is_empty()
+            && token
+                .refresh_token
+                .as_ref()
+                .is_some_and(|value| !value.is_empty())
+        {
+            Ok(())
+        } else {
+            Err(io::Error::other("invalid Projects browser grant"))
+        }
+    }
+
+    fn worker_version(&self) -> Option<reqwest::header::HeaderValue> {
+        self.worker_version.lock().unwrap().clone()
+    }
+
+    fn worker_endpoint(&self) -> &str {
+        self.worker_endpoint.as_deref().unwrap_or(POLICY_ENDPOINT)
+    }
+
+    async fn worker_read(&self, client: &reqwest::Client) -> io::Result<reqwest::Response> {
+        let response = client
+            .get(self.worker_endpoint())
+            .send()
+            .await
+            .map_err(io::Error::other)?;
+        if !matches!(response.status().as_u16(), 200 | 404) {
+            return Err(io::Error::other("Projects policy store read failed"));
+        }
+        let tag = response
+            .headers()
+            .get(reqwest::header::ETAG)
+            .cloned()
+            .ok_or_else(|| io::Error::other("missing Projects policy store version"))?;
+        *self.worker_version.lock().unwrap() = Some(tag);
+        Ok(response)
+    }
+
+    pub(super) async fn prepare_policy_mutation(&self) -> io::Result<()> {
+        if let Backend::Worker { client, .. } = &self.storage.backend {
+            self.worker_read(client).await?;
+        }
+        Ok(())
+    }
+
+    fn require_worker_version(&self) -> io::Result<reqwest::header::HeaderValue> {
+        self.worker_version()
+            .ok_or_else(|| io::Error::other("missing Projects policy store version"))
+    }
+
+    async fn read(&self) -> io::Result<Option<Record>> {
+        let mut ciphertext = match &self.storage.backend {
+            Backend::Directory { path, .. } => match read_private(&self.path(path), MAX_BYTES) {
+                Ok(value) => value,
+                Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(error),
+            },
+            Backend::Worker { client, .. } => {
+                let mut response = self.worker_read(client).await?;
+                if response.status().as_u16() == 404 {
+                    return Ok(None);
+                }
+                let mut bytes = Vec::new();
+                while let Some(chunk) = response.chunk().await.map_err(io::Error::other)? {
+                    if bytes.len() + chunk.len() > MAX_BYTES {
+                        return Err(io::Error::other("Projects policy grant is too large"));
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
+                bytes
+            }
+        };
+        let record: Record =
+            serde_json::from_slice(unseal(&self.storage.key, &self.aad(), &mut ciphertext)?)
+                .map_err(io::Error::other)?;
+        self.validate(&record.session, &record.session.token_set.sub)?;
+        if record.expires <= now() {
+            self.remove().await?;
+            return Ok(None);
+        }
+        Ok(Some(record))
+    }
+
+    async fn write(&self, record: Record, replace: bool) -> io::Result<()> {
+        let bytes = serde_json::to_vec(&record).map_err(io::Error::other)?;
+        let ciphertext = seal(&self.storage.key, &self.aad(), bytes)?;
+        if ciphertext.len() > MAX_BYTES {
+            return Err(io::Error::other("Projects browser session is too large"));
+        }
+        match &self.storage.backend {
+            Backend::Directory { path, .. } => {
+                atomic_private_write(&self.path(path), &ciphertext, replace)
+            }
+            Backend::Worker { client, .. } => {
+                if !replace && self.worker_read(client).await?.status().is_success() {
+                    return Err(io::Error::new(
+                        ErrorKind::AlreadyExists,
+                        "Projects session already exists",
+                    ));
+                }
+                let response = client
+                    .put(self.worker_endpoint())
+                    .header(reqwest::header::IF_MATCH, self.require_worker_version()?)
+                    .header("content-type", "application/octet-stream")
+                    .body(ciphertext)
+                    .send()
+                    .await
+                    .map_err(io::Error::other)?;
+                if response.status().as_u16() != 204 {
+                    return Err(io::Error::other("Projects policy store write failed"));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub(super) async fn create_connector(
+        &self,
+        session: Session,
+        subject: &Did,
+        secret: &str,
+    ) -> io::Result<()> {
+        if !opaque(secret) {
+            return Err(io::Error::other("invalid Projects connector secret"));
+        }
+        self.validate(&session, subject)?;
+        let worker = matches!(self.storage.backend, Backend::Worker { .. });
+        if worker && self.read().await?.is_some() {
+            return Err(io::Error::other("Projects connector family already exists"));
+        }
+        self.write(
+            Record {
+                expires: now() + CONNECTOR_MAX_AGE,
+                session,
+                connector_secret: Some(fingerprint(secret)),
+            },
+            worker,
+        )
+        .await
+    }
+
+    // Hold the slot lock across proof validation, upstream restoration, and rotation.
+    pub(super) async fn connector_subject(&self, secret: &str) -> io::Result<Option<Did>> {
+        Ok(self
+            .read()
+            .await?
+            .filter(|record| record.matches_connector_secret(secret))
+            .map(|record| record.session.token_set.sub))
+    }
+
+    pub(super) async fn rotate_connector(
+        &self,
+        secret: &str,
+        replacement: &str,
+    ) -> io::Result<bool> {
+        if !opaque(replacement) || secret == replacement {
+            return Err(io::Error::other(
+                "invalid Projects connector replacement secret",
+            ));
+        }
+        let Some(mut record) = self
+            .read()
+            .await?
+            .filter(|record| record.matches_connector_secret(secret))
+        else {
+            return Ok(false);
+        };
+        record.connector_secret = Some(fingerprint(replacement));
+        self.write(record, true).await?;
+        Ok(true)
+    }
+
+    pub(super) async fn revoke_connector(&self, secret: &str) -> io::Result<bool> {
+        let _lock = self.lock().await;
+        if self.connector_subject(secret).await?.is_none() {
+            return Ok(false);
+        }
+        self.remove().await?;
+        Ok(true)
+    }
+
+    pub(super) async fn create(&self, session: Session, subject: &Did) -> io::Result<()> {
+        self.validate(&session, subject)?;
+        self.write(
+            Record {
+                expires: now() + self.max_age(),
+                session,
+                connector_secret: None,
+            },
+            false,
+        )
+        .await
+    }
+
+    pub(super) async fn replace(&self, session: Session, subject: &Did) -> io::Result<()> {
+        self.validate(&session, subject)?;
+        self.write(
+            Record {
+                expires: now() + self.max_age(),
+                session,
+                connector_secret: None,
+            },
+            true,
+        )
+        .await
+    }
+
+    pub(super) async fn subject(&self) -> io::Result<Option<Did>> {
+        Ok(self
+            .read()
+            .await?
+            .map(|record| record.session.token_set.sub))
+    }
+
+    pub(super) async fn remove_browser(&self) -> io::Result<()> {
+        if let Backend::Worker { client, .. } = &self.storage.backend
+            && self.worker_read(client).await?.status().as_u16() == 404
+        {
+            return Ok(());
+        }
+        self.remove().await
+    }
+
+    pub(super) async fn remove(&self) -> io::Result<()> {
+        match &self.storage.backend {
+            Backend::Directory { path, .. } => match fs::remove_file(self.path(path)) {
+                Ok(()) => fs::File::open(path)?.sync_all(),
+                Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error),
+            },
+            Backend::Worker { client, .. } => {
+                let response = client
+                    .delete(self.worker_endpoint())
+                    .header(reqwest::header::IF_MATCH, self.require_worker_version()?)
+                    .send()
+                    .await
+                    .map_err(io::Error::other)?;
+                if response.status().as_u16() != 204 {
+                    return Err(io::Error::other("Projects policy store removal failed"));
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl Store<Did, Session> for Slot {
+    type Error = io::Error;
+
+    async fn get(&self, key: &Did) -> io::Result<Option<Session>> {
+        Ok(self
+            .read()
+            .await?
+            .filter(|record| record.session.token_set.sub == *key)
+            .map(|record| record.session))
+    }
+
+    async fn set(&self, key: Did, session: Session) -> io::Result<()> {
+        self.validate(&session, &key)?;
+        let expected_version = self.worker_version();
+        let Some(record) = self.read().await?.filter(|record| {
+            record.session.token_set.sub == key
+                && self.is_owned_browser_session(&record.session)
+                    == self.is_owned_browser_session(&session)
+        }) else {
+            return Err(io::Error::other(
+                "Projects browser session expired or signed out",
+            ));
+        };
+        if self.worker_version() != expected_version {
+            return Err(io::Error::other(
+                "Projects policy grant changed during refresh",
+            ));
+        }
+        self.write(Record { session, ..record }, true).await
+    }
+
+    async fn del(&self, key: &Did) -> io::Result<()> {
+        let expected_version = self.worker_version();
+        if self.subject().await?.as_ref() == Some(key) && self.worker_version() == expected_version
+        {
+            self.remove().await?;
+        }
+        Ok(())
+    }
+
+    async fn clear(&self) -> io::Result<()> {
+        self.remove().await
+    }
+}
+
+impl SessionStore for Slot {}

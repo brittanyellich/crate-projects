@@ -1,0 +1,42 @@
+{
+  "lexicon": 1,
+  "id": "social.crate.planner.routine",
+  "defs": {
+    "main": {
+      "type": "record",
+      "key": "tid",
+      "record": {
+        "type": "object",
+        "required": [
+          "year",
+          "habit",
+          "cadence",
+          "anchor"
+        ],
+        "properties": {
+          "year": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9999
+          },
+          "habit": {
+            "type": "string",
+            "maxLength": 2048
+          },
+          "cadence": {
+            "type": "string",
+            "maxLength": 80
+          },
+          "anchor": {
+            "type": "string",
+            "maxLength": 2048
+          },
+          "intention": {
+            "type": "string",
+            "maxLength": 512
+          }
+        }
+      }
+    }
+  }
+}

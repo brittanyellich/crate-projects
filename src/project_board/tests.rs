@@ -1,0 +1,238 @@
+use axum::{body::Body, http::Request};
+use tower::ServiceExt;
+
+use super::*;
+
+async fn request(
+    app: &Router,
+    board: &str,
+    token: &str,
+    change: Option<Value>,
+) -> (StatusCode, Value) {
+    let builder = Request::builder()
+        .uri(format!("/boards/{board}"))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, "application/json");
+    let request = match change {
+        Some(value) => builder.method("POST").body(Body::from(value.to_string())),
+        None => builder.body(Body::empty()),
+    };
+    let response = app.clone().oneshot(request.unwrap()).await.unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 1_000_000)
+        .await
+        .unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+#[tokio::test]
+async fn local_board_keeps_the_same_attributed_history_across_interfaces() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("private");
+    Store::init(&path).unwrap();
+    let data: Value =
+        serde_json::from_slice(&std::fs::read(path.join("board.json")).unwrap()).unwrap();
+    let token = |index: usize| data["members"][index]["token"].as_str().unwrap();
+    let app = router(Store::open(&path).unwrap());
+    let mcp = Mcp {
+        store: Store::open(&path).unwrap(),
+        token: token(1).into(),
+    };
+    let (status, human) = request(&app, "crate", token(0), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(human["needs_me"], json!(["crate-api"]));
+    let agent = mcp.store.access(&mcp.token, "crate", None).unwrap();
+    assert_ne!(agent["viewer"], human["viewer"]);
+    assert_eq!(agent["needs_me"], json!([]));
+    assert_eq!(
+        request(&app, "crate", "", None).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        request(&app, "crate", token(2), None).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        request(&app, "other", token(2), None).await.0,
+        StatusCode::OK
+    );
+    assert!(matches!(
+        mcp.store.access(&mcp.token, "other", None),
+        Err(Error::Missing)
+    ));
+
+    let answer = |revision| {
+        json!({
+            "revision": revision, "workstream": "crate-api",
+            "operation": {"action": "answer", "text": "Use the demo host."}
+        })
+    };
+    assert_eq!(
+        request(&app, "crate", token(1), Some(answer(1))).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        request(&app, "crate", token(2), Some(answer(1))).await.0,
+        StatusCode::NOT_FOUND
+    );
+    let record = |revision, evidence| {
+        serde_json::from_value(json!({
+            "revision": revision, "workstream": "crate-api",
+            "operation": {"action": "record", "progress": {
+                "summary": "Checked the runner again.",
+                "evidence": [evidence], "next_step": "Review Brittany's answer."
+            }}
+        }))
+        .unwrap()
+    };
+    assert_eq!(
+        mcp.store
+            .access(&mcp.token, "crate", Some(record(1, "javascript:alert(1)"))),
+        Err(Error::Invalid)
+    );
+    let updated = mcp
+        .store
+        .access(
+            &mcp.token,
+            "crate",
+            Some(record(1, "https://example.com/run")),
+        )
+        .unwrap();
+    assert_eq!(
+        updated["workstreams"]["crate-api"]["milestones"][1]["author"],
+        agent["viewer"]
+    );
+    assert_eq!(
+        request(&app, "crate", token(0), Some(answer(1))).await.0,
+        StatusCode::CONFLICT
+    );
+
+    let (status, answered) = request(&app, "crate", token(0), Some(answer(2))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(answered["needs_me"], json!([]));
+    assert_eq!(
+        request(&app, "crate", token(0), Some(answer(3))).await.0,
+        StatusCode::CONFLICT
+    );
+    drop(app);
+    drop(mcp);
+    let restarted = Store::open(&path).unwrap();
+    let snapshot = restarted.access(token(1), "crate", None).unwrap();
+    let stream = &snapshot["workstreams"]["crate-api"];
+    assert_eq!(stream["milestones"][1]["author"], agent["viewer"]);
+    assert_eq!(
+        stream["decisions"][0]["answer"],
+        answered["workstreams"]["crate-api"]["decisions"][0]["answer"]
+    );
+    assert_eq!(stream["decisions"][0]["answer"]["author"], human["viewer"]);
+
+    let ask = serde_json::from_value(json!({
+        "revision": 3, "workstream": "crate-api", "operation": {
+            "action": "ask", "question": "Who owns the follow-up?", "addressed_to": human["viewer"]
+        }
+    }))
+    .unwrap();
+    restarted.access(token(1), "crate", Some(ask)).unwrap();
+    let reopened = restarted.access(token(0), "crate", None).unwrap();
+    assert_eq!(reopened["needs_me"], json!(["crate-api"]));
+    assert_eq!(
+        reopened["workstreams"]["crate-api"]["decisions"][0]["answer"]["text"],
+        "Use the demo host."
+    );
+}
+
+#[tokio::test]
+async fn board_picker_and_checklists_stay_scoped_to_the_selected_board() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("private");
+    Store::init(&path).unwrap();
+    let data: Value =
+        serde_json::from_slice(&std::fs::read(path.join("board.json")).unwrap()).unwrap();
+    let token = |index: usize| data["members"][index]["token"].as_str().unwrap();
+    let store = Store::open(&path).unwrap();
+    let app = router(store.clone());
+    let visible = |index| store.access(token(index), "", None).unwrap()["boards"].clone();
+    assert_eq!(
+        visible(0),
+        json!([
+            {"id":"crate","title":"Crate projects"},
+            {"id":"sandbox","title":"Shared practice board"}
+        ])
+    );
+    assert_eq!(visible(1), visible(0));
+    assert_eq!(visible(2), json!([{"id":"other","title":"Other board"}]));
+
+    let add = json!({
+        "revision": 1, "workstream": "planner",
+        "operation": {"action": "add_task", "task": "review", "title": "Review the checklist"}
+    });
+    let (status, added) = request(&app, "crate", token(0), Some(add)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(added["workstreams"]["planner"]["total"], 3);
+    assert_eq!(
+        added["workstreams"]["planner"]["checklist"]["review"]["author"],
+        added["viewer"]
+    );
+    let apply = |value| {
+        store
+            .access(
+                token(1),
+                "crate",
+                Some(serde_json::from_value(value).unwrap()),
+            )
+            .unwrap()
+    };
+    let updated = apply(json!({
+        "revision": 2, "workstream": "planner",
+        "operation": {"action": "set_task", "task": "review", "done": true}
+    }));
+    let project = &updated["workstreams"]["planner"];
+    assert_eq!(project["completed"], 2);
+    assert_eq!(project["checklist"]["review"]["author"], updated["viewer"]);
+    assert_eq!(updated["needs_me"], json!([]));
+    assert_eq!(
+        store.access(token(0), "sandbox", None).unwrap()["revision"],
+        1
+    );
+    assert_eq!(
+        request(&app, "crate", token(0), None).await.1["workstreams"]["planner"],
+        *project
+    );
+}
+
+#[tokio::test]
+async fn human_can_queue_a_self_assigned_task_once() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("private");
+    Store::init(&path).unwrap();
+    let data: Value =
+        serde_json::from_slice(&std::fs::read(path.join("board.json")).unwrap()).unwrap();
+    let token = |index: usize| data["members"][index]["token"].as_str().unwrap();
+    let app = router(Store::open(&path).unwrap());
+    let (_, human) = request(&app, "crate", token(0), None).await;
+    let add = |owner: &Value| {
+        json!({
+            "revision": 1, "request_id": "back-at-desk",
+            "operation": {"action": "future", "change": {
+                "kind":"add", "item":"back-at-desk", "title":"Review batch", "owner":owner, "note":"Review privately."
+            }}
+        })
+    };
+    assert_eq!(
+        request(&app, "crate", token(1), Some(add(&human["viewer"])))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    let change = add(&human["viewer"]);
+    let (status, saved) = request(&app, "crate", token(0), Some(change.clone())).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(saved["future"]["back-at-desk"]["owner"], human["viewer"]);
+    assert_eq!(
+        saved["future"]["back-at-desk"]["updates"][0]["author"],
+        human["viewer"]
+    );
+    let (_, repeated) = request(&app, "crate", token(0), Some(change)).await;
+    assert_eq!(repeated["revision"], saved["revision"]);
+    assert_eq!(repeated["future"], saved["future"]);
+}

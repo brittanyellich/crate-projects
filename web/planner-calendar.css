@@ -1,0 +1,55 @@
+.calendar-grid{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:0 8px;margin-block:8px;font-size:.85rem}
+.calendar-hour,.calendar-slot{border-top:1px solid #e6e8f4;min-height:28px;padding:4px 0}
+.calendar-hour{color:#5b6080;font-variant-numeric:tabular-nums}
+.calendar-event{display:block;background:#e9ebff;color:#242b6e;border:0;border-left:3px solid #4f5bd5;border-radius:6px;margin:0 0 4px;padding:4px 8px;box-shadow:none;overflow-wrap:anywhere}
+.calendar-event summary{cursor:pointer;font-weight:700}
+.calendar-event a{color:inherit;font-weight:700;display:none;width:fit-content;padding:2px 0}
+.calendar-detail{display:none;margin-block:3px}
+.calendar-event:hover .calendar-detail,.calendar-event:focus-within .calendar-detail,.calendar-event[open] .calendar-detail{display:block}
+.calendar-event:not([open]):hover,.calendar-event:not([open]):focus-within{content-visibility:visible}
+
+.task-checklist{margin:.35rem 0 .6rem;padding:0 0 0 .8rem;border:0;border-left:2px solid #e6e8f4;border-radius:0;box-shadow:none}
+.task-checklist summary{cursor:pointer;font-size:.85rem;color:#505781}
+.task-checklist label{display:block;margin:.4rem 0}
+.task-checklist form{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:.5rem 0}
+.task-checklist input:not([type=checkbox]){max-width:100%}
+.win-star{background:transparent;border:0;color:#765000;cursor:pointer;min-width:36px;min-height:36px;font:inherit;font-size:1.2rem;padding:0}
+@media(hover:hover){
+ .win-star[aria-pressed=false]{opacity:0}
+ li:hover .win-star,li:focus-within .win-star{opacity:1}
+}
+
+.calendar-event:hover > a,.calendar-event:focus-within > a{display:block}
+
+#home-task-form,.task-checklist form{
+ display:flex;align-items:end;flex-wrap:wrap;gap:8px 10px;
+}
+#home-task-form{margin:10px 0 14px}
+#home-task-form label,.task-checklist form input{flex:1 1 10rem;min-width:0}
+#home-task-form label{display:grid;gap:4px;font-weight:650}
+#home-task-form input,.task-checklist form input{
+ box-sizing:border-box;width:100%;min-height:40px;padding:8px 10px;
+ border:1px solid #c8cdeb;border-radius:10px;
+}
+#home-task-form button,.task-checklist form button{
+ min-height:40px;padding:7px 13px;border:1px solid transparent;border-radius:999px;
+ background:#e9ebff;color:#2a3390;font:650 .875rem Jakarta,system-ui,sans-serif;
+ box-shadow:none;cursor:pointer;
+}
+#home-task-form button{background:#4f5bd5;color:white}
+.task-checklist form button:hover{background:#dfe2ff}
+#home-task-form :focus-visible,.task-checklist :focus-visible{outline:2px solid #4f5bd5;outline-offset:2px}
+#home-task-form[hidden]{display:none}
+
+.planner-agenda{list-style:none;padding:0;margin:0;display:grid;gap:8px}
+.agenda-row{display:grid;grid-template-columns:minmax(4rem,max-content) minmax(0,1fr);gap:10px;align-items:start;margin:0;padding:0;border:0}
+.agenda-row time{padding-top:11px;color:#5b6080;font-size:.85rem;font-weight:700;font-variant-numeric:tabular-nums;text-align:right;white-space:nowrap}
+.agenda-event{display:flex;justify-content:space-between;align-items:start;gap:8px;min-width:0;background:#eef0ff;color:#242b6e;border-left:3px solid #6570db;border-radius:10px;padding:8px 10px;overflow-wrap:anywhere}
+.agenda-event[data-kind=timeBlocks]{background:#f1eafa;border-color:#8d65bb;color:#593c78}
+.agenda-event[data-kind=scheduleItems]{background:#e8f4f1;border-color:#4a9080;color:#20594e}
+.agenda-event small{display:block;margin-top:2px;font-size:.76rem}
+.agenda-event a{font-size:.8rem;color:inherit}
+.agenda-remove{width:32px;min-height:32px;flex:none;padding:0;border:0;background:transparent;color:inherit;font-size:1.15rem}
+.agenda-remove:hover,.agenda-remove:focus-visible{background:#fff}
+
+@media(hover:hover){.agenda-event a{opacity:0}.agenda-event:hover a,.agenda-event:focus-within a{opacity:1}}

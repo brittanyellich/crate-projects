@@ -1,0 +1,168 @@
+{
+  "lexicon": 1,
+  "id": "social.crate.planner.intentions",
+  "defs": {
+    "main": {
+      "type": "record",
+      "key": "any",
+      "record": {
+        "type": "object",
+        "required": [
+          "year",
+          "word",
+          "values",
+          "yes",
+          "no",
+          "habits",
+          "focus"
+        ],
+        "properties": {
+          "year": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9999
+          },
+          "word": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "values": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 2048
+            },
+            "maxLength": 20
+          },
+          "yes": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 2048
+            },
+            "maxLength": 20
+          },
+          "no": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 2048
+            },
+            "maxLength": 20
+          },
+          "habits": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 2048
+            },
+            "maxLength": 20
+          },
+          "focus": {
+            "type": "array",
+            "items": {
+              "type": "ref",
+              "ref": "#focus"
+            },
+            "maxLength": 8
+          },
+          "reviewCadence": {
+            "type": "ref",
+            "ref": "#reviewCadence"
+          },
+          "quarterFocus": {
+            "type": "array",
+            "maxLength": 4,
+            "items": {
+              "type": "ref",
+              "ref": "#quarterFocus"
+            }
+          }
+        }
+      }
+    },
+    "focus": {
+      "type": "object",
+      "required": [
+        "area",
+        "focus",
+        "why"
+      ],
+      "properties": {
+        "area": {
+          "type": "string",
+          "maxLength": 40,
+          "enum": [
+            "personal",
+            "recreation",
+            "workLearning",
+            "relationships",
+            "health",
+            "growth",
+            "financial",
+            "environment"
+          ]
+        },
+        "focus": {
+          "type": "string",
+          "maxLength": 2048
+        },
+        "why": {
+          "type": "string",
+          "maxLength": 2048
+        }
+      }
+    },
+    "reviewCadence": {
+      "type": "object",
+      "required": [],
+      "properties": {
+        "weeklyDay": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 7
+        },
+        "monthlyTiming": {
+          "type": "string",
+          "maxLength": 32,
+          "enum": [
+            "lastDay",
+            "firstWeekend"
+          ]
+        }
+      }
+    },
+    "quarterFocus": {
+      "type": "object",
+      "required": [
+        "quarter",
+        "areas"
+      ],
+      "properties": {
+        "quarter": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4
+        },
+        "areas": {
+          "type": "array",
+          "maxLength": 3,
+          "items": {
+            "type": "string",
+            "maxLength": 40,
+            "enum": [
+              "personal",
+              "recreation",
+              "workLearning",
+              "relationships",
+              "health",
+              "growth",
+              "financial",
+              "environment"
+            ]
+          }
+        }
+      }
+    }
+  }
+}

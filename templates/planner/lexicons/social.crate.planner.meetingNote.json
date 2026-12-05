@@ -1,0 +1,45 @@
+{
+  "lexicon": 1,
+  "id": "social.crate.planner.meetingNote",
+  "defs": {
+    "main": {
+      "type": "record",
+      "key": "tid",
+      "record": {
+        "type": "object",
+        "required": [
+          "date",
+          "eventId",
+          "title",
+          "noteLink"
+        ],
+        "properties": {
+          "date": {
+            "type": "string",
+            "maxLength": 10
+          },
+          "eventId": {
+            "type": "string",
+            "maxLength": 512
+          },
+          "title": {
+            "type": "string",
+            "maxLength": 256
+          },
+          "noteLink": {
+            "type": "string",
+            "maxLength": 2048
+          },
+          "actionItems": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 512
+            },
+            "maxLength": 50
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,46 @@
+{
+  "lexicon": 1,
+  "id": "social.crate.projects.invitationAcceptance",
+  "description": "The intended recipient's acknowledgment of an owner-issued invitation in the same private Space.",
+  "defs": {
+    "main": {
+      "type": "record",
+      "key": "tid",
+      "record": {
+        "type": "object",
+        "required": [
+          "invitation",
+          "acceptedAt"
+        ],
+        "properties": {
+          "invitation": {
+            "type": "ref",
+            "ref": "#invitationReference"
+          },
+          "acceptedAt": {
+            "type": "string",
+            "format": "datetime"
+          }
+        }
+      }
+    },
+    "invitationReference": {
+      "type": "object",
+      "required": [
+        "uri",
+        "cid"
+      ],
+      "properties": {
+        "uri": {
+          "type": "string",
+          "maxLength": 512,
+          "description": "The private Space record URI of the owner-issued invitation."
+        },
+        "cid": {
+          "type": "string",
+          "format": "cid"
+        }
+      }
+    }
+  }
+}

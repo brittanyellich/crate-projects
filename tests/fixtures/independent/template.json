@@ -1,0 +1,16 @@
+{
+  "id": "reading-list",
+  "version": "0.1.0",
+  "spaceType": "org.independent-publisher.reading.library",
+  "policy": "personalspace",
+  "collections": {
+    "org.example.books.readingEntry": {
+      "examples": [
+        {
+          "$type": "org.example.books.readingEntry",
+          "title": "Offline example"
+        }
+      ]
+    }
+  }
+}

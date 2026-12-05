@@ -1,0 +1,28 @@
+{
+  "lexicon": 1,
+  "id": "social.crate.planner.realignDraft",
+  "defs": {
+    "main": {
+      "type": "record",
+      "key": "literal:2027",
+      "record": {
+        "type": "object",
+        "required": [
+          "year",
+          "stateJson"
+        ],
+        "properties": {
+          "year": {
+            "type": "integer",
+            "minimum": 2027,
+            "maximum": 2027
+          },
+          "stateJson": {
+            "type": "string",
+            "maxLength": 524288
+          }
+        }
+      }
+    }
+  }
+}

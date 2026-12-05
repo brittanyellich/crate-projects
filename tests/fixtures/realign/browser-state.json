@@ -1,0 +1,202 @@
+{
+  "checkin": {
+    "word": "Synthetic checkin.word",
+    "emo": "Synthetic checkin.emo",
+    "mental": "Synthetic checkin.mental",
+    "phys": "Synthetic checkin.phys",
+    "spirit": "Synthetic checkin.spirit",
+    "heavy": "Synthetic checkin.heavy",
+    "lift": "Synthetic checkin.lift",
+    "flat": "Synthetic checkin.flat",
+    "feel": "Synthetic checkin.feel",
+    "energy": 6
+  },
+  "updatedAt": 1795841215458,
+  "look": {
+    "words": {
+      "0": "Synthetic look.words.0",
+      "1": "Synthetic look.words.1",
+      "2": "Synthetic look.words.2"
+    },
+    "felt": {
+      "0": "Synthetic look.felt.0",
+      "1": "Synthetic look.felt.1",
+      "2": "Synthetic look.felt.2"
+    },
+    "wins": "Synthetic look.wins",
+    "highlights": "Synthetic look.highlights",
+    "hard": "Synthetic look.hard",
+    "lessons": "Synthetic look.lessons",
+    "growth": "Synthetic look.growth",
+    "grateful": "Synthetic look.grateful",
+    "working": "Synthetic look.working",
+    "notworking": "Synthetic look.notworking"
+  },
+  "compass": {
+    "personal": {
+      "note": "Synthetic compass.personal.note",
+      "now": 4,
+      "goal": 8
+    },
+    "fun": {
+      "note": "Synthetic compass.fun.note",
+      "now": 4,
+      "goal": 8
+    },
+    "work": {
+      "note": "Synthetic compass.work.note",
+      "now": 4,
+      "goal": 8
+    },
+    "family": {
+      "note": "Synthetic compass.family.note",
+      "now": 4,
+      "goal": 8
+    },
+    "health": {
+      "note": "Synthetic compass.health.note",
+      "now": 4,
+      "goal": 8
+    },
+    "spirit": {
+      "note": "Synthetic compass.spirit.note",
+      "now": 4,
+      "goal": 8
+    },
+    "money": {
+      "note": "Synthetic compass.money.note",
+      "now": 4,
+      "goal": 8
+    },
+    "space": {
+      "note": "Synthetic compass.space.note",
+      "now": 4,
+      "goal": 8
+    }
+  },
+  "compassq": {
+    "surprise": "Synthetic compassq.surprise",
+    "tenpct": "Synthetic compassq.tenpct"
+  },
+  "focus": [
+    "fun",
+    "health",
+    "space"
+  ],
+  "release": {
+    "goals": "Synthetic release.goals",
+    "expect": "Synthetic release.expect",
+    "stories": "Synthetic release.stories",
+    "prove": "Synthetic release.prove",
+    "permission": "Synthetic release.permission"
+  },
+  "spark": {
+    "curious": "Synthetic spark.curious",
+    "ignored": "Synthetic spark.ignored",
+    "play": "Synthetic spark.play",
+    "excited": "Synthetic spark.excited"
+  },
+  "intent": {
+    "feel": {
+      "0": "Synthetic intent.feel.0",
+      "1": "Synthetic intent.feel.1",
+      "2": "Synthetic intent.feel.2"
+    },
+    "more": "Synthetic intent.more",
+    "less": "Synthetic intent.less",
+    "traits": "Synthetic intent.traits",
+    "habits": {
+      "0": "Synthetic intent.habits.0",
+      "1": "Synthetic intent.habits.1",
+      "2": "Synthetic intent.habits.2"
+    },
+    "yes": "Synthetic intent.yes",
+    "no": "Synthetic intent.no",
+    "needs": "Synthetic intent.needs",
+    "grace": "Synthetic intent.grace",
+    "letgo": "Synthetic intent.letgo",
+    "embrace": "Synthetic intent.embrace",
+    "values": {
+      "0": "Synthetic intent.values.0",
+      "1": "Synthetic intent.values.1",
+      "2": "Synthetic intent.values.2",
+      "3": "Synthetic intent.values.3",
+      "4": "Synthetic intent.values.4"
+    },
+    "words": "Synthetic intent.words",
+    "word": "Synthetic intent.word",
+    "meaning": "Synthetic intent.meaning"
+  },
+  "goals": {
+    "fun": {
+      "focus": "Synthetic goals.fun.focus",
+      "why": "Synthetic goals.fun.why",
+      "items": [
+        {
+          "t": "Synthetic sketchbook",
+          "type": "progress"
+        }
+      ]
+    },
+    "health": {
+      "focus": "Synthetic goals.health.focus",
+      "why": "Synthetic goals.health.why",
+      "items": [
+        {
+          "t": "Synthetic trail walk",
+          "type": "stretch"
+        }
+      ]
+    },
+    "space": {
+      "focus": "Synthetic goals.space.focus",
+      "why": "Synthetic goals.space.why",
+      "items": [
+        {
+          "t": "Synthetic clear shelf",
+          "type": "maintain"
+        }
+      ]
+    },
+    "personal": {
+      "focus": "Synthetic goals.personal.focus",
+      "why": "Synthetic goals.personal.why"
+    },
+    "work": {
+      "focus": "Synthetic goals.work.focus",
+      "why": "Synthetic goals.work.why"
+    },
+    "family": {
+      "focus": "Synthetic goals.family.focus",
+      "why": "Synthetic goals.family.why"
+    },
+    "spirit": {
+      "focus": "Synthetic goals.spirit.focus",
+      "why": "Synthetic goals.spirit.why"
+    },
+    "money": {
+      "focus": "Synthetic goals.money.focus",
+      "why": "Synthetic goals.money.why"
+    }
+  },
+  "rhythm": {
+    "grounded": "Synthetic rhythm.grounded",
+    "energy": "Synthetic rhythm.energy",
+    "over": "Synthetic rhythm.over",
+    "bounds": "Synthetic rhythm.bounds",
+    "noburn": "Synthetic rhythm.noburn"
+  },
+  "routines": [
+    {
+      "intent": "Synthetic routines.0.intent",
+      "habit": "Synthetic routines.0.habit",
+      "when": "Synthetic routines.0.when",
+      "anchor": "Synthetic routines.0.anchor",
+      "why": "Synthetic routines.0.why"
+    }
+  ],
+  "letter": {
+    "letter": "Synthetic letter\nSecond line & <tags>.",
+    "affirm": "Synthetic letter.affirm"
+  }
+}

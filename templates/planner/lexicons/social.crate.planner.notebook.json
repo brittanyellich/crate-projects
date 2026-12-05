@@ -1,0 +1,27 @@
+{
+  "lexicon": 1,
+  "id": "social.crate.planner.notebook",
+  "defs": {
+    "main": {
+      "type": "space",
+      "key": "literal:self",
+      "title": "Planner",
+      "collections": [
+        "social.crate.planner.checkin",
+        "social.crate.planner.reflection",
+        "social.crate.planner.compass",
+        "social.crate.planner.intentions",
+        "social.crate.planner.goal",
+        "social.crate.planner.routine",
+        "social.crate.planner.routineLog",
+        "social.crate.planner.letter",
+        "social.crate.planner.realignStep",
+        "social.crate.planner.realignDraft",
+        "social.crate.planner.task",
+        "social.crate.planner.day",
+        "social.crate.planner.meetingNote",
+        "social.crate.planner.calendarDay"
+      ]
+    }
+  }
+}

@@ -1,0 +1,595 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Today · Planner</title>
+<style>
+@font-face{font-family:Fraunces;src:url('/planner/assets/fraunces.woff2') format('woff2');font-weight:100 900;font-display:swap}
+@font-face{font-family:Jakarta;src:url('/planner/assets/plus-jakarta-sans.woff2') format('woff2');font-weight:200 800;font-display:swap}
+:root{background:#f4f5fb;color:#1b1e3d;font:16px/1.5 Jakarta,system-ui,sans-serif}
+*{box-sizing:border-box}body{margin:0}
+main{max-width:1200px;margin:auto;padding:clamp(24px,5vw,48px) clamp(16px,4vw,32px) 56px}
+h1,h2,h3{font-family:Fraunces,Georgia,serif;line-height:1.15}
+h1{font-size:clamp(2.1rem,5vw,3.5rem);margin:0}
+h2{font-size:clamp(1.5rem,3vw,1.9rem);margin:0 0 1rem}
+main section,main details,#connect{background:white;border:1px solid #e6e8f4;border-radius:24px;padding:clamp(18px,4vw,32px);margin:1rem 0;box-shadow:0 10px 26px #1b1e3d0c}
+label{display:block;margin:.75rem 0;font-weight:650}
+label input:not([type=checkbox]),label select,label textarea{display:block;margin-top:.35rem}
+input,select,textarea,button{font:inherit;color:inherit;max-width:100%}
+input:not([type=checkbox]),select,textarea{background:white;border:1px solid #c8cdeb;border-radius:10px;padding:10px;min-height:44px}
+textarea{width:100%;min-height:5rem}
+button{border:1px solid #d5d9f0;background:#e9ebff;color:#2a3390;border-radius:999px;padding:8px 16px;min-height:44px;font-weight:650;cursor:pointer}
+#day-form button[type=submit],#day-form button:not([type]),#connect button{background:linear-gradient(90deg,#4f5bd5,#6a5bd8);color:white;border-color:transparent}
+:focus-visible{outline:3px solid #4f5bd5;outline-offset:3px}
+#status{color:#5b6080}
+ul{padding-inline-start:1.4rem}li{margin:.5rem 0;overflow-wrap:anywhere}.actions{display:flex;gap:.4rem;flex-wrap:wrap;margin:.3rem 0}
+[hidden]{display:none!important}
+@font-face{font-family:Fraunces;src:url('/planner/assets/fraunces.woff2') format('woff2');font-weight:100 900;font-display:swap}
+@font-face{font-family:Jakarta;src:url('/planner/assets/plus-jakarta-sans.woff2') format('woff2');font-weight:200 800;font-display:swap}
+
+
+@media(min-width:800px){
+ html{font-size:15px}
+ main h1{font-size:clamp(2rem,4vw,3rem)}
+}
+@media(min-width:800px){
+ main{padding-top:32px}
+ main section,main #picker,main form.panel{padding:24px}
+}
+.section-heading{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:12px}
+.section-heading h2{margin:0}
+.icon-button{display:inline-grid;place-items:center;min-width:44px;padding:0;font-size:1.2rem}
+#day-summary div{margin:.5rem 0}#day-summary dt{font-weight:700}#day-summary dd{margin:0;white-space:pre-wrap;overflow-wrap:anywhere}
+html{scrollbar-gutter:stable}
+.win-star{margin-inline-start:8px;background:transparent;border-color:transparent;color:#3b47b8}
+.win-star[aria-pressed=true]{color:#8a5c00;background:#fff1cc}
+@media(min-width:800px){
+ body{font-size:14px}
+ main h1{font-size:clamp(1.85rem,3.6vw,2.65rem)}
+ main h2{font-size:1.45rem}
+}
+@media(min-width:800px){
+ main{padding-top:26px}
+ main section,main #picker,main form.panel{padding:19px}
+ main section h2{margin-block-start:0}
+ main textarea{min-height:3.5rem}
+}
+#schedule-heading+.actions{gap:10px;margin:0}
+.task-controls{display:inline-flex;align-items:center;flex-wrap:wrap;gap:8px;max-width:100%}
+#open li,#earlier-tasks li,#someday-tasks li{margin-block:10px}
+#someday{box-shadow:none;padding:12px 16px}
+#someday summary{cursor:pointer;font-weight:700}
+.today-heading{display:flex;align-items:end;justify-content:space-between;flex-wrap:wrap;gap:12px 20px;margin:0 0 16px}
+.today-kicker,#task-count{color:#5b6080;font-size:.85rem;font-weight:700;margin:0 0 4px}
+.date-control{display:flex;align-items:center;gap:8px;margin:0}
+.date-control input{margin-top:0!important}
+#wrap-day{background:#4f5bd5;color:#fff}
+#status:empty,#warning:empty{display:none}
+.today-board{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,2fr);gap:18px;align-items:start}
+.today-board section{margin:0 0 18px;min-width:0}
+#day-summary{display:flex;flex-wrap:wrap;gap:10px 26px;margin:0}
+#day-summary div{margin:0;min-width:5rem}
+#day-summary dd{font-weight:600}
+.day-plan .section-heading{margin-bottom:10px}
+#task-form{display:flex;gap:8px;margin-block:12px;align-items:end}
+#task-form label{flex:1;min-width:0;margin:0}
+#task-form input{width:100%;margin:0}
+.visually-hidden{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap;border:0}
+#tasks,#routines,#meeting-links{list-style:none;padding:0;margin:0}
+.todo-row{padding:10px 0;border-top:1px solid #e6e8f4;margin:0}
+.todo-headline{display:flex;align-items:center;gap:8px}
+.todo-headline strong{flex:1;min-width:0;font-weight:650}
+.todo-headline input{accent-color:#4f5bd5;width:18px;height:18px}
+main details.todo-menu,main .task-checklist{box-shadow:none;background:transparent;border:0;margin:0;padding:0}
+.todo-menu{position:relative;flex:none}
+.todo-menu summary{list-style:none;display:grid;place-items:center;width:44px;height:44px;cursor:pointer;border-radius:50%;font-size:1.3rem}
+.todo-menu summary::-webkit-details-marker{display:none}
+.todo-menu summary:hover,.todo-menu[open] summary{background:#e9ebff}
+.todo-panel{position:absolute;top:100%;right:0;z-index:3;width:min(270px,74vw);padding:12px;border-radius:14px;background:#fff;border:1px solid #daddf0;box-shadow:0 10px 24px #1b1e3d24}
+.todo-panel button{margin:3px 0}
+.todo-panel input:not([type=checkbox]){width:100%}
+main .task-checklist{padding-left:26px}
+main .secondary-panel,main #meeting-panel{box-shadow:none;padding:14px 18px;border-radius:16px}
+.secondary-panel summary,#meeting-panel summary{font-weight:750;cursor:pointer}
+.task-controls{margin-left:8px}
+@media(max-width:760px){.today-board{grid-template-columns:minmax(0,1fr);gap:0}.today-heading{align-items:start}.date-control{font-size:.85rem}}
+</style>
+<link rel="stylesheet" href="/planner/assets/calendar.css">
+<script src="/planner/assets/calendar.js"></script>
+<script src="/planner/assets/tasks.js"></script>
+<link rel="icon" type="image/svg+xml" href="/planner/assets/logo.svg">
+<link rel="stylesheet" href="/planner/assets/header.css">
+<script src="/planner/assets/header.js" defer></script>
+</head>
+<body>
+<header class="planner-header"><nav aria-label="Planner"><a class="planner-brand" href="/home"><img src="/planner/assets/logo.svg" alt="">Planner</a><div class="planner-links"><a href="/home">Home</a><a href="/today" aria-current="page">Today</a><a href="/review">Review</a><a href="/plan">Plan</a><a data-seasonal-realign href="/realign">Realign</a></div><details class="planner-account"><summary aria-label="Account"><span class="planner-avatar" aria-hidden="true">P</span></summary><div class="planner-account-panel"><p>Signed in as <strong data-account-label>Demo account</strong></p><button type="button" data-connect-agent>Connect your agent</button><button type="button" data-sign-out>Sign out</button></div></details></nav></header>
+<main>
+<div class="today-heading"><div><p id="today-week" class="today-kicker">Today</p><h1 id="today-title">Today</h1></div><div id="day-actions" class="actions" hidden><button type="button" id="wrap-day">Wrap up the day</button><label class="date-control">Day <input id="date" type="date"></label></div></div>
+<form id="connect">
+<label>Planner token <input id="token" type="password" autocomplete="off" required></label>
+<button>Connect</button>
+</form>
+<p id="status" role="status"></p>
+<button id="retry" type="button" hidden>Retry last save</button>
+<div id="planner" hidden>
+
+<section class="day-plan" aria-labelledby="day-heading">
+<div class="section-heading"><h2 id="day-heading">Daily plan</h2><button type="button" id="edit-day" aria-label="Edit daily plan" title="Edit daily plan">Edit plan</button></div>
+<dl id="day-summary"></dl><p id="day-empty">No daily plan yet.</p>
+<form id="day-form" hidden>
+<label>Energy <input id="energy" type="number" min="1" max="10"></label>
+<label>One word <input id="word" maxlength="80"></label>
+<label>Today's focus <input id="focus" maxlength="256"></label>
+<label>Quick notes <textarea id="notes" maxlength="8192"></textarea></label>
+<label>One line on the day <textarea id="wrap" maxlength="2048"></textarea></label>
+<button>Save day</button> <button type="button" id="cancel-day">Cancel</button>
+</form>
+</section>
+<div class="today-board"><section aria-labelledby="schedule-heading">
+<div class="section-heading"><h2 id="schedule-heading">Schedule</h2><div class="actions"><button type="button" id="add-event" aria-controls="event-form" aria-expanded="false">Add schedule item</button><button type="button" id="add-block" aria-controls="block-form" aria-expanded="false">Add focus block</button></div></div>
+<div id="schedule" aria-label="Day calendar"></div>
+<form id="event-form" hidden><h3>Add a schedule item</h3>
+<label>Item title <input id="event-title" required maxlength="256"></label>
+<label>Starts <input id="event-start" type="time" required></label>
+<label>Ends <input id="event-end" type="time" required></label>
+<label>Join link <input id="event-link" type="url" maxlength="2048" placeholder="https://"></label>
+<button>Save schedule item</button></form>
+<form id="block-form" hidden><h3>Add a focus block</h3>
+<label>Block title <input id="block-title" required maxlength="256"></label>
+<label>Starts <input id="block-start" type="time" required></label>
+<label>Ends <input id="block-end" type="time" required></label>
+<label>Join link <input id="block-link" type="url" maxlength="2048" placeholder="https://"></label>
+<label for="block-task">Task</label><select id="block-task"><option value="">No linked task</option></select>
+<button>Add focus block</button></form>
+<details id="meeting-panel"><summary>Meeting notes</summary>
+<ul id="meeting-links"></ul>
+<form id="meeting-form" hidden>
+<h3>Link meeting notes</h3>
+<label for="meeting-event">Calendar event</label><select id="meeting-event" required></select>
+<label>Obsidian note link <input id="meeting-url" type="url" maxlength="2048" required></label>
+<label for="meeting-actions">Action items</label><select id="meeting-actions" multiple></select>
+<button>Save meeting link</button>
+</form></details>
+</section>
+<div class="today-task-column"><section aria-labelledby="tasks-heading">
+<div class="section-heading"><h2 id="tasks-heading">To-dos</h2><span id="task-count"></span></div>
+<form id="task-form"><label><span class="visually-hidden">New task</span><input id="task-title" placeholder="Add a to-do" required maxlength="256"></label><button>Add task</button></form>
+<p id="warning" role="status"></p>
+<ul id="tasks"></ul>
+</section>
+<section aria-labelledby="routines-heading">
+<h2 id="routines-heading">Routines</h2><ul id="routines"></ul>
+</section></div></div>
+<details id="wrap-panel" class="secondary-panel">
+<summary id="wrap-heading">Daily wrap</summary>
+<p id="review-complete" hidden>Day reviewed.</p>
+<form id="day-review-form">
+<label>Day review <textarea id="review-note" maxlength="2048"></textarea></label>
+<button>Save day review</button>
+</form>
+<h3>Done</h3><ul id="done"></ul>
+<h3>Still open</h3><ul id="open"></ul>
+<div id="earlier" hidden><h3>Unfinished from earlier days</h3><ul id="earlier-tasks"></ul></div>
+<details id="someday"><summary>Someday</summary><ul id="someday-tasks"></ul></details>
+</details>
+<details class="secondary-panel"><summary>Weekly review evidence</summary>
+<p>See your daily check-ins, completed work and wins for the week you’re closing.</p>
+<form id="evidence-form"><label>ISO week <input id="week" pattern="[0-9]{4}-W[0-9]{2}" required></label><button>Load evidence</button></form>
+<p id="week-stats"></p><ul id="week-wins"></ul><ul id="week-notes"></ul><ul id="week-triage"></ul>
+<a href="/realign?view=weekly#weekly-review">Open weekly reflection prompts</a>
+</details>
+</div>
+</main>
+<script>
+for(const link of document.querySelectorAll('[data-seasonal-realign]')){
+ link.hidden=new Date().getMonth()<10;
+}
+const hostedPlanner=document.documentElement.hasAttribute("data-planner-hosted");
+const demoPlanner=document.documentElement.hasAttribute("data-planner-preview");
+const $=id=>document.getElementById(id);
+const TASK='social.crate.planner.task', DAY='social.crate.planner.day', CALENDAR='social.crate.planner.calendarDay';
+let token='', day=null, taskRows=[], priorityTasks=[], pending=null, busy=false;
+let meetingRows=[], meetingEvents=[];
+const localDate=date=>[date.getFullYear(),String(date.getMonth()+1).padStart(2,'0'),String(date.getDate()).padStart(2,'0')].join('-');
+const weekOf=local=>{
+ const date=new Date(Date.UTC(local.getFullYear(),local.getMonth(),local.getDate()));
+ date.setUTCDate(date.getUTCDate()+4-(date.getUTCDay()||7));
+ const week=Math.ceil(((date-Date.UTC(date.getUTCFullYear(),0,1))/86400000+1)/7);
+ return date.getUTCFullYear()+'-W'+String(week).padStart(2,'0');
+};
+const today=new Date();
+const requested=new URLSearchParams(location.search);
+const requestedDate=requested.get('date');
+$('date').value=/^\d{4}-\d{2}-\d{2}$/.test(requestedDate||'')?requestedDate:localDate(today);
+if(!$('date').value)$('date').value=localDate(today);
+const closed=new Date(today);
+closed.setDate(today.getDate()-(today.getDay()||7));
+$('week').value=weekOf(closed);
+const status=message=>{$('status').textContent=message};
+const selected=()=>$('date').value;
+const tomorrow=()=>{
+ const date=new Date(selected()+'T12:00:00');
+ date.setDate(date.getDate()+1);
+ return localDate(date);
+};
+async function api(suffix='', body){
+ const response=await fetch('/planner/api/daily'+suffix,{
+  method:body?'POST':'GET',
+  headers:{...(hostedPlanner?{}:{Authorization:'Bearer '+token}),...(body?{'Content-Type':'application/json'}:{})},
+  body:body?JSON.stringify(body):undefined
+ });
+ const result=await response.json();
+ if(!response.ok)throw new Error(result.error||'Planner request failed');
+ return result;
+}
+function item(text){
+ const li=document.createElement('li');
+ li.textContent=text;
+ return li;
+}
+function button(label, work){
+ const el=document.createElement('button');
+ el.type='button';el.textContent=label;
+ el.addEventListener('click',()=>run(work));
+ return el;
+}
+async function run(work){
+ if(busy)return;
+ busy=true;
+ try{await work()}catch(error){status(error.message)}finally{busy=false}
+}
+function schedule(context){
+ const events=context.calendarEvents||[];
+ const meetings=context.meetingNotes||[];
+ meetingRows=meetings;meetingEvents=events;
+ $('meeting-event').replaceChildren(...events.map(event=>new Option(event.title,event.id)));
+ $('meeting-actions').replaceChildren(...taskRows.map(row=>new Option(row.value.title,row.rkey)));
+ $('meeting-form').hidden=events.length===0;
+ populateMeetingForm();
+ renderPlannerCalendar($('schedule'),context.days[0]?.value,events,{agenda:true,remove:entry=>run(async()=>{
+  if(!confirm('Delete this item from Planner?'))return;
+  if(entry.field==='events'){
+   const previous={$type:CALENDAR,date:selected(),events};
+   await save({collection:CALENDAR,key:selected(),previous,record:{...previous,events:events.filter((_,index)=>index!==entry.index)}});
+  }else{
+   const previous=context.days[0].value;
+   await save({collection:DAY,key:selected(),previous,record:{...previous,[entry.field]:previous[entry.field].filter((_,index)=>index!==entry.index)}});
+  }
+ })});
+ $('meeting-links').replaceChildren(...meetings.map(({rkey,value:meeting})=>{
+  const li=item(meeting.title+' ');
+  try{
+   const url=new URL(meeting.noteLink);
+   if(url.protocol==='obsidian:'&&url.hostname==='open'&&!url.username&&!url.password){
+    const link=document.createElement('a');link.href=url.href;link.textContent='Open in Obsidian';li.append(link);
+   }
+  }catch{}
+  const actions=context.meetingActions?.[rkey]||[];
+  if(actions.length){
+   const list=document.createElement('ul');
+   list.append(...actions.map(item));li.append(list);
+  }
+  return li;
+ }));
+ if(!meetings.length)$('meeting-links').append(item('No meeting links for this day.'));
+}
+function populateMeetingForm(){
+ const existing=meetingRows.find(row=>row.value.eventId===$('meeting-event').value);
+ $('meeting-url').value=existing?.value.noteLink||'';
+ for(const option of $('meeting-actions').options){
+  option.selected=(existing?.value.actionItems||[]).includes(option.value);
+ }
+}
+$('meeting-event').addEventListener('change',populateMeetingForm);
+$('meeting-form').addEventListener('submit',event=>{
+ event.preventDefault();run(async()=>{
+  const meeting=meetingEvents.find(item=>item.id===$('meeting-event').value);
+  if(!meeting)throw Error('Choose a calendar event.');
+  const previous=meetingRows.find(row=>row.value.eventId===meeting.id);
+  const actions=new Set([...$('meeting-actions').selectedOptions].map(option=>option.value));
+  for(const link of previous?.value.actionItems||[]){
+   if(!taskRows.some(row=>row.rkey===link))actions.add(link);
+  }
+  const collection='social.crate.planner.meetingNote';
+  const record={$type:collection,date:selected(),eventId:meeting.id,title:previous?.value.title||meeting.title,noteLink:$('meeting-url').value.trim(),actionItems:[...actions]};
+  await save({collection,key:previous?.rkey||plannerTaskKey(),previous:previous?.value||null,record});
+ });
+});
+function routines(context){
+ const logs=context.routineLogs||[];
+ const scheduled=context.routines||[];
+ $('routines').replaceChildren(...scheduled.map(row=>{
+  const log=logs.find(log=>log.value.routine===row.rkey);
+  const li=item(row.value.habit), label=document.createElement('label');
+  const check=document.createElement('input');check.type='checkbox';check.checked=log?.value.completed===true;
+  check.addEventListener('change',()=>{
+   const completed=check.checked;
+   run(async()=>{
+    check.disabled=true;
+    try{
+     const response=await fetch('/planner/api/routine',{method:'POST',
+      headers:{...(hostedPlanner?{}:{Authorization:'Bearer '+token}),'Content-Type':'application/json'},
+      body:JSON.stringify({date:selected(),routine:row.rkey,previous:log?.value.completed,completed})});
+     if(!response.ok)throw Error((await response.json()).error);
+     await load(true);status('Routine saved.');
+    }catch(error){check.checked=!completed;throw error}
+    finally{check.disabled=false}
+   });
+  });
+  label.append(check,' Done');
+  li.append(label);
+  return li;
+ }));
+ if(!scheduled.length)$('routines').append(item('No routines recorded for this year.'));
+}
+function showWrap(){
+ $('wrap-panel').open=true;
+ $('review-note').focus();
+}
+$('wrap-day').onclick=showWrap;
+function renderDate(){
+ const date=new Date(selected()+'T12:00:00');
+ $('today-title').textContent=new Intl.DateTimeFormat(undefined,{weekday:'long',month:'long',day:'numeric'}).format(date);
+ $('today-week').textContent=weekOf(date);
+}
+async function load(preserveDay=false){
+ const context=await api('/'+selected());
+ taskRows=context.tasks;
+ renderDate();
+ schedule(context);
+ routines(context);
+ if(!preserveDay){
+  day=context.days[0]?.value||null;
+  priorityTasks=[...(day?.priorityTasks||[])];
+  $('review-note').value=day?.wrapNote??'';
+  $('review-complete').hidden=!(day?.reviewed||day?.wrapNote?.trim());
+  for(const[id,field]of [['energy','energy'],['word','word'],['focus','focus'],['notes','quickNotes'],['wrap','wrapNote']]){
+   $(id).value=day?.[field]??'';
+  }
+ }
+ render();
+ const earlier=context.earlierTasks||[];
+ $('earlier').hidden=!earlier.length;
+ $('earlier-tasks').replaceChildren(...earlier.map(row=>{
+  const task=row.value, li=item(task.title+' · '+task.plannedFor+' ');
+  li.append(button('Carry to this day',()=>updateTask(row,{
+   ...task,plannedFor:selected(),carryCount:(task.carryCount||0)+1,
+   triageHistory:[...(task.triageHistory||[]),{date:selected(),action:'carry',from:task.plannedFor,to:selected()}]
+  })),button('Delete to-do',()=>removeTask(row)));
+  return li;
+ }));
+ const someday=context.somedayTasks||[];
+ $('someday-tasks').replaceChildren(...someday.map(row=>{
+  const task=row.value, li=item(task.title+' ');
+  li.append(button('Move to this day',()=>updateTask(row,{
+   ...task,plannedFor:selected(),
+   triageHistory:[...(task.triageHistory||[]),{date:selected(),action:'date',from:'someday',to:selected()}]
+  })),button('Delete to-do',()=>removeTask(row)));
+  return li;
+ }));
+ if(!someday.length)$('someday-tasks').append(item('No Someday tasks.'));
+ if(!preserveDay)renderDaySummary();
+}
+async function save(change){
+ const revision=JSON.stringify(change);
+ if(pending&&pending!==revision)throw new Error('Retry the last save before changing another record.');
+ pending=revision;
+ try{await api('',change)}catch(error){
+  if(error.message.startsWith('Could not confirm'))$('retry').hidden=false;
+  else{pending=null;$('retry').hidden=true;}
+  throw error;
+ }
+ pending=null;
+ $('retry').hidden=true;
+ await load(change.collection===TASK);
+ status('Saved to your Planner Space.');
+}
+function removeTask(row){
+ if(confirm('Delete this to-do from Planner?'))return updateTask(row,{...row.value,status:'dropped'});
+}
+function updateTask(row, record){
+ return save({collection:TASK,key:row.rkey,previous:row.value,record});
+}
+function localTimestamp(day,time){
+ const date=new Date(day+'T'+time);
+ if(localDate(date)!==day)throw Error('Choose a valid date and time.');
+ const offset=-date.getTimezoneOffset(), sign=offset<0?'-':'+';
+ const pad=n=>String(n).padStart(2,'0');
+ const zone=sign+pad(Math.floor(Math.abs(offset)/60))+':'+pad(Math.abs(offset)%60);
+ if([date.getHours(),date.getMinutes()].map(pad).join(':')!==time.slice(0,5))throw Error('Choose a time that exists in your local time zone.');
+ return day+'T'+[date.getHours(),date.getMinutes(),date.getSeconds()].map(pad).join(':')+zone;
+}
+function completedAt(){
+ const date=new Date();
+ if(localDate(date)!==selected())return localTimestamp(selected(),'12:00:00');
+ return localTimestamp(selected(),[date.getHours(),date.getMinutes(),date.getSeconds()]
+  .map(n=>String(n).padStart(2,'0')).join(':'));
+}
+function render(){
+ const expanded=new Set([...document.querySelectorAll('.task-checklist[open]')].map(node=>node.closest('li').dataset.taskKey));
+ const checklist=(row,update)=>{const view=plannerChecklist(row.value,update);view.open=expanded.has(row.rkey);return view;};
+ $('task-count').textContent=taskRows.filter(({value})=>!['done','dropped'].includes(value.status)).length+' open';
+ const warning=priorityTasks.length>3?'You selected more than three priorities.':'';
+ $('warning').textContent=warning;
+ $('block-task').replaceChildren(new Option('No linked task',''),...taskRows
+  .filter(row=>!['done','dropped'].includes(row.value.status)).map(row=>new Option(row.value.title,row.rkey)));
+ $('tasks').replaceChildren();$('done').replaceChildren();$('open').replaceChildren();
+ const ordered=[...taskRows].sort((a,b)=>Number(priorityTasks.includes(b.rkey))-Number(priorityTasks.includes(a.rkey)));
+ for(const row of ordered){
+  const task=row.value;
+  if(task.status==='done'){
+   const li=item(task.title+' '), update=record=>run(()=>updateTask(row,record));
+   const check=document.createElement('input');check.type='checkbox';check.checked=true;
+   check.setAttribute('aria-label','Complete '+task.title);
+   check.onchange=()=>{check.checked=true;update(plannerComplete(task,false));};
+   li.dataset.taskKey=row.rkey;
+   li.prepend(check,' ');
+   li.append(plannerWinStar(task,update),button('Delete to-do',()=>{
+    return removeTask(row);
+   }),checklist(row,update));
+   $('done').append(li);
+   continue;
+  }
+  if(task.status==='dropped')continue;
+  const li=item(''), update=record=>run(()=>updateTask(row,record));
+  li.className='todo-row';
+  const completed=document.createElement('input');completed.type='checkbox';
+  completed.setAttribute('aria-label','Complete '+task.title);
+  completed.onchange=()=>{completed.checked=false;update(plannerComplete(task,true,completedAt()));};
+  li.dataset.taskKey=row.rkey;
+  const headline=document.createElement('div');headline.className='todo-headline';
+  const title=document.createElement('strong');title.textContent=task.title;
+  headline.append(completed,title,plannerWinStar(task,update));
+  li.append(headline);
+  const menu=document.createElement('details');menu.className='todo-menu';
+  const toggle=document.createElement('summary');toggle.textContent='⋯';toggle.setAttribute('aria-label','Actions for '+task.title);
+  menu.append(toggle);
+  headline.append(menu);
+  const panel=document.createElement('div');panel.className='todo-panel';menu.append(panel);
+  const buttons=document.createElement('div');
+  buttons.className='actions';
+  buttons.append(button('In progress',()=>updateTask(row,{...task,status:'inProgress'})));
+  const priority=document.createElement('label');
+  const check=document.createElement('input');check.type='checkbox';check.checked=priorityTasks.includes(row.rkey);
+  check.addEventListener('change',()=>{
+   priorityTasks=check.checked?[...priorityTasks,row.rkey]:priorityTasks.filter(key=>key!==row.rkey);
+   $('warning').textContent=priorityTasks.length>3?'You selected more than three priorities.':'';
+  });
+  priority.append(check,' Priority');
+  const progress=document.createElement('input');
+  progress.maxLength=2048;progress.placeholder='Progress note';
+  progress.setAttribute('aria-label','Progress note for '+task.title);
+  buttons.append(progress,button('Add note',()=>{
+   const text=progress.value.trim();
+   if(!text)throw Error('Enter a progress note.');
+   return updateTask(row,{...task,progressNotes:[...(task.progressNotes||[]),{date:selected(),text}]});
+  }));
+  const steps=checklist(row,update);
+  panel.append(priority,buttons,button('Add focus block',async()=>{setScheduleForm('block');$('block-task').value=row.rkey;menu.open=false;}),button('Delete to-do',()=>{
+   return removeTask(row);
+  }));
+  li.append(steps);
+  $('tasks').append(li);
+  const triage=item(task.title);
+  const choice=document.createElement('select');
+  choice.setAttribute('aria-label','Triage '+task.title);
+  for(const[value,label]of [['carry','Carry to tomorrow'],['date','Schedule'],['someday','Someday'],['dropped','Drop'],['waiting','Waiting']]){
+   choice.add(new Option(label,value));
+  }
+  const date=document.createElement('input');date.type='date';date.hidden=true;
+  date.setAttribute('aria-label','Scheduled date for '+task.title);
+  choice.addEventListener('change',()=>{date.hidden=choice.value!=='date'});
+  const controls=document.createElement('div');controls.className='task-controls';
+  controls.append(choice,date,button('Apply',()=>{
+   const record={...task};
+   switch(choice.value){
+    case 'carry':record.plannedFor=tomorrow();record.carryCount=(task.carryCount||0)+1;break;
+    case 'date':if(!date.value)throw new Error('Choose a scheduled date.');record.plannedFor=date.value;break;
+    case 'someday':record.plannedFor='someday';break;
+    default:record.status=choice.value;
+   }
+   const entry={date:selected(),action:choice.value,from:task.plannedFor};
+   if(record.plannedFor!==task.plannedFor)entry.to=record.plannedFor;
+   record.triageHistory=[...(task.triageHistory||[]),entry];
+   return updateTask(row,record);
+  }));
+  triage.append(' ',controls);$('open').append(triage);
+ }
+}
+$('connect').addEventListener('submit',event=>{
+ event.preventDefault();run(async()=>{
+  token=hostedPlanner?'workspace':$('token').value.trim();
+  await load();
+  $('token').value='';$('connect').hidden=true;$('planner').hidden=false;$('day-actions').hidden=false;status('Connected to your Planner Space.');
+  if(requested.get('edit')==='plan')editDay(true);
+  if(requested.get('edit')==='review')showWrap();
+ });
+});
+$('date').addEventListener('change',()=>run(async()=>{await load();editDay(false);setScheduleForm(null);}));
+$('retry').addEventListener('click',()=>run(()=>save(JSON.parse(pending))));
+function dayRecord(){
+ const record={...day,$type:DAY,date:selected(),priorityTasks,word:$('word').value,focus:$('focus').value,quickNotes:$('notes').value,wrapNote:$('wrap').value};
+ delete record.energy;
+ if($('energy').value)record.energy=Number($('energy').value);
+ return record;
+}
+function saveDay(record){
+ return save({collection:DAY,key:selected(),previous:day,record});
+}
+function renderDaySummary(){
+ const summary=$('day-summary');
+ summary.replaceChildren();
+ for(const [label,value] of [['Energy',day?.energy],['One word',day?.word],["Today's focus",day?.focus],['Quick notes',day?.quickNotes],['One line on the day',day?.wrapNote]]){
+  if(!String(value??'').trim())continue;
+  const row=document.createElement('div'), term=document.createElement('dt'), detail=document.createElement('dd');
+  term.textContent=label;detail.textContent=value;row.append(term,detail);summary.append(row);
+ }
+ $('day-empty').hidden=!$('day-form').hidden||summary.childElementCount>0;
+}
+function editDay(editing){
+ $('day-form').hidden=!editing;$('day-summary').hidden=editing;$('edit-day').hidden=editing;
+ renderDaySummary();
+ (editing?$('energy'):$('edit-day')).focus();
+}
+$('edit-day').onclick=()=>editDay(true);
+$('cancel-day').onclick=()=>{
+ for(const [id,field] of [['energy','energy'],['word','word'],['focus','focus'],['notes','quickNotes'],['wrap','wrapNote']])$(id).value=day?.[field]??'';
+ editDay(false);
+};
+$('day-form').addEventListener('submit',event=>{
+ event.preventDefault();run(async()=>{await saveDay({...dayRecord(),planned:true});editDay(false);});
+});
+$('day-review-form').addEventListener('submit',event=>{
+ event.preventDefault();run(()=>saveDay({...day,$type:DAY,date:selected(),wrapNote:$('review-note').value,reviewed:true}));
+});
+function setScheduleForm(open){
+ for(const [kind,trigger] of [['event','add-event'],['block','add-block']]){
+  $(kind+'-form').hidden=open!==kind;
+  $(trigger).setAttribute('aria-expanded',String(open===kind));
+ }
+ if(open)$(open+'-title').focus();
+}
+for(const [kind,trigger,field] of [['event','add-event','scheduleItems'],['block','add-block','timeBlocks']]){
+ $(trigger).onclick=()=>setScheduleForm($(kind+'-form').hidden?kind:null);
+ $(kind+'-form').addEventListener('submit',event=>{
+  event.preventDefault();run(async()=>{
+   const record={...day,$type:DAY,date:selected()};
+   const entry={start:localTimestamp(selected(),$(kind+'-start').value),end:localTimestamp(selected(),$(kind+'-end').value),label:$(kind+'-title').value.trim()};
+   const link=$(kind+'-link').value.trim();if(link)entry.link=link;
+   if(kind==='block'&&$('block-task').value)entry.task=$('block-task').value;
+   record[field]=[...(record[field]||[]),entry];
+   await saveDay(record);
+   $(kind+'-form').reset();setScheduleForm(null);$(trigger).focus();
+  });
+ });
+}
+$('task-form').addEventListener('submit',event=>{
+ event.preventDefault();run(async()=>{
+  const key=plannerTaskKey();
+  await save({collection:TASK,key,previous:null,record:{$type:TASK,title:$('task-title').value.trim(),plannedFor:selected(),status:'open'}});
+  $('task-title').value='';
+ });
+});
+$('evidence-form').addEventListener('submit',event=>{
+ event.preventDefault();run(async()=>{
+  const data=await api('/'+$('week').value);
+  const done=data.tasks.map(row=>row.value).filter(task=>task.status==='done');
+  const open=data.tasks.map(row=>row.value).filter(task=>!['done','dropped'].includes(task.status));
+  $('week-stats').textContent=done.length+' done · '+open.length+' still open · '+open.filter(task=>(task.carryCount||0)>2).length+' carried more than twice';
+  $('week-triage').replaceChildren(...(data.triageEvidence||[]).flatMap(itemRow=>itemRow.events
+   .map(event=>item(event.date+' · '+itemRow.title+' · '+{carry:'Carried',date:'Scheduled',someday:'Someday',dropped:'Dropped',waiting:'Waiting'}[event.action]))));
+  $('week-wins').replaceChildren(...done.filter(task=>task.win).map(task=>item('Win: '+task.title)));
+  $('week-notes').replaceChildren(...data.days.map(row=>row.value).filter(day=>day.wrapNote||day.energy)
+    .map(day=>item(day.date+(day.energy?' · Energy '+day.energy:'')+(day.wrapNote?' · '+day.wrapNote:''))));
+ });
+});
+if(hostedPlanner||demoPlanner){
+ if(demoPlanner)document.getElementById('token').value='a'.repeat(64);
+ $('token').required=false;
+ $('connect').hidden=true;
+ $('connect').requestSubmit($('connect').querySelector('button'));
+}
+</script>
+</body>
+</html>

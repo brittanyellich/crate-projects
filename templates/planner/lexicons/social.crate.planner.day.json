@@ -1,0 +1,96 @@
+{
+  "lexicon": 1,
+  "id": "social.crate.planner.day",
+  "defs": {
+    "main": {
+      "type": "record",
+      "key": "any",
+      "record": {
+        "type": "object",
+        "required": [
+          "date"
+        ],
+        "properties": {
+          "date": {
+            "type": "string",
+            "maxLength": 10
+          },
+          "energy": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 10
+          },
+          "word": {
+            "type": "string",
+            "maxLength": 80
+          },
+          "focus": {
+            "type": "string",
+            "maxLength": 256
+          },
+          "priorityTasks": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 512
+            },
+            "maxLength": 50
+          },
+          "quickNotes": {
+            "type": "string",
+            "maxLength": 8192
+          },
+          "scheduleItems": {
+            "type": "array",
+            "items": {"type": "ref", "ref": "#block"},
+            "maxLength": 50
+          },
+          "timeBlocks": {
+            "type": "array",
+            "items": {
+              "type": "ref",
+              "ref": "#block"
+            },
+            "maxLength": 50
+          },
+          "planned": {"type": "boolean"},
+          "reviewed": {"type": "boolean"},
+          "wrapNote": {
+            "type": "string",
+            "maxLength": 2048
+          }
+        }
+      }
+    },
+    "block": {
+      "type": "object",
+      "required": [
+        "start",
+        "end",
+        "label"
+      ],
+      "properties": {
+        "start": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "end": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "label": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "link": {
+          "type": "string",
+          "maxLength": 2048
+        },
+        "task": {
+          "type": "string",
+          "maxLength": 512
+        }
+      }
+    }
+  }
+}

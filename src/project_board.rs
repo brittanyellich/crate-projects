@@ -1,0 +1,475 @@
+#[cfg(test)]
+mod tests;
+
+mod planning;
+pub(crate) mod store;
+
+use std::{ffi::OsString, path::Path, sync::Arc};
+
+use axum::{
+    Json, Router,
+    extract::{Path as RoutePath, State},
+    http::{HeaderMap, StatusCode, header},
+    response::{Html, IntoResponse},
+    routing::get,
+};
+use rmcp::{
+    ErrorData, RoleServer, ServerHandler, ServiceExt,
+    model::{
+        CallToolRequestParams, CallToolResponse, CallToolResult, ListToolsResult,
+        PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+    },
+    service::RequestContext,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use store::{Change, Error, Store};
+
+#[async_trait::async_trait]
+pub(crate) trait BoardAccess: Clone + Send + Sync + 'static {
+    async fn access(
+        &self,
+        token: &str,
+        board: &str,
+        change: Option<Change>,
+    ) -> Result<Value, Error>;
+}
+
+#[async_trait::async_trait]
+impl BoardAccess for Store {
+    async fn access(
+        &self,
+        token: &str,
+        board: &str,
+        change: Option<Change>,
+    ) -> Result<Value, Error> {
+        let store = self.clone();
+        let token = token.to_owned();
+        let board = board.to_owned();
+        tokio::task::spawn_blocking(move || Store::access(&store, &token, &board, change))
+            .await
+            .map_err(|_| Error::Storage)?
+    }
+}
+
+pub(crate) async fn run(args: &[OsString]) -> anyhow::Result<()> {
+    match args {
+        [command, path] if command == "init" => Store::init(Path::new(path)),
+        [command, path, source] if command == "init-daily" => {
+            Store::init_daily(Path::new(path), Path::new(source))
+        }
+        [command, source, owner, members @ ..] if command == "catalog" => {
+            let owner = owner
+                .to_str()
+                .ok_or_else(|| anyhow::anyhow!("invalid authority DID"))?;
+            let members = members
+                .iter()
+                .map(|did| {
+                    did.to_str()
+                        .map(str::to_owned)
+                        .ok_or_else(|| anyhow::anyhow!("invalid participant DID"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let catalog = Store::projects_catalog(Path::new(source), owner, &members)?;
+            println!("{}", serde_json::to_string_pretty(&catalog)?);
+            Ok(())
+        }
+        [command, path, port] if command == "web" => {
+            let port: u16 = port.to_str().unwrap_or_default().parse()?;
+            let store = Store::open(Path::new(path))?;
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+            eprintln!("Project Board at http://{}", listener.local_addr()?);
+            axum::serve(listener, router(store)).await?;
+            Ok(())
+        }
+        [command, path] if command == "mcp" => {
+            let server = Mcp {
+                store: Store::open(Path::new(path))?,
+                token: std::env::var("CRATE_BOARD_TOKEN")?,
+            };
+            server
+                .serve(rmcp::transport::stdio())
+                .await?
+                .waiting()
+                .await?;
+            Ok(())
+        }
+        _ => anyhow::bail!(
+            "usage: project-board init <new-data-dir> | init-daily <new-data-dir> <snapshot.json> | catalog <snapshot.json> <owner-did> [member-did ...] | web <data-dir> <port> | mcp <data-dir>"
+        ),
+    }
+}
+
+fn router<B: BoardAccess>(store: B) -> Router {
+    Router::new()
+        .route("/", get(page))
+        .route("/projects-icon.png", get(projects_icon))
+        .route("/projects-agent-prompt.txt", get(agent_prompt))
+        .route("/boards", get(list::<B>))
+        .route("/boards/{board}", get(read::<B>).post(write::<B>))
+        .with_state(store)
+}
+
+async fn page() -> impl IntoResponse {
+    board_page(false)
+}
+
+pub(crate) async fn agent_prompt() -> &'static str {
+    include_str!("../web/project-agent-prompt.txt")
+}
+
+pub(crate) async fn projects_icon() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "image/png"),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        include_bytes!("../web/projects-icon.png").as_slice(),
+    )
+}
+
+pub(crate) fn board_page(oauth: bool) -> impl IntoResponse {
+    let template = include_str!("../web/project-board.html");
+    let content = if oauth {
+        std::borrow::Cow::Owned(
+            template
+                .replacen("data-auth=\"demo\"", "data-auth=\"oauth\"", 1)
+                .replacen("<form id=\"signin\">", "<form id=\"signin\" hidden>", 1)
+                .replacen("<section id=\"oauth\" hidden", "<section id=\"oauth\"", 1)
+                .replacen(
+                    "<meta name=\"referrer\" content=\"no-referrer\">",
+                    "<meta name=\"referrer\" content=\"same-origin\">",
+                    1,
+                ),
+        )
+    } else {
+        std::borrow::Cow::Borrowed(template)
+    };
+    (
+        [
+            (header::CACHE_CONTROL, "no-store"),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                concat!(
+                    "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; ",
+                    "connect-src 'self' https://public.api.bsky.app https://pds.crate.social; img-src 'self' https://cdn.bsky.app; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+                ),
+            ),
+        ],
+        Html(content),
+    )
+}
+
+fn bearer(headers: &HeaderMap) -> &str {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .unwrap_or_default()
+}
+
+async fn list<B: BoardAccess>(State(store): State<B>, headers: HeaderMap) -> impl IntoResponse {
+    web_result(store.access(bearer(&headers), "", None).await)
+}
+
+async fn read<B: BoardAccess>(
+    State(store): State<B>,
+    RoutePath(board): RoutePath<String>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    web_result(store.access(bearer(&headers), &board, None).await)
+}
+
+async fn write<B: BoardAccess>(
+    State(store): State<B>,
+    RoutePath(board): RoutePath<String>,
+    headers: HeaderMap,
+    Json(change): Json<Change>,
+) -> impl IntoResponse {
+    web_result(store.access(bearer(&headers), &board, Some(change)).await)
+}
+
+pub(crate) fn web_result(result: Result<Value, Error>) -> impl IntoResponse {
+    let (status, body) = match result {
+        Ok(value) => (StatusCode::OK, value),
+        Err(error) => {
+            let status = match error {
+                Error::Unauthorized => StatusCode::UNAUTHORIZED,
+                Error::Missing | Error::SpaceAbsent => StatusCode::NOT_FOUND,
+                Error::Forbidden => StatusCode::FORBIDDEN,
+                Error::Conflict => StatusCode::CONFLICT,
+                Error::Invalid => StatusCode::UNPROCESSABLE_ENTITY,
+                Error::Storage | Error::InvitationIncomplete => StatusCode::INTERNAL_SERVER_ERROR,
+                Error::OwnerRequired | Error::CatalogRequired => StatusCode::SERVICE_UNAVAILABLE,
+            };
+            (status, json!({"error": message(error)}))
+        }
+    };
+    (status, [(header::CACHE_CONTROL, "no-store")], Json(body))
+}
+
+pub(crate) fn message(error: Error) -> &'static str {
+    match error {
+        Error::Unauthorized => "Sign in to use Project Board.",
+        Error::Missing => "Board or workstream unavailable.",
+        Error::SpaceAbsent => "The private Projects Space does not exist yet.",
+        Error::Forbidden => "This identity cannot perform that action.",
+        Error::Conflict => {
+            "Board changed or the current item state no longer allows this action. Read the current board."
+        }
+        Error::Invalid => "Check the required text, IDs, dependencies and HTTP(S) evidence links.",
+        Error::Storage => "The board store is unavailable.",
+        Error::InvitationIncomplete => {
+            "Space access was granted, but the board invitation could not be completed. Retry with the same agent."
+        }
+        Error::OwnerRequired => "The Space owner must sign in after the service restarts.",
+        Error::CatalogRequired => {
+            "The Space owner must write the catalog record to the private Space."
+        }
+    }
+}
+
+pub(crate) struct Mcp<B> {
+    pub(crate) store: B,
+    pub(crate) token: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BoardKey {
+    board: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BoardChange {
+    board: String,
+    change: Change,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MilestoneKey {
+    board: String,
+    workstream: String,
+    milestone: String,
+}
+
+fn milestone_context(board: &Value, key: &MilestoneKey) -> Result<Value, Error> {
+    let project = board["workstreams"]
+        .get(&key.workstream)
+        .ok_or(Error::Missing)?;
+    let plan = project["plan"]["milestones"]
+        .as_object()
+        .ok_or(Error::Storage)?;
+    let milestone = plan.get(&key.milestone).ok_or(Error::Missing)?;
+    let steps = milestone["steps"].as_object().ok_or(Error::Storage)?;
+    let ready: Vec<_> = board["ready_steps"]
+        .as_array()
+        .ok_or(Error::Storage)?
+        .iter()
+        .filter(|step| step["workstream"] == key.workstream && step["milestone"] == key.milestone)
+        .collect();
+    let mut dependencies = serde_json::Map::new();
+    for step in steps.values() {
+        for dependency in step["spec"]["prerequisites"]
+            .as_array()
+            .ok_or(Error::Storage)?
+        {
+            let parent = dependency["milestone"].as_str().ok_or(Error::Storage)?;
+            if parent != key.milestone {
+                dependencies.insert(
+                    parent.into(),
+                    plan.get(parent).ok_or(Error::Storage)?.clone(),
+                );
+            }
+        }
+    }
+    Ok(json!({
+        "revision": board["revision"],
+        "project": {"id": key.workstream, "title": project["title"], "current_progress": project["milestones"].as_array().and_then(|entries| entries.last())},
+        "milestone": {"id": key.milestone, "record": milestone},
+        "completed_steps": steps.values().filter(|step| !step["result"].is_null()).count(),
+        "total_steps": steps.len(),
+        "ready_steps": ready,
+        "dependency_milestones": dependencies,
+    }))
+}
+
+impl<B: BoardAccess> ServerHandler for Mcp<B> {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+    }
+
+    async fn list_tools(
+        &self,
+        _: Option<PaginatedRequestParams>,
+        _: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        let tool = |name, description, schema: Value| {
+            Tool::new(
+                name,
+                description,
+                Arc::new(schema.as_object().unwrap().clone()),
+            )
+        };
+        Ok(ListToolsResult::with_all_items(vec![
+            tool(
+                "list_boards",
+                "List available boards.",
+                json!({
+                    "type":"object","properties":{},"additionalProperties":false
+                }),
+            ),
+            tool(
+                "read_milestone",
+                "Read a planned outcome, step context, verification and dependencies in its project.",
+                json!({
+                    "type":"object","properties":{"board":{"type":"string"},"workstream":{"type":"string"},"milestone":{"type":"string"}},"required":["board","workstream","milestone"],"additionalProperties":false
+                }),
+            ),
+            tool(
+                "poll_my_work",
+                "Poll one accessible board for your open assigned items, unfinished implementation steps, actionable steps, and pending decisions. Use list_boards to discover board IDs.",
+                json!({
+                    "type":"object","properties":{"board":{"type":"string"}},"required":["board"],"additionalProperties":false
+                }),
+            ),
+            tool(
+                "read_board",
+                "Read current progress, project plans, actionable steps, future items and decisions addressed to this identity.",
+                json!({
+                    "type":"object","properties":{"board":{"type":"string"}},"required":["board"],"additionalProperties":false
+                }),
+            ),
+            tool(
+                "update_board",
+                "Update plans, progress, timeline, checklist, decisions or future items. Use future/add with your own DID to capture an idea, then future/assign to hand an item you own to a board human for input. A human can assign an unowned item or one they own to any board participant. Use the current revision from read_board.",
+                json!({
+                    "type":"object","properties":{
+                        "board":{"type":"string"},
+                        "change":{"type":"object","properties":{
+                            "revision":{"type":"integer","minimum":1},
+                        "request_id":{"type":"string","pattern":"^[a-z0-9-]{1,64}$"},
+                            "workstream":{"type":"string"},
+                            "operation":{"oneOf":[
+                            planning::operation_schema(),
+                            {"type":"object","properties":{"action":{"const":"create_workstream"},"title":{"type":"string"}},"required":["action","title"],"additionalProperties":false},
+                            {"type":"object","properties":{"action":{"const":"edit_card"},"kind":{"enum":["workstream","idea"]},"id":{"type":"string"},"title":{"type":"string"},"archived":{"type":"boolean"}},"required":["action","kind","id"],"additionalProperties":false},
+                            {"type":"object","properties":{"action":{"const":"move_item"},"item":{"type":"string"},"status":{"enum":["queued","in_progress","blocked","done"]}},"required":["action","item","status"],"additionalProperties":false},
+                            {"type":"object","properties":{"action":{"const":"set_profile"},"title":{"type":"string"},"icon":{"type":["string","null"]},"statuses":{"type":"object","additionalProperties":{"type":"object","properties":{"label":{"type":"string"},"color":{"enum":["gray","purple","red","green","blue","orange"]}},"required":["label","color"],"additionalProperties":false}}},"required":["action","title"],"additionalProperties":false},
+                            {"type":"object","properties":{"action":{"const":"future"},"change":{"oneOf":[
+                                {"type":"object","properties":{"kind":{"const":"add"},"item":{"type":"string"},"title":{"type":"string"},"owner":{"type":"string"},"note":{"type":"string"}},"required":["kind","item","title","owner","note"],"additionalProperties":false},
+                                {"type":"object","properties":{"kind":{"const":"assign"},"item":{"type":"string"},"owner":{"type":"string"},"note":{"type":"string"}},"required":["kind","item","owner","note"],"additionalProperties":false},
+                                {"type":"object","properties":{"kind":{"const":"update"},"item":{"type":"string"},"status":{"enum":["queued","in_progress","blocked","done"]},"note":{"type":"string"}},"required":["kind","item","status","note"],"additionalProperties":false}
+                            ]}},"required":["action","change"],"additionalProperties":false},
+                            {"type":"object","properties":{"action":{"const":"add_task"},"task":{"type":"string"},"title":{"type":"string"}},"required":["action","task","title"],"additionalProperties":false},
+                            {"type":"object","properties":{"action":{"const":"set_task"},"task":{"type":"string"},"done":{"type":"boolean"}},"required":["action","task","done"],"additionalProperties":false},
+                                {"type":"object","properties":{"action":{"const":"record"},"progress":{"type":"object","properties":{"summary":{"type":"string"},"evidence":{"type":"array","items":{"type":"string"}},"next_step":{"type":"string"}},"required":["summary","evidence","next_step"],"additionalProperties":false}},"required":["action","progress"],"additionalProperties":false},
+                                {"type":"object","properties":{"action":{"const":"append_timeline"},"text":{"type":"string"},"evidence":{"type":"array","items":{"type":"string"}}},"required":["action","text"],"additionalProperties":false},
+                            {"type":"object","properties":{"action":{"const":"ask"},"question":{"type":"string"},"addressed_to":{"type":"string"}},"required":["action","question","addressed_to"],"additionalProperties":false},
+                                {"type":"object","properties":{"action":{"const":"answer"},"text":{"type":"string"}},"required":["action","text"],"additionalProperties":false}
+                            ]}
+                        },"required":["revision","operation"],"additionalProperties":false}
+                    },"required":["board","change"],"additionalProperties":false
+                }),
+            ),
+        ]))
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        _: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let input = Value::Object(request.arguments.unwrap_or_default());
+        let invalid = |_| ErrorData::invalid_params("Invalid project board arguments", None);
+        let result = match request.name.as_ref() {
+            "list_boards" if input.as_object().is_some_and(|args| args.is_empty()) => {
+                self.store.access(&self.token, "", None).await
+            }
+            "read_milestone" => {
+                let key: MilestoneKey = serde_json::from_value(input).map_err(invalid)?;
+                self.store
+                    .access(&self.token, &key.board, None)
+                    .await
+                    .and_then(|board| milestone_context(&board, &key))
+            }
+            "poll_my_work" => {
+                let args: BoardKey = serde_json::from_value(input).map_err(invalid)?;
+                self.store
+                    .access(&self.token, &args.board, None)
+                    .await
+                    .map(|board| {
+                        let viewer = &board["viewer"];
+                        let mut items = serde_json::Map::new();
+                        let mut steps = Vec::new();
+                        if let Some(future) = board["future"].as_object() {
+                            for (id, item) in future {
+                                if &item["owner"] == viewer && item["status"] != "done" {
+                                    items.insert(id.clone(), item.clone());
+                                }
+                            }
+                        }
+                        if let Some(streams) = board["workstreams"].as_object() {
+                            for (workstream, stream) in streams {
+                                let Some(milestones) = stream["plan"]["milestones"].as_object()
+                                else {
+                                    continue;
+                                };
+                                for (milestone, plan) in milestones {
+                                    let Some(planned) = plan["steps"].as_object() else {
+                                        continue;
+                                    };
+                                    for (id, step) in planned {
+                                        if step["result"].is_null()
+                                            && (&step["spec"]["assignee"] == viewer
+                                                || &step["claim"]["author"] == viewer)
+                                        {
+                                            steps.push(json!({
+                                                "workstream": workstream, "milestone": milestone,
+                                                "step": id, "record": step,
+                                            }));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        json!({
+                            "board": args.board,
+                            "revision": board["revision"],
+                            "assigned_items": items,
+                            "assigned_steps": steps,
+                            "ready_steps": board["ready_steps"],
+                            "needs_me": board["needs_me"],
+                            "pending_plan_decisions": board["pending_plan_decisions"],
+                        })
+                    })
+            }
+            "read_board" => {
+                let args: BoardKey = serde_json::from_value(input).map_err(invalid)?;
+                self.store.access(&self.token, &args.board, None).await
+            }
+            "update_board" => {
+                let args: BoardChange = serde_json::from_value(input).map_err(invalid)?;
+                self.store
+                    .access(&self.token, &args.board, Some(args.change))
+                    .await
+            }
+            _ => {
+                return Err(ErrorData::invalid_params(
+                    "Unknown project board tool",
+                    None,
+                ));
+            }
+        };
+        Ok(match result {
+            Ok(value) => CallToolResult::structured(value),
+            Err(error) => {
+                CallToolResult::error(vec![rmcp::model::ContentBlock::text(message(error))])
+            }
+        }
+        .into())
+    }
+}

@@ -1,0 +1,62 @@
+{
+  "lexicon": 1,
+  "id": "social.crate.planner.calendarDay",
+  "defs": {
+    "main": {
+      "type": "record",
+      "key": "any",
+      "record": {
+        "type": "object",
+        "required": [
+          "date",
+          "events"
+        ],
+        "properties": {
+          "date": {
+            "type": "string",
+            "maxLength": 10
+          },
+          "events": {
+            "type": "array",
+            "maxLength": 50,
+            "items": {
+              "type": "ref",
+              "ref": "#event"
+            }
+          }
+        }
+      }
+    },
+    "event": {
+      "type": "object",
+      "required": [
+        "id",
+        "title",
+        "start",
+        "end"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "start": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "end": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "link": {
+          "type": "string",
+          "maxLength": 2048
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,224 @@
+import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
+
+const productionOrigin = "https://project.crate.social";
+const port = 8084;
+const idle = 10 * 60 * 1000;
+const imageKey = "active-image";
+const drainIdleMs = 1_000;
+const browserFormPaths = new Set(["/auth/human", "/auth/setup", "/auth/bootstrap"]);
+const paths = new Set([
+  "/", "/healthz", "/mcp", "/projects-agent-prompt.txt", "/projects-icon.png", "/auth/human", "/auth/agent", "/auth/signout", "/auth/setup", "/auth/bootstrap",
+  "/boards", "/.well-known/oauth-protected-resource/mcp", "/.well-known/oauth-authorization-server",
+  "/oauth/atproto/client-metadata.json", "/oauth/atproto/projects-setup-metadata.json", "/oauth/atproto/callback",
+  "/oauth/atproto/projects-browser-metadata.json",
+  "/oauth/atproto/projects-personal-setup-metadata.json", "/oauth/atproto/projects-personal-metadata.json",
+  "/auth/members", "/oauth/atproto/projects-members-metadata.json",
+  "/auth/policy", "/auth/policy/remove", "/oauth/atproto/projects-policy-metadata.json",
+  "/auth/spaces", "/oauth/atproto/projects-spaces-metadata.json", "/oauth/atproto/projects-create-space-metadata.json",
+  "/oauth/authorize", "/oauth/consent", "/oauth/token", "/oauth/revoke",
+]);
+
+const policyStoreOrigin = "http://projects-policy-store.internal";
+const policyStoreKey = "projects-owner-policy-v1";
+const maxPolicyGrantBytes = 64 * 1024;
+
+export class ProjectsPolicyStore extends WorkerEntrypoint {
+  async fetch(request) {
+    const url = new URL(request.url);
+    const workspaceSlot = /^\/grant\/(policy-[A-Za-z0-9_-]{43})$/.exec(url.pathname);
+    const connectorSlot = /^\/connector-session\/([A-Za-z0-9_-]{43})$/.exec(url.pathname);
+    const browserSlot = /^\/browser-session\/([A-Za-z0-9_-]{43})$/.exec(url.pathname);
+    if (url.origin !== policyStoreOrigin || url.search ||
+        (url.pathname !== "/grant" && !workspaceSlot && !browserSlot && !connectorSlot) ||
+        (connectorSlot && !this.env.PROJECTS_MCP_KEY_B64) ||
+        (browserSlot && !this.env.PROJECTS_BROWSER_KEY_B64)) {
+      return new Response(null, { status: 404 });
+    }
+    let key = policyStoreKey;
+    if (workspaceSlot) key = `${policyStoreKey}:${workspaceSlot[1]}`;
+    if (connectorSlot) key = `projects-connector-session-v1:${connectorSlot[1]}`;
+    if (browserSlot) key = `projects-browser-session-v1:${browserSlot[1]}`;
+    const storage = this.env.PROJECTS.getByName("project.crate.social");
+    const headers = { "Cache-Control": "no-store" };
+    switch (request.method) {
+      case "GET": {
+        const { version, grant } = await storage.readPolicyGrant(key);
+        headers.ETag = version;
+        return new Response(grant, { status: grant === null ? 404 : 200, headers });
+      }
+      case "PUT": {
+        const version = request.headers.get("if-match");
+        if (!version) return new Response(null, { status: 428, headers });
+        if (request.headers.get("content-type") !== "application/octet-stream" || !request.body) {
+          return new Response(null, { status: 415, headers });
+        }
+        const reader = request.body.getReader();
+        const grant = new Uint8Array(maxPolicyGrantBytes);
+        let size = 0;
+        try {
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (size + value.byteLength > grant.byteLength) {
+              await reader.cancel();
+              return new Response(null, { status: 413, headers });
+            }
+            grant.set(value, size);
+            size += value.byteLength;
+          }
+        } finally {
+          reader.releaseLock();
+        }
+        if (!size) return new Response(null, { status: 400, headers });
+        const written = await storage.updatePolicyGrant(version, grant.slice(0, size), key);
+        return new Response(null, { status: written ? 204 : 412, headers });
+      }
+      case "DELETE": {
+        const version = request.headers.get("if-match");
+        if (!version) return new Response(null, { status: 428, headers });
+        const removed = await storage.updatePolicyGrant(version, null, key);
+        return new Response(null, { status: removed ? 204 : 412, headers });
+      }
+      default:
+        return new Response(null, { status: 405, headers });
+    }
+  }
+}
+
+export class ProjectsContainer extends DurableObject {
+  starting;
+
+  constructor(ctx, env) {
+    super(ctx, env);
+    if (ctx.container?.running) void ctx.blockConcurrencyWhile(() => ctx.container.setInactivityTimeout(idle));
+  }
+
+  async readPolicyGrant(key = policyStoreKey) {
+    return await this.ctx.storage.get(key) ?? { version: '"empty"', grant: null };
+  }
+
+  async updatePolicyGrant(expectedVersion, grant, key = policyStoreKey) {
+    return await this.ctx.storage.transaction(async transaction => {
+      const current = await transaction.get(key);
+      if ((current?.version ?? '"empty"') !== expectedVersion) return false;
+      await transaction.put(key, { version: `"${crypto.randomUUID()}"`, grant });
+      return true;
+    });
+  }
+
+  async ready() {
+    const container = this.ctx.container;
+    const image = container.images.base;
+    const lastImage = await this.ctx.storage.get(imageKey);
+    if (container.running && lastImage !== image) {
+      // Stop accepting new requests while Cloudflare idles out the old
+      // process. Do not start another writer while it is still running.
+      await container.setInactivityTimeout(drainIdleMs);
+      throw new Error("Previous Projects image is draining");
+    }
+    if (!container.running) {
+      const keys = [
+        "PROJECTS_SIGNING_JWK", "PROJECTS_AUTHORITY_DID", "PROJECTS_ROSTER",
+        "PROJECTS_PDS", "PROJECTS_SPACE_KEY", "PROJECTS_BIND",
+      ];
+      const env = Object.fromEntries(keys.map(key => {
+        const value = this.env[key];
+        if (!value) throw new Error("Projects configuration incomplete");
+        return [key, value];
+      }));
+      if (this.env.PROJECTS_ORIGIN) {
+        env.PROJECTS_RESOURCE = `${this.env.PROJECTS_ORIGIN}/mcp`;
+      }
+      if (this.env.PROJECTS_REHEARSAL_PLC) {
+        env.PROJECTS_REHEARSAL_PLC = this.env.PROJECTS_REHEARSAL_PLC;
+        if (this.env.PROJECTS_REHEARSAL_INGRESS) {
+          env.PROJECTS_REHEARSAL_INGRESS = this.env.PROJECTS_REHEARSAL_INGRESS;
+        }
+      }
+      if (this.env.PROJECTS_POLICY_KEY_B64 || this.env.PROJECTS_MCP_KEY_B64 || this.env.PROJECTS_BROWSER_KEY_B64) {
+        await container.interceptOutboundHttp(
+          new URL(policyStoreOrigin).hostname,
+          this.ctx.exports.ProjectsPolicyStore,
+        );
+      }
+      if (this.env.PROJECTS_MCP_KEY_B64) {
+        env.PROJECTS_MCP_KEY_B64 = this.env.PROJECTS_MCP_KEY_B64;
+      }
+      if (this.env.PROJECTS_POLICY_KEY_B64) {
+        env.PROJECTS_POLICY_WORKER = "1";
+        env.PROJECTS_POLICY_KEY_B64 = this.env.PROJECTS_POLICY_KEY_B64;
+      }
+      if (this.env.PROJECTS_BROWSER_KEY_B64) {
+        env.PROJECTS_BROWSER_WORKER = "1";
+        env.PROJECTS_BROWSER_KEY_B64 = this.env.PROJECTS_BROWSER_KEY_B64;
+      }
+      container.start({ image, instance: "lite", enableInternet: true, env });
+    }
+    await container.setInactivityTimeout(idle);
+    const backend = container.getTcpPort(port);
+    for (let attempt = 0; attempt < 45; attempt++) {
+      try {
+        const health = await backend.fetch("http://container/healthz", { signal: AbortSignal.timeout(1000) });
+        await health.body?.cancel();
+        if (health.status === 204) {
+          if (lastImage !== image) await this.ctx.storage.put(imageKey, image);
+          return;
+        }
+      } catch {
+        // Retry readiness only. User requests are forwarded once.
+      }
+      await scheduler.wait(200);
+    }
+    throw new Error("Projects container did not become ready");
+  }
+
+  async fetch(request) {
+    this.starting ??= this.ready().finally(() => { this.starting = undefined; });
+    try {
+      await this.starting;
+      const url = new URL(request.url);
+      url.protocol = "http:";
+      const forwarded = new Request(url, request);
+      forwarded.headers.delete("host");
+      return await this.ctx.container.getTcpPort(port).fetch(forwarded);
+    } catch {
+      return new Response("Projects is unavailable. Try again shortly.", {
+        status: 503,
+        headers: { "Cache-Control": "no-store", "Retry-After": "5" },
+      });
+    }
+  }
+}
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    const ownedSpaceMetadata = request.method === "GET" &&
+      /^\/oauth\/atproto\/projects-owned-(?:members|policy|agent)\/did:plc:[a-z2-7]{24}\/workspace-[a-z0-9-]{1,38}$/.test(url.pathname);
+    const ownedSpaceConsent = request.method === "POST" &&
+      /^\/auth\/(?:members\/workspace-[a-z0-9-]{1,38}|policy\/workspace-[a-z0-9-]{1,38}(?:\/remove)?)$/.test(url.pathname);
+    if (url.origin !== (env.PROJECTS_ORIGIN ?? productionOrigin) || (!paths.has(url.pathname) && !ownedSpaceMetadata && !ownedSpaceConsent && !/^\/boards\/[a-z0-9-]{1,48}(?:\/invitations)?$/.test(url.pathname))) {
+      return new Response("Not found", { status: 404, headers: { "Cache-Control": "no-store" } });
+    }
+    const response = await env.PROJECTS.getByName("project.crate.social").fetch(request);
+    // Older app images set no-referrer on native sign-in forms. This
+    // compatibility header preserves same-site POST Origin validation.
+    if (request.method === "GET" && browserFormPaths.has(url.pathname) && response.ok
+        && response.headers.get("Content-Type")?.startsWith("text/html")) {
+      const form = new Response(response.body, response);
+      form.headers.set("Referrer-Policy", "same-origin");
+      // Chromium checks form-action on redirects too. Older images return
+      // a 303 directly, so permit only the configured HTTPS PDS.
+      if (url.pathname !== "/auth/bootstrap" && env.PROJECTS_PDS) {
+        const pds = new URL(env.PROJECTS_PDS);
+        const csp = form.headers.get("Content-Security-Policy");
+        if (pds.protocol === "https:" && csp?.includes("form-action 'self';")) {
+          form.headers.set("Content-Security-Policy",
+            csp.replace("form-action 'self';", `form-action 'self' ${pds.origin};`));
+        }
+      }
+      return form;
+    }
+    return response;
+  },
+};

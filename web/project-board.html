@@ -1,0 +1,1965 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Project Board</title>
+<link rel="icon" type="image/png" href="/projects-icon.png">
+<meta name="description" content="Plan projects, track decisions, and hand work to your coding agent in a private Projects Space.">
+<style>
+  :root { color-scheme: light; font: 14px/1.45 Inter, system-ui, sans-serif; color: #1c1a29; background: #f5f4fa; }
+  * { box-sizing: border-box; }
+  body { margin: 0; }
+  [hidden] { display: none !important; }
+  main { padding: 24px clamp(16px, 3vw, 40px) 48px; }
+  header, .toolbar, .heading, .actions { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; }
+  header, .toolbar { justify-content: space-between; }
+  .toolbar { border-bottom: 1px solid #e6e3f0; padding: 16px 0; margin-bottom: 20px; }
+  h1 { margin: 0; font-size: 26px; letter-spacing: -.01em; }
+  h2 { margin: 0; font-size: 15px; }
+  h3 { margin: 0; font-size: 16px; line-height: 1.3; }
+  p { margin: .5rem 0; }
+  header p, small, .empty { color: #5e5a72; }
+  header p { margin: 0; font-size: 13px; }
+  nav { display: flex; flex-wrap: wrap; gap: 8px; }
+  form[hidden] { display: none; }
+  form { display: grid; gap: 10px; max-width: 34rem; }
+  label { display: block; }
+  input, textarea, select, button { font: inherit; padding: 10px 12px; border: 1px solid #d9d5e6; border-radius: 10px; color: inherit; background: white; }
+  input, textarea { width: 100%; }
+  textarea { resize: vertical; }
+  button { cursor: pointer; font-weight: 600; justify-self: start; min-height: 40px; }
+  button:disabled { opacity: .6; cursor: wait; }
+  form button, #add-idea { background: #1c1a29; border-color: #1c1a29; color: white; }
+  :focus-visible { outline: 3px solid #5b4bc4; outline-offset: 2px; }
+  a { color: #4b3bb5; overflow-wrap: anywhere; }
+  small { display: block; overflow-wrap: anywhere; font-size: 12px; }
+  #signin { margin-top: 24px; }
+  main:has(> #oauth:not([hidden])) { padding: 0 0 48px; }
+  main:has(> #oauth:not([hidden])) > header { display: none; }
+  main:has(> #oauth:not([hidden])) > #status { padding: 0 24px; max-width: 1080px; margin-inline: auto; }
+  .welcome-bar { padding: 16px 24px; background: #fff; border-bottom: 1px solid #e6e3f0; }
+  .welcome-bar > div { display: flex; justify-content: space-between; align-items: center; gap: 16px; max-width: 1080px; margin-inline: auto; }
+  .welcome-brand { display: inline-flex; align-items: center; gap: 10px; font-size: 18px; }
+  .welcome-brand img { width: 32px; height: 32px; }
+  .welcome-content { max-width: 1080px; margin-inline: auto; padding: clamp(32px, 7vw, 88px) 24px 0; }
+  .welcome-hero { display: grid; grid-template-columns: 1.25fr 1fr; align-items: center; gap: clamp(24px, 6vw, 72px); }
+  .welcome-hero h1, .welcome-card h2 { font-family: Georgia, serif; letter-spacing: -.025em; }
+  .welcome-hero h1 { margin: 12px 0; font-size: clamp(48px, 7vw, 88px); line-height: .98; }
+  .welcome-intro { font-size: clamp(18px, 2.4vw, 25px); line-height: 1.4; max-width: 32ch; }
+  .welcome-mark { width: 64px; height: 64px; }
+  .welcome-card { padding: clamp(20px, 3vw, 32px); border: 1px solid #e2ddef; border-radius: 20px; background: #fff; box-shadow: 0 12px 34px #3022580a; }
+  .welcome-card h2 { font-size: 27px; }
+  .welcome-card form { margin: 16px 0; }
+  .welcome-card label { font-weight: 600; }
+  .welcome-card input { margin-top: 6px; }
+  .welcome-card form button { width: 100%; background: #5844c2; border-color: #5844c2; color: white; }
+  .welcome-links { display: flex; gap: 8px 16px; flex-wrap: wrap; }
+  .welcome-features { display: grid; grid-template-columns: repeat(2, 1fr); gap: 16px; margin: 40px 0 16px; }
+  .welcome-features p, .welcome-footer { color: #5e5a72; }
+  .welcome-example { display: block; background: #f0edf9; border-radius: 10px; padding: 12px; margin-top: 16px; }
+  [data-theme="dark"] :is(.welcome-bar, .welcome-card) { background: #262335; border-color: #403b54; }
+  [data-theme="dark"] .welcome-example { background: #302b44; }
+  [data-theme="dark"] :is(.welcome-features p, .welcome-footer) { color: #cac2dc; }
+  @media (max-width: 700px) { .welcome-hero, .welcome-features { grid-template-columns: 1fr; } }
+  #status { color: #7b401d; }
+  #status:empty { display: none; }
+  #project-picker { display: flex; align-items: center; gap: 6px; padding: 4px 6px; background: white; border: 1px solid #e6e3f0; border-radius: 12px; }
+  #project-picker { position: relative; }
+  #project-picker > summary { display: flex; gap: 8px; align-items: center; list-style: none; }
+  #project-picker > summary::-webkit-details-marker { display: none; }
+  #space-menu { position: absolute; z-index: 4; top: calc(100% + 6px); left: 0; display: grid; gap: 4px; width: max-content; min-width: 13rem; max-width: 80vw; background: #fff; border: 1px solid #d9d5e6; border-radius: 12px; padding: 8px; box-shadow: 0 10px 24px #1c1a2925; }
+  #space-menu button { display: flex; align-items: center; gap: 8px; text-align: left; width: 100%; border: 0; background: transparent; }
+  #space-menu button:hover, .picker-menu button:hover { background: #eceaf4; }
+  [data-theme="dark"] #space-menu, [data-theme="dark"] .picker-menu { background: #262335; }
+  [data-theme="dark"] #space-menu button:hover, [data-theme="dark"] .picker-menu button:hover { background: #403b54; }
+  .space-row { display: flex; align-items: center; gap: 4px; }
+  main:has(#settings-page:not([hidden])) > header { display: none; }
+  #settings-page { max-width: 1040px; margin: 0 auto; }
+  .settings-layout { display: grid; grid-template-columns: minmax(140px, 200px) minmax(0, 1fr); gap: 32px; margin-top: 24px; }
+  .settings-layout nav { display: flex; flex-direction: column; gap: 8px; align-items: stretch; }
+  .settings-layout nav a { padding: 10px 14px; border-radius: 8px; color: inherit; text-decoration: none; }
+  .settings-layout nav a[aria-current="page"] { background: var(--accent-soft, #e8e2fa); color: #39248a; font-weight: 700; }
+  .settings-layout section { min-width: 0; }
+  .agents-settings { display: grid; gap: 16px; }
+  .agent-panel { display: grid; gap: 12px; padding: 18px; background: #fff; border: 1px solid #e2deef; border-radius: 14px; }
+  .agent-panel h3, .agent-panel p { margin: 0; }
+  .agent-panel form { margin: 0; }
+  .agent-inline { display: flex; align-items: flex-end; gap: 10px; flex-wrap: wrap; }
+  .agent-inline label { flex: 1 1 220px; min-width: 0; }
+  .agent-inline input, .agent-inline select { width: 100%; }
+  .agent-invite-result:not(:empty) { display: grid; gap: 8px; padding: 12px; border: 1px solid #c6e6d1; border-radius: 10px; background: #eff9f2; color: #195d35; }
+  .agent-invite-result[data-error]:not(:empty) { background: #fdf0ef; color: #8d2727; border-color: #edccca; }
+  .agent-roster { list-style: none; margin: 0; padding: 0; }
+  .agent-roster li { display: flex; align-items: center; gap: 10px; padding: 10px 0 0; border-top: 1px solid #e2deef; overflow-wrap: anywhere; }
+  .agent-roster li + li { margin-top: 10px; }
+  .agent-roster .owner-avatar { flex: none; }
+  .agent-roster .copy-invite { margin-inline-start: auto; flex: none; }
+  .agent-permission { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; }
+  .agent-permission small { display: block; }
+  .agent-switch { position: relative; width: 46px; min-height: 28px; padding: 0; border-radius: 99px; background: #d9d5e6; }
+  .agent-switch[aria-checked="true"] { background: #5847c1; }
+  .agent-switch::before { content: ''; position: absolute; top: 3px; left: 3px; width: 20px; height: 20px; border-radius: 50%; background: white; }
+  .agent-switch[aria-checked="true"]::before { left: 21px; }
+  [data-theme="dark"] .agent-panel { background: #262335; border-color: #403b54; }
+  [data-theme="dark"] .agent-invite-result:not(:empty) { background: #173729; color: #d3f4df; border-color: #35674d; }
+  [data-theme="dark"] .agent-invite-result[data-error]:not(:empty) { background: #422a30; color: #ffe0df; border-color: #75424a; }
+  [data-theme="dark"] .agent-roster li { border-color: #403b54; }
+  .settings-actions { display: flex; justify-content: flex-end; gap: 8px; }
+  @media (max-width: 640px) {
+    .settings-layout { grid-template-columns: 1fr; gap: 16px; }
+    .settings-layout nav { flex-direction: row; }
+  }
+  .ui-icon { width: 18px; height: 18px; flex: none; vertical-align: middle; }
+  #board-mark .ui-icon { width: 20px; height: 20px; }
+  .picker-menu { padding: 4px; margin: 4px 0 0; border: 1px solid #d9d5e6; border-radius: 12px; background: #fff; max-height: 245px; overflow-y: auto; }
+  .space-setup .picker-menu button { width: 100%; display: flex; align-items: center; gap: 10px; justify-content: flex-start; border: 0; border-radius: 8px; background: transparent; color: inherit; font-weight: 400; text-align: left; }
+  .space-setup .picker-trigger { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 12px; border: 1px solid #d9d5e6; border-radius: 10px; }
+  .picker-account { display: grid; min-width: 0; overflow-wrap: anywhere; }
+  .account-results .owner-avatar, .account-selection .owner-avatar { flex: none; width: 32px; height: 32px; }
+  .account-selection button { display: flex; align-items: center; gap: 8px; }
+  .account-selection .remove-icon { margin-left: auto; opacity: 0; }
+  .account-selection button:is(:hover, :focus-visible) .remove-icon { opacity: 1; }
+  @media (hover: none) { .account-selection .remove-icon { opacity: 1; } }
+  #space-menu hr { width: 100%; border: 0; border-top: 1px solid #d9d5e6; }
+  #boards { border: 0; padding: 6px; max-width: min(13rem, 48vw); font-weight: 600; }
+  #board-mark, #account summary { display: grid; place-items: center; width: 32px; height: 32px; border-radius: 8px; background: #5b4bc4; color: white; font-weight: 700; }
+  #account { position: relative; border: 0; margin: 0; padding: 0; }
+  #account summary { cursor: pointer; width: 42px; height: 42px; border-radius: 50%; background: #e6e1fa; color: #4b3bb5; list-style: none; }
+  #account summary::-webkit-details-marker { display: none; }
+  #account > div { position: absolute; right: 0; top: 48px; z-index: 2; min-width: 13rem; max-width: 80vw; background: white; border: 1px solid #e6e3f0; border-radius: 12px; padding: 12px; overflow-wrap: anywhere; }
+  .segments { gap: 4px; background: #eceaf4; padding: 4px; border-radius: 12px; }
+  .segments button { min-height: 36px; padding: 6px 12px; border: 0; background: transparent; color: #4a4660; }
+  .segments button[aria-pressed="true"] { background: white; color: #1c1a29; box-shadow: 0 1px 2px #1c1a2914; }
+  .lanes { display: grid; grid-template-columns: repeat(5, minmax(248px, 1fr)); gap: 16px; align-items: start; overflow-x: auto; padding-bottom: 8px; }
+  .lanes:not(.list):has(#archived-cards:not([hidden])) { grid-template-columns: repeat(6, minmax(248px, 1fr)); }
+  #archive-toggle { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+  #archive-toggle input { width: auto; accent-color: #5844c2; }
+  #archived-list { display: grid; gap: 8px; }
+  #archived-list article { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; }
+  #status[data-fading] { opacity: 0; transition: opacity .2s ease; }
+  @media (prefers-reduced-motion: reduce) { #status[data-fading] { transition: none; } }
+  .lanes.list { display: grid; grid-template-columns: minmax(0, 1fr); }
+  .lane { min-width: 0; border-radius: 18px; padding: 14px; background: #eceaf4; }
+  .lane-heading { display: flex; align-items: center; gap: 8px; padding: 2px 4px 12px; }
+  .lane-heading::before { content: ""; width: 8px; height: 8px; background: var(--dot, #645e75); border-radius: 50%; }
+  .lane-heading output { padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; background: var(--dot, #645e75); color: white; }
+  .needs { background: #fff6ee; border: 1px solid #f6dfc9; --dot: #9a480d; }
+  .progress { --dot: #5b4bc4; }
+  .blocked { --dot: #a03434; }
+  .done { --dot: #34784d; }
+  .cards[hidden] { display: none; }
+  .lane-toggle { margin-left: auto; min-height: 32px; padding: 2px 8px; }
+  .cards article { cursor: pointer; }
+  .card-reply { margin-top: 10px; }
+  .cards { display: grid; gap: 10px; }
+  article { padding: 14px; border: 1px solid #e6e3f0; border-radius: 14px; background: white; min-width: 0; overflow-wrap: anywhere; box-shadow: 0 1px 2px #1c1a290a; }
+  .needs article { border-color: #f0dcc8; }
+  .card-title { min-height: 0; padding: 0; border: 0; text-align: left; font: inherit; background: transparent; }
+  .card-title:hover { color: #4b3bb5; text-decoration: underline; }
+  .next { background: #f5f3fd; border-radius: 10px; padding: 10px 12px; color: #2b2840; }
+  .empty { padding: 0 4px; font-size: 13px; }
+  .owner-badge { position: relative; display: inline-block; max-width: 100%; cursor: default; }
+  .owner-badge button { min-height: 0; padding: 0; border: 0; background: transparent; color: inherit; display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .owner-avatar { display: inline-grid; place-items: center; width: 26px; height: 26px; overflow: hidden; border-radius: 50%; background: #eceaf4; color: #32285d; font-weight: 700; }
+  .owner-badge[data-agent] .owner-avatar { border-radius: 8px; }
+  .owner-avatar img { width: 100%; height: 100%; object-fit: cover; grid-area: 1 / 1; }
+  .agent-tag { padding: 2px 6px; border-radius: 6px; background: #e9e4fc; color: #413383; font-size: .75rem; }
+  .owner-profile { display: none; position: absolute; z-index: 2; inset-block-start: 100%; inset-inline-start: 0; width: max-content; max-width: min(220px, 75vw); padding: 8px 12px; border: 1px solid #e6e3f0; border-radius: 10px; background: white; box-shadow: 0 4px 12px #1c1a2925; }
+  .owner-badge:hover .owner-profile, .owner-badge:focus-within .owner-profile, .owner-badge[data-open] .owner-profile { display: grid; gap: 2px; }
+  .metadata { border-top: 1px solid #efedf5; padding-top: 9px; margin-top: 10px; }
+  details { border-top: 1px solid #efedf5; margin-top: 12px; padding-top: 9px; }
+  summary { cursor: pointer; font-weight: 600; }
+  dialog { position: fixed; inset: 0 0 0 auto; margin: 0; width: min(520px, 100%); max-width: 100%; height: 100dvh; max-height: 100dvh; border: 0; border-left: 1px solid #e6e3f0; padding: 0; color: inherit; background: white; }
+  dialog::backdrop { background: #1c1a2940; }
+  .drawer-head { position: sticky; top: 0; padding: 20px 24px; border-bottom: 1px solid #efedf5; background: white; }
+  .drawer-head h2 { font-size: 24px; }
+  #drawer-body { padding: 16px 24px 32px; }
+  #drawer-body h3 { margin-top: 16px; }
+  #drawer-body form { margin-top: 12px; }
+  #drawer-status { color: #7b401d; padding: 0 24px; }
+  #drawer-status:empty { display: none; }
+  #project-picker button { min-height: 32px; padding: 4px 10px; }
+  #account > div { width: min(18rem, 78vw); display: grid; gap: 4px; box-shadow: 0 12px 30px #1c1a291f; }
+  .account-identity { padding: 6px 8px 10px; border-bottom: 1px solid #e6e3f0; margin-bottom: 4px; }
+  .account-identity strong { display: block; font-size: 16px; }
+  #account > div > :is(button, a) { width: 100%; text-align: left; padding: 8px; min-height: 36px; border: 0; border-radius: 8px; background: transparent; color: inherit; }
+  #account > div > :is(button, a):hover { background: #eceaf4; }
+  .space-setup { display: grid; gap: 12px; }
+  .account-results, .account-selection { list-style: none; padding: 0; margin: 6px 0; display: grid; gap: 5px; }
+  .space-setup .account-results button, .space-setup .account-selection button { background: transparent; border-color: #d9d5e6; color: inherit; text-align: left; width: 100%; }
+  .space-setup label { font-weight: 600; }
+  .space-setup label input, .space-setup label textarea { margin-top: 4px; }
+  :root[data-theme="dark"] { color-scheme: dark; color: #efedf9; background: #191724; }
+  [data-theme="dark"] :is(input, textarea, select, button, #project-picker, #account > div, article, dialog, .drawer-head, .owner-profile) { background: #262335; border-color: #403b54; }
+  [data-theme="dark"] :is(.lane, .segments, .next, #account > div > :is(button, a):hover) { background: #302b44; color: #efedf9; }
+  [data-theme="dark"] .needs { background: #3a2a2d; }
+  [data-theme="dark"] .segments button[aria-pressed="false"] { color: #e9e3f7; }
+  .theme-options { display: flex; }
+  .theme-options button { flex: 1; }
+  .lane[data-drop-target] { outline: 2px dashed var(--dot, #645e75); outline-offset: -4px; }
+  article[draggable=true] { cursor: grab; }
+  .status-settings { padding: 12px; border: 1px solid #d9d5e6; border-radius: 10px; }
+  .status-settings div { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 10px; margin: 8px 0; }
+  [data-theme="dark"] .segments button[aria-pressed="true"] { background: #584b83; color: white; }
+  [data-theme="dark"] :is(small, .empty, #status, #drawer-status) { color: #cac2dc; }
+  [data-theme="dark"] a { color: #c0b1ff; }
+
+</style>
+</head>
+<body>
+<!-- Lucide Static 0.468.0
+ISC License
+
+Copyright (c) for portions of Lucide are held by Cole Bemis 2013-2022 as part of Feather (MIT). All other copyright (c) for Lucide are held by Lucide Contributors 2022.
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+-->
+<svg xmlns="http://www.w3.org/2000/svg" hidden aria-hidden="true">
+<symbol id="lucide-chevron-down" viewBox="0 0 24 24">
+<path d="m6 9 6 6 6-6" />
+</symbol>
+<symbol id="lucide-settings" viewBox="0 0 24 24">
+  <path d="M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8Z"/>
+  <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.08A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.08A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.08A1.65 1.65 0 0 0 15 4.6a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.08a1.65 1.65 0 0 0-1.52 1Z"/>
+</symbol>
+<symbol id="lucide-pencil" viewBox="0 0 24 24">
+<path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z" />
+  <path d="m15 5 4 4" />
+</symbol>
+<symbol id="lucide-plus" viewBox="0 0 24 24">
+<path d="M5 12h14" />
+  <path d="M12 5v14" />
+</symbol>
+<symbol id="lucide-trash-2" viewBox="0 0 24 24">
+<path d="M3 6h18" />
+  <path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6" />
+  <path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2" />
+  <line x1="10" x2="10" y1="11" y2="17" />
+  <line x1="14" x2="14" y1="11" y2="17" />
+</symbol>
+<symbol id="lucide-check" viewBox="0 0 24 24">
+<path d="M20 6 9 17l-5-5" />
+</symbol>
+<symbol id="lucide-rocket" viewBox="0 0 24 24">
+<path d="M4.5 16.5c-1.5 1.26-2 5-2 5s3.74-.5 5-2c.71-.84.7-2.13-.09-2.91a2.18 2.18 0 0 0-2.91-.09z" />
+  <path d="m12 15-3-3a22 22 0 0 1 2-3.95A12.88 12.88 0 0 1 22 2c0 2.72-.78 7.5-6 11a22.35 22.35 0 0 1-4 2z" />
+  <path d="M9 12H4s.55-3.03 2-4c1.62-1.08 5 0 5 0" />
+  <path d="M12 15v5s3.03-.55 4-2c1.08-1.62 0-5 0-5" />
+</symbol>
+<symbol id="lucide-coffee" viewBox="0 0 24 24">
+<path d="M10 2v2" />
+  <path d="M14 2v2" />
+  <path d="M16 8a1 1 0 0 1 1 1v8a4 4 0 0 1-4 4H7a4 4 0 0 1-4-4V9a1 1 0 0 1 1-1h14a4 4 0 1 1 0 8h-1" />
+  <path d="M6 2v2" />
+</symbol>
+<symbol id="lucide-mountain" viewBox="0 0 24 24">
+<path d="m8 3 4 8 5-5 5 15H2L8 3z" />
+</symbol>
+<symbol id="lucide-sparkles" viewBox="0 0 24 24">
+<path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z" />
+  <path d="M20 3v4" />
+  <path d="M22 5h-4" />
+  <path d="M4 17v2" />
+  <path d="M5 18H3" />
+</symbol>
+<symbol id="lucide-briefcase" viewBox="0 0 24 24">
+<path d="M16 20V4a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v16" />
+  <rect width="20" height="14" x="2" y="6" rx="2" />
+</symbol>
+<symbol id="lucide-house" viewBox="0 0 24 24">
+<path d="M15 21v-8a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v8" />
+  <path d="M3 10a2 2 0 0 1 .709-1.528l7-5.999a2 2 0 0 1 2.582 0l7 5.999A2 2 0 0 1 21 10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
+</symbol>
+<symbol id="lucide-book-open" viewBox="0 0 24 24">
+<path d="M12 7v14" />
+  <path d="M3 18a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h5a4 4 0 0 1 4 4 4 4 0 0 1 4-4h5a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-6a3 3 0 0 0-3 3 3 3 0 0 0-3-3z" />
+</symbol>
+<symbol id="lucide-palette" viewBox="0 0 24 24">
+<circle cx="13.5" cy="6.5" r=".5" fill="currentColor" />
+  <circle cx="17.5" cy="10.5" r=".5" fill="currentColor" />
+  <circle cx="8.5" cy="7.5" r=".5" fill="currentColor" />
+  <circle cx="6.5" cy="12.5" r=".5" fill="currentColor" />
+  <path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554C21.965 6.012 17.461 2 12 2z" />
+</symbol>
+<symbol id="lucide-tent" viewBox="0 0 24 24">
+<path d="M3.5 21 14 3" />
+  <path d="M20.5 21 10 3" />
+  <path d="M15.5 21 12 15l-3.5 6" />
+  <path d="M2 21h20" />
+</symbol>
+<symbol id="lucide-flower-2" viewBox="0 0 24 24">
+<path d="M12 5a3 3 0 1 1 3 3m-3-3a3 3 0 1 0-3 3m3-3v1M9 8a3 3 0 1 0 3 3M9 8h1m5 0a3 3 0 1 1-3 3m3-3h-1m-2 3v-1" />
+  <circle cx="12" cy="8" r="2" />
+  <path d="M12 10v12" />
+  <path d="M12 22c4.2 0 7-1.667 7-5-4.2 0-7 1.667-7 5Z" />
+  <path d="M12 22c-4.2 0-7-1.667-7-5 4.2 0 7 1.667 7 5Z" />
+</symbol>
+<symbol id="lucide-gamepad-2" viewBox="0 0 24 24">
+<line x1="6" x2="10" y1="11" y2="11" />
+  <line x1="8" x2="8" y1="9" y2="13" />
+  <line x1="15" x2="15.01" y1="12" y2="12" />
+  <line x1="18" x2="18.01" y1="10" y2="10" />
+  <path d="M17.32 5H6.68a4 4 0 0 0-3.978 3.59c-.006.052-.01.101-.017.152C2.604 9.416 2 14.456 2 16a3 3 0 0 0 3 3c1 0 1.5-.5 2-1l1.414-1.414A2 2 0 0 1 9.828 16h4.344a2 2 0 0 1 1.414.586L17 18c.5.5 1 1 2 1a3 3 0 0 0 3-3c0-1.545-.604-6.584-.685-7.258-.007-.05-.011-.1-.017-.151A4 4 0 0 0 17.32 5z" />
+</symbol>
+</svg>
+<main data-auth="demo">
+  <header>
+    <div class="heading">
+      <details id="project-picker" hidden>
+        <summary aria-label="Switch project board">
+          <span id="board-mark" aria-hidden="true">P</span>
+          <span id="board-name"></span>
+          <svg class="ui-icon" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#lucide-chevron-down"></use></svg>
+        </summary>
+        <div id="space-menu">
+          <div id="boards"></div>
+          <hr>
+          <button id="add-space" type="button"><svg class="ui-icon" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><use href="#lucide-plus"></use></svg>Add Space</button>
+        </div>
+      </details>
+      <div>
+        <h1>Project Board</h1>
+      </div>
+    </div>
+    <div id="board-actions" class="actions" hidden>
+      <button id="open-settings" type="button" aria-label="Project settings" title="Project settings" hidden><svg class="ui-icon" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><use href="#lucide-settings"></use></svg></button>
+      <button id="reload" type="button" aria-label="Refresh board">↻</button>
+      <button id="add-workstream" type="button" hidden>+ Add workstream</button>
+      <button id="add-idea" type="button" hidden>+ Add idea</button>
+      <details id="account">
+        <summary id="account-mark" aria-label="Account menu"></summary>
+        <div>
+          <div class="account-identity"><strong id="viewer"></strong><small id="viewer-handle" hidden></small></div>
+          <div class="segments theme-options" id="theme-options" role="group" aria-label="Color theme">
+            <button type="button" data-theme-choice="light" aria-pressed="true">Light</button>
+            <button type="button" data-theme-choice="dark" aria-pressed="false">Dark</button>
+          </div>
+          <button id="agent-connect" type="button">Connect your agent</button>
+          <button id="signout" type="button">Sign out</button>
+        </div>
+      </details>
+    </div>
+  </header>
+  <p id="status" role="status"></p>
+  <section id="oauth" hidden aria-label="Welcome to Projects">
+    <div class="welcome-bar">
+      <div>
+        <strong class="welcome-brand"><img src="/projects-icon.png" alt="">Projects</strong>
+        <a href="https://crate.social/">Explore apps on crate.social</a>
+      </div>
+    </div>
+    <div class="welcome-content">
+      <div class="welcome-hero">
+        <div>
+          <img class="welcome-mark" src="/projects-icon.png" alt="" width="64" height="64">
+          <h1>Projects</h1>
+          <p class="welcome-intro">A private project board for you and your coding agent.</p>
+        </div>
+        <section class="welcome-card">
+          <h2>Open your project board</h2>
+          <form method="post" action="/auth/human">
+            <label>Your Atmosphere handle
+              <input name="account" autocomplete="username" maxlength="253" required placeholder="you.example.com">
+            </label>
+            <button>Sign in with Atmosphere</button>
+          </form>
+          <div class="welcome-links">
+            <a href="/auth/setup">Set up your private Space</a>
+            <a href="/auth/agent">Connect an agent</a>
+          </div>
+        </section>
+      </div>
+      <div class="welcome-features">
+        <section class="welcome-card">
+          <h2>Keep work moving</h2>
+          <p>Organize ideas, assign next steps, and see where work is blocked.</p>
+          <strong class="welcome-example">In progress · Draft the release checklist</strong>
+        </section>
+        <section class="welcome-card">
+          <h2>Stay in the loop</h2>
+          <p>Your agent can use MCP to report progress and send decisions back to you.</p>
+          <strong class="welcome-example">Needs you · Review the proposed scope</strong>
+        </section>
+      </div>
+      <p class="welcome-footer">Project data lives in a private Space on <a href="https://atproto.com/">AT Protocol</a>.</p>
+    </div>
+  </section>
+  <form id="signin">
+    <label>Demo token <input id="token" type="password" required autocomplete="off"></label>
+    <button>Open board</button>
+  </form>
+  <div id="board-view" hidden>
+    <div class="toolbar">
+      <nav id="filters" class="segments" aria-label="Filter cards">
+        <button type="button" data-filter="all" aria-pressed="true">All</button>
+        <button type="button" data-filter="mine" aria-pressed="false">Mine</button>
+        <button type="button" data-filter="unassigned" aria-pressed="false">Unassigned</button>
+      </nav>
+      <small id="board-progress"></small>
+      <label id="archive-toggle" hidden><input id="show-archived" type="checkbox" aria-controls="archived-cards"> Show archived</label>
+      <nav id="layouts" class="segments" aria-label="Board layout">
+        <button type="button" data-layout="board" aria-pressed="true">Board</button>
+        <button type="button" data-layout="list" aria-pressed="false">List</button>
+      </nav>
+    </div>
+    <div id="lanes" class="lanes">
+      <section class="lane needs" aria-labelledby="queue-heading">
+        <div class="lane-heading"><h2 id="queue-heading">Needs you</h2><output></output></div>
+        <div class="cards" id="queue"></div>
+      </section>
+      <section class="lane" aria-labelledby="future-heading">
+        <div class="lane-heading"><h2 id="future-heading">Ideas</h2><output></output></div>
+        <div class="cards" id="future"></div>
+      </section>
+      <section class="lane progress" aria-labelledby="progress-heading">
+        <div class="lane-heading"><h2 id="progress-heading">In progress</h2><output></output></div>
+        <div class="cards" id="streams"></div>
+      </section>
+      <section class="lane blocked" aria-labelledby="blocked-heading">
+        <div class="lane-heading"><h2 id="blocked-heading">Blocked</h2><output></output></div>
+        <div class="cards" id="blocked"></div>
+      </section>
+      <section class="lane done" aria-labelledby="done-heading">
+        <div class="lane-heading"><h2 id="done-heading">Done</h2><output></output></div>
+        <div class="cards" id="done"></div>
+      </section>
+      <section id="archived-cards" class="lane" aria-labelledby="archived-heading" hidden>
+        <div class="lane-heading"><h2 id="archived-heading">Archived cards</h2><output id="archived-count"></output></div>
+        <div id="archived-list"></div>
+      </section>
+    </div>
+  </div>
+  <section id="settings-page" aria-labelledby="settings-title" hidden>
+    <a id="settings-back" href="/">← Back to board</a>
+    <h1 id="settings-title">Project settings</h1>
+    <div class="settings-layout">
+      <nav aria-label="Settings sections">
+        <a id="settings-general" href="?settings=general">General</a>
+        <a id="settings-agents" href="?settings=agents">Agents</a>
+      </nav>
+      <section id="settings-content"></section>
+    </div>
+  </section>
+  <dialog id="drawer" aria-labelledby="drawer-title">
+    <header class="drawer-head">
+      <h2 id="drawer-title"></h2>
+      <button id="close-drawer" type="button" aria-label="Close details">×</button>
+    </header>
+    <div id="drawer-body"></div>
+    <p id="drawer-status" role="status"></p>
+  </dialog>
+</main>
+<script>
+  const element = id => document.getElementById(id);
+  const signin = element('signin');
+  const view = element('board-view');
+  const status = element('status');
+  const oauth = document.querySelector('main').dataset.auth === 'oauth';
+  let statusTimer;
+  function showStatus(message, dismiss = false) {
+    clearTimeout(statusTimer);
+    delete status.dataset.fading;
+    status.textContent = message;
+    if (dismiss && message) {
+      statusTimer = setTimeout(() => {
+        status.dataset.fading = '';
+        statusTimer = setTimeout(() => showStatus(''), 200);
+      }, 3000);
+    }
+  }
+
+  const archiveSwitch = element('show-archived');
+  const archiveLane = element('archived-cards');
+  archiveSwitch.onchange = () => {
+    archiveLane.hidden = !archiveSwitch.checked || element('archive-toggle').hidden;
+  };
+  function preference(key, value) {
+    try {
+      if (value === undefined) return localStorage.getItem(key);
+      localStorage.setItem(key, value);
+      return true;
+    } catch {
+      // The board can still run when browser storage is disabled.
+    }
+  }
+
+  const themeButtons = element('theme-options').querySelectorAll('button');
+  function theme(choice) {
+    document.documentElement.dataset.theme = choice;
+    for (const button of themeButtons) {
+      button.setAttribute('aria-pressed', String(button.dataset.themeChoice === choice));
+    }
+  }
+
+  theme(preference('projects-theme') === 'dark' ? 'dark' : 'light');
+  for (const button of themeButtons) {
+    button.onclick = () => {
+      theme(button.dataset.themeChoice);
+      preference('projects-theme', button.dataset.themeChoice);
+    };
+  }
+  let session;
+  let setupDraft;
+
+  function add(parent, tag, text) {
+    const node = document.createElement(tag);
+    node.textContent = text ?? '';
+    parent.append(node);
+    return node;
+  }
+
+  const spaceIcons = {
+    rocket: 'Rocket', coffee: 'Coffee', mountain: 'Mountain', sparkles: 'Sparkles',
+    briefcase: 'Briefcase', house: 'Home', 'book-open': 'Book', palette: 'Palette',
+    tent: 'Tent', 'flower-2': 'Flower', 'gamepad-2': 'Gamepad',
+  };
+
+  function drawIcon(parent, id) {
+    const ns = 'http://www.w3.org/2000/svg';
+    const icon = document.createElementNS(ns, 'svg');
+    icon.setAttribute('class', 'ui-icon');
+    icon.setAttribute('fill', 'none');
+    icon.setAttribute('stroke', 'currentColor');
+    icon.setAttribute('stroke-width', '2');
+    icon.setAttribute('stroke-linecap', 'round');
+    icon.setAttribute('stroke-linejoin', 'round');
+    icon.setAttribute('aria-hidden', 'true');
+    const use = document.createElementNS(ns, 'use');
+    use.setAttribute('href', '#lucide-' + id);
+    icon.append(use);
+    parent.append(icon);
+    return icon;
+  }
+
+  function boardIcon(parent, icon, title) {
+    parent.replaceChildren();
+    parent.setAttribute('aria-hidden', 'true');
+    if (Object.hasOwn(spaceIcons, icon)) drawIcon(parent, icon);
+    else parent.textContent = icon || Array.from(title.trim())[0]?.toUpperCase() || 'P';
+  }
+
+  function spaceIconPicker(form, initial) {
+    add(form, 'strong', 'Space icon');
+    const menu = add(form, 'details');
+    const summary = add(menu, 'summary');
+    summary.className = 'picker-trigger';
+    summary.setAttribute('aria-label', 'Space icon');
+    const choices = add(menu, 'div');
+    choices.className = 'picker-menu';
+    let value = initial ?? '';
+    function drawValue() {
+      summary.replaceChildren();
+      if (Object.hasOwn(spaceIcons, value)) drawIcon(summary, value);
+      add(summary, 'span', spaceIcons[value] ?? (value || 'Use Space initial'));
+      drawIcon(summary, 'chevron-down');
+    }
+    for (const [id, label] of [['', 'Use Space initial'], ...Object.entries(spaceIcons)]) {
+      const button = add(choices, 'button');
+      button.type = 'button';
+      if (id) drawIcon(button, id);
+      add(button, 'span', label);
+      button.onclick = () => { value = id; drawValue(); menu.open = false; summary.focus(); };
+    }
+    drawValue();
+    return () => value;
+  }
+
+  async function request(active, change) {
+    const headers = active.token ? {Authorization: 'Bearer ' + active.token} : {};
+    const options = {headers, cache: 'no-store'};
+    if (change) {
+      headers['Content-Type'] = 'application/json';
+      options.method = 'POST';
+      options.body = JSON.stringify(change);
+    }
+    const url = active.board ? '/boards/' + encodeURIComponent(active.board) : '/boards';
+    const result = await fetch(url, options);
+    const body = await result.json();
+    if (!result.ok) {
+      const error = new Error(body.error || 'The request could not be completed.');
+      error.status = result.status;
+      throw error;
+    }
+    return body;
+  }
+
+  const drawer = element('drawer');
+  let drawerKey;
+  let snapshotForView;
+  let filter = 'all';
+  let cardDetails = new Map();
+
+  function openDetails(key) {
+    const details = cardDetails.get(key);
+    if (!details) return;
+    drawerKey = key;
+    element('drawer-status').textContent = '';
+    element('drawer-title').textContent = details.title;
+    element('drawer-body').replaceChildren(details.content);
+    if (!drawer.open) drawer.showModal();
+  }
+  element('close-drawer').onclick = () => drawer.close();
+  drawer.addEventListener('close', () => { drawerKey = undefined; });
+  drawer.addEventListener('click', event => {
+    if (event.target === drawer && event.clientX < drawer.getBoundingClientRect().left) drawer.close();
+  });
+
+  function newCard(lane, key, title) {
+    const card = add(lane, 'article');
+    const button = add(add(card, 'h3'), 'button', title);
+    button.type = 'button';
+    button.className = 'card-title';
+    card.onclick = event => {
+      if (event.target.closest('a, button, input, textarea, select, label, form, summary, .owner-badge')) return;
+      if (!window.getSelection()?.isCollapsed) return;
+      openDetails(key);
+    };
+    button.onclick = () => openDetails(key);
+    const detail = document.createElement('div');
+    cardDetails.set(key, {title, content: detail});
+    return {card, detail};
+  }
+
+  for (const cards of document.querySelectorAll('.cards')) {
+    const toggle = add(cards.previousElementSibling, 'button', 'Collapse');
+    toggle.type = 'button';
+    toggle.className = 'lane-toggle';
+    toggle.setAttribute('aria-controls', cards.id);
+    toggle.setAttribute('aria-expanded', 'true');
+    toggle.setAttribute('aria-label', 'Collapse ' + cards.previousElementSibling.querySelector('h2').textContent);
+    toggle.onclick = () => {
+      cards.hidden = !cards.hidden;
+      toggle.setAttribute('aria-expanded', String(!cards.hidden));
+      toggle.textContent = cards.hidden ? 'Expand' : 'Collapse';
+      toggle.setAttribute('aria-label', toggle.textContent + ' ' + cards.previousElementSibling.querySelector('h2').textContent);
+    };
+  }
+
+  function reply(parent, label) {
+    const button = add(parent, 'button', label);
+    button.type = 'button';
+    button.className = 'card-reply';
+    const form = add(parent, 'form');
+    form.hidden = true;
+    button.setAttribute('aria-expanded', 'false');
+    button.onclick = () => {
+      form.hidden = !form.hidden;
+      button.setAttribute('aria-expanded', String(!form.hidden));
+      if (!form.hidden) form.querySelector('textarea')?.focus();
+    };
+    return form;
+  }
+
+  function matchesOwner(owner, viewer) {
+    return filter === 'all' || (filter === 'mine' ? owner === viewer : !owner);
+  }
+
+  for (const button of element('filters').querySelectorAll('button')) {
+    button.onclick = () => {
+      filter = button.dataset.filter;
+      for (const option of element('filters').querySelectorAll('button')) {
+        option.setAttribute('aria-pressed', String(option === button));
+      }
+      if (snapshotForView) render(snapshotForView);
+    };
+  }
+  for (const button of element('layouts').querySelectorAll('button')) {
+    button.onclick = () => {
+      element('lanes').classList.toggle('list', button.dataset.layout === 'list');
+      if (snapshotForView) render(snapshotForView);
+      for (const option of element('layouts').querySelectorAll('button')) {
+        option.setAttribute('aria-pressed', String(option === button));
+      }
+    };
+  }
+
+  function addCardControls(detail, snapshot, kind, id, title) {
+    if (!snapshot.can_edit_profile) return;
+    const settings = add(detail, 'details');
+    add(settings, 'summary', 'Edit card');
+    const form = add(settings, 'form');
+    const input = add(add(form, 'label', 'Card title'), 'input');
+    input.value = title;
+    input.required = true;
+    input.maxLength = 4096;
+    const save = add(form, 'button', 'Save title');
+    const archive = add(form, 'button', 'Archive card');
+    archive.type = 'button';
+    const edit = changes => refresh({
+      revision: snapshot.revision,
+      request_id: crypto.randomUUID(),
+      operation: {action: 'edit_card', kind, id, ...changes},
+    }, changes.archived ? 'Card archived.' : 'Card title saved.');
+    form.onsubmit = async event => {
+      event.preventDefault();
+      save.disabled = true;
+      await edit({title: input.value.trim()});
+      save.disabled = false;
+    };
+    archive.onclick = async () => {
+      if (!confirm('Archive this card? It will leave the board. Its history will be kept.')) return;
+      archive.disabled = true;
+      await edit({archived: true});
+      archive.disabled = false;
+    };
+  }
+
+  function render(snapshot) {
+    snapshotForView = snapshot;
+    cardDetails = new Map();
+    for (const lane of document.querySelectorAll('.cards')) lane.replaceChildren();
+    element('project-picker').hidden = false;
+    element('board-actions').hidden = false;
+    const canCreate = snapshot.participants.some(member => member.did === snapshot.viewer && member.role === 'human');
+    element('add-workstream').hidden = !canCreate;
+    if (canCreate) {
+      element('add-workstream').onclick = () => {
+        const form = document.createElement('form');
+        const title = add(add(form, 'label', 'Workstream title'), 'input');
+        title.required = true;
+        title.maxLength = 4096;
+        const save = add(form, 'button', 'Create workstream');
+        form.onsubmit = async event => {
+          event.preventDefault();
+          save.disabled = true;
+          await refresh({
+            revision: snapshot.revision,
+            request_id: crypto.randomUUID(),
+            workstream: crypto.randomUUID(),
+            operation: {action: 'create_workstream', title: title.value.trim()},
+          }, 'Workstream created.');
+          save.disabled = false;
+        };
+        cardDetails.set('new-workstream', {title: 'Add workstream', content: form});
+        openDetails('new-workstream');
+      };
+    }
+    element('account-mark').textContent = snapshot.viewer_label.trim().slice(0, 1).toUpperCase();
+    const archived = snapshot.archived_cards ?? [];
+    element('archive-toggle').hidden = !archived.length;
+    element('archived-count').textContent = archived.length;
+    archiveSwitch.onchange();
+    const archivedList = element('archived-list');
+    archivedList.replaceChildren();
+    for (const card of archived) {
+      const row = add(archivedList, 'article');
+      add(row, 'h3', card.title);
+      const restore = add(row, 'button', 'Restore');
+      restore.type = 'button';
+      restore.setAttribute('aria-label', 'Restore ' + card.title);
+      restore.onclick = async () => {
+        restore.disabled = true;
+        await refresh({
+          revision: snapshot.revision,
+          request_id: crypto.randomUUID(),
+          operation: {action: 'edit_card', kind: card.kind, id: card.id, archived: false},
+        }, 'Card restored.');
+        restore.disabled = false;
+      };
+    }
+    const title = snapshot.title || session.board;
+    element('board-name').textContent = title;
+    boardIcon(element('board-mark'), snapshot.icon, title);
+    for (const row of element('boards').children) {
+      const current = row.dataset.board === session.board;
+      const button = row.firstElementChild;
+      button.setAttribute('aria-current', String(current));
+      if (current) {
+        button.replaceChildren();
+        boardIcon(add(button, 'span'), snapshot.icon, title);
+        add(button, 'span', title);
+        drawIcon(button, 'check');
+      } else {
+        button.querySelector(':scope > .ui-icon')?.remove();
+      }
+    }
+
+    function attribution(parent, entry) {
+      const credit = add(parent, 'small');
+      activityCredit(credit, snapshot, entry.author, entry.at);
+    }
+
+    function evidenceLinks(parent, links) {
+      for (const evidence of links) {
+        const link = add(add(parent, 'p'), 'a', evidence);
+        link.href = evidence;
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+      }
+    }
+
+    function milestone(parent, entry) {
+      add(parent, 'p', entry.progress.summary);
+      add(parent, 'p', 'Next step: ' + entry.progress.next_step);
+      evidenceLinks(parent, entry.progress.evidence);
+      attribution(parent, entry);
+    }
+
+    function brief(text, length) {
+      const chars = Array.from(text);
+      return chars.length <= length ? text : chars.slice(0, length).join('').trimEnd() + '…';
+    }
+
+    element('viewer').textContent = snapshot.viewer_label;
+    element('viewer-handle').hidden = true;
+    publicProfile(snapshot.viewer).then(profile => {
+      if (snapshotForView !== snapshot || !profile?.handle || profile.handle === 'handle.invalid') return;
+      element('viewer-handle').textContent = '@' + profile.handle;
+      element('viewer-handle').hidden = false;
+    });
+    const projectList = Object.values(snapshot.workstreams);
+    const viewer = snapshot.participants.find(person => person.did === snapshot.viewer);
+    const completed = projectList.reduce((sum, stream) => sum + stream.completed, 0);
+    const total = projectList.reduce((sum, stream) => sum + stream.total, 0);
+    element('board-progress').textContent = total ? finished(completed, total) : '';
+    const queue = element('queue');
+    const streams = element('streams');
+    queue.replaceChildren();
+    streams.replaceChildren();
+    const planDecisions = snapshot.pending_plan_decisions ?? [];
+
+    function showQuestion(key, title, question, workstream, operation) {
+      if (!matchesOwner(snapshot.viewer, snapshot.viewer)) return;
+      const {card, detail} = newCard(queue, key, title);
+      add(card, 'p', question);
+      ownerBadge(card, snapshot, snapshot.viewer);
+      add(detail, 'p', question);
+      const cardForm = reply(card, 'Respond');
+      for (const form of [cardForm, add(detail, 'form')]) {
+        const answer = add(add(form, 'label', 'Your answer'), 'textarea');
+        answer.required = true;
+        answer.maxLength = 4096;
+        const submit = add(form, 'button', 'Record answer');
+        form.addEventListener('submit', async event => {
+          event.preventDefault();
+          submit.disabled = true;
+          await refresh({revision: snapshot.revision, workstream, operation: operation(answer.value)}, 'Answer recorded.');
+          submit.disabled = false;
+        });
+      }
+    }
+    for (const key of snapshot.needs_me) {
+      const stream = snapshot.workstreams[key];
+      showQuestion("decision:" + key, stream.title, stream.decisions.at(-1).question, key, text => ({action: 'answer', text}));
+    }
+    for (const pending of planDecisions) {
+      const stream = snapshot.workstreams[pending.workstream];
+      showQuestion("plan:" + JSON.stringify([pending.workstream, pending.milestone, pending.decision]), stream.title, pending.question, pending.workstream, text => ({
+        action: 'plan',
+        change: {kind: 'answer', milestone: pending.milestone, decision: pending.decision, text},
+      }));
+    }
+    for (const [key, stream] of Object.entries(snapshot.workstreams)) {
+      if (!matchesOwner(null, snapshot.viewer)) continue;
+      const lane = stream.total > 0 && stream.completed === stream.total ? element('done') : streams;
+      const {card, detail} = newCard(lane, 'stream:' + key, stream.title);
+      addCardControls(detail, snapshot, 'workstream', key, stream.title);
+      if (stream.total) add(card, 'strong', finished(stream.completed, stream.total));
+      const current = stream.milestones.at(-1);
+      if (current) {
+        add(card, 'p', element('lanes').classList.contains('list') ? current.progress.summary : brief(current.progress.summary, 240));
+        add(card, 'p', 'Next · ' + element('lanes').classList.contains('list') ? current.progress.next_step : brief(current.progress.next_step, 140)).className = 'next';
+        add(detail, 'h3', 'Where it stands');
+        add(detail, 'p', current.progress.summary);
+        add(detail, 'h3', 'Next step');
+        add(detail, 'p', current.progress.next_step).className = 'next';
+        if (current.progress.evidence.length) add(detail, 'h3', 'Evidence');
+        evidenceLinks(detail, current.progress.evidence);
+        attribution(detail, current);
+        if (current.progress.evidence.length) {
+          const evidence = add(add(card, 'p'), 'a', 'Evidence');
+          evidence.href = current.progress.evidence[0];
+          evidence.target = '_blank';
+          evidence.rel = 'noopener noreferrer';
+        }
+        attribution(card, current);
+      }
+      for (const plan of Object.values(stream.plan?.milestones ?? {})) {
+        const steps = add(detail, 'details');
+        add(steps, 'summary', plan.outcome);
+        add(steps, 'p', plan.acceptance);
+        const planned = Object.values(plan.steps);
+        if (!planned.length) add(steps, 'p', 'No implementation steps yet.');
+        for (const [label, entries] of [
+          ['Completed steps', planned.filter(step => step.result)],
+          ['In progress', planned.filter(step => step.claim && !step.result)],
+          ['Upcoming steps', planned.filter(step => !step.claim && !step.result)],
+        ]) {
+          if (!entries.length) continue;
+          add(steps, 'h4', label);
+          const list = add(steps, 'ul');
+          for (const step of entries) {
+            const row = add(list, 'li');
+            add(row, 'strong', step.spec.change);
+            if (step.result) {
+              add(row, 'p', step.result.note);
+              evidenceLinks(row, step.result.evidence);
+              attribution(row, step.result);
+            } else {
+              add(row, 'p', step.spec.context);
+              if (step.spec.assignee || step.claim) ownerBadge(row, snapshot, step.claim?.author ?? step.spec.assignee);
+            }
+          }
+        }
+      }
+      if (stream.total || canCreate) {
+        const checklist = add(detail, 'details');
+        checklist.open = true;
+        add(checklist, 'summary', 'Checklist');
+        if (stream.total) {
+          const items = add(checklist, 'ul');
+          for (const task of Object.values(stream.checklist)) {
+            const item = add(items, 'li', (task.done ? 'Done · ' : 'Open · ') + task.title);
+            attribution(item, task);
+          }
+        }
+        if (canCreate) {
+          const form = add(checklist, 'form');
+          const title = add(add(form, 'label', 'Sub-task title'), 'input');
+          title.required = true;
+          title.maxLength = 4096;
+          const submit = add(form, 'button', 'Add sub-task');
+          let task;
+          let submittedTitle;
+          form.onsubmit = async event => {
+            event.preventDefault();
+            const text = title.value.trim();
+            if (!text) return;
+            if (submittedTitle !== text) {
+              submittedTitle = text;
+              task = crypto.randomUUID();
+            }
+            submit.disabled = true;
+            await refresh({
+              revision: snapshot.revision,
+              workstream: key,
+              request_id: task,
+              operation: {action: 'add_task', task, title: text},
+            }, 'Sub-task added.');
+            submit.disabled = false;
+          };
+        }
+      }
+      const entries = [...stream.milestones, ...(stream.timeline ?? [])];
+      if (entries.length) {
+        const timeline = add(detail, 'details');
+        add(timeline, 'summary', 'Timeline');
+        const list = add(timeline, 'ol');
+        entries.sort((left, right) => Date.parse(right.at) - Date.parse(left.at));
+        for (const entry of entries) {
+          const row = add(list, 'li');
+          if (entry.progress) {
+            milestone(row, entry);
+          } else {
+            add(row, 'p', entry.text);
+            evidenceLinks(row, entry.evidence);
+            attribution(row, entry);
+          }
+        }
+      }
+      if (stream.decisions.length) {
+        const history = add(detail, 'details');
+        add(history, 'summary', 'Decisions');
+        for (const decision of [...stream.decisions].reverse()) {
+          add(history, 'p', decision.question);
+          attribution(history, decision.opened);
+          add(history, 'small', 'Addressed to ' + decision.addressed_to);
+          if (decision.answer) {
+            add(history, 'p', decision.answer.text);
+            attribution(history, decision.answer);
+          } else {
+            add(history, 'p', 'Awaiting an answer.');
+          }
+        }
+      }
+    }
+    for (const [key, {lane}] of Object.entries(statusDefaults)) {
+      const style = statusStyle(snapshot, key);
+      const section = element(lane).closest('.lane');
+      section.querySelector('h2').textContent = style.label;
+      section.style.setProperty('--dot', statusColors[style.color]);
+      const collapse = section.querySelector('.lane-toggle');
+      collapse.setAttribute('aria-label', collapse.textContent + ' ' + style.label);
+    }
+    renderFuture(snapshot, viewer);
+    for (const lane of document.querySelectorAll('.cards')) {
+      const count = lane.childElementCount;
+      lane.previousElementSibling.querySelector('output').textContent = count;
+      if (!count) add(lane, 'p', 'No cards').className = 'empty';
+    }
+    if (drawer.open) {
+      if (cardDetails.has(drawerKey)) openDetails(drawerKey);
+      else drawer.close();
+    }
+  }
+
+  function labelFor(snapshot, did) {
+    return snapshot.participants.find(person => person.did === did)?.label ?? did;
+  }
+
+  const publicProfiles = new Map();
+
+  function publicProfile(did) {
+    if (!oauth || !/^did:plc:[a-z2-7]{24}$/.test(did)) return Promise.resolve(null);
+    if (!publicProfiles.has(did)) {
+      const url = new URL('https://public.api.bsky.app/xrpc/app.bsky.actor.getProfile');
+      url.searchParams.set('actor', did);
+      publicProfiles.set(did, fetch(url, {
+        credentials: 'omit', referrerPolicy: 'no-referrer', signal: AbortSignal.timeout(4000),
+      }).then(response => response.ok ? response.json() : null)
+        .then(profile => profile?.did === did ? profile : null)
+        .catch(() => null));
+    }
+    return publicProfiles.get(did);
+  }
+
+  const activityTime = new Intl.DateTimeFormat(undefined, {dateStyle: 'medium', timeStyle: 'short'});
+
+  function activityCredit(parent, snapshot, did, timestamp) {
+    const label = labelFor(snapshot, did);
+    const author = add(parent, 'span', label && !label.startsWith('did:') ? label : 'Unknown author');
+    if (did) publicProfile(did).then(profile => {
+      if (profile?.handle && profile.handle !== 'handle.invalid') author.textContent = '@' + profile.handle;
+    });
+    const date = new Date(timestamp);
+    if (Number.isNaN(date.getTime())) return;
+    parent.append(' · ');
+    const time = add(parent, 'time', activityTime.format(date));
+    time.dateTime = timestamp;
+    time.title = timestamp;
+  }
+
+  function ownerBadge(parent, snapshot, did) {
+    const person = snapshot.participants.find(entry => entry.did === did);
+    if (!person) {
+      add(parent, 'span', did ? labelFor(snapshot, did) : 'Unassigned');
+      return;
+    }
+    const badge = add(parent, 'div');
+    badge.className = 'owner-badge';
+    const agent = person.role === 'agent' || person.role === 'future_agent';
+    badge.toggleAttribute('data-agent', agent);
+    const summary = add(badge, 'button');
+    summary.type = 'button';
+    summary.onclick = () => badge.toggleAttribute('data-open');
+    summary.onkeydown = event => {
+      if (event.key === 'Escape') {
+        badge.removeAttribute('data-open');
+        summary.blur();
+      }
+    };
+    const avatar = add(summary, 'span', Array.from(person.label)[0]?.toUpperCase() ?? '?');
+    avatar.className = 'owner-avatar';
+    avatar.setAttribute('aria-hidden', 'true');
+    add(summary, 'span', person.label);
+    if (agent) add(summary, 'span', 'Agent').className = 'agent-tag';
+    const details = add(badge, 'div');
+    details.className = 'owner-profile';
+    add(details, 'strong', person.label);
+    const identity = add(details, 'small');
+    identity.hidden = true;
+    publicProfile(did).then(profile => {
+      if (!profile) return;
+      details.firstElementChild.textContent = profile.displayName || person.label;
+      if (profile.handle && profile.handle !== 'handle.invalid') {
+        identity.textContent = '@' + profile.handle;
+        identity.hidden = false;
+      }
+      if (typeof profile.avatar !== 'string' || !profile.avatar.startsWith('https://cdn.bsky.app/')) return;
+      const image = add(avatar, 'img');
+      image.alt = '';
+      image.referrerPolicy = 'no-referrer';
+      image.addEventListener('error', () => image.remove(), {once: true});
+      image.src = profile.avatar;
+    });
+  }
+
+  const statusDefaults = {
+    queued: {label: 'Ideas', color: 'gray', lane: 'future'},
+    in_progress: {label: 'In progress', color: 'purple', lane: 'streams'},
+    blocked: {label: 'Blocked', color: 'red', lane: 'blocked'},
+    done: {label: 'Done', color: 'green', lane: 'done'},
+  };
+  const statusColors = {
+    gray: '#645e75', purple: '#5b4bc4', red: '#a03434',
+    green: '#34784d', blue: '#285a8e', orange: '#9a480d',
+  };
+
+  function statusStyle(snapshot, status) {
+    return {...statusDefaults[status], ...snapshot.statuses?.[status]};
+  }
+
+  let dragging;
+  for (const [status, {lane}] of Object.entries(statusDefaults)) {
+    const target = element(lane).closest('.lane');
+    const canDrop = () => dragging && dragging.snapshot === snapshotForView && dragging.status !== status;
+    target.ondragover = event => {
+      if (!canDrop()) return;
+      event.preventDefault();
+      event.dataTransfer.dropEffect = 'move';
+      target.dataset.dropTarget = '';
+    };
+    target.ondragleave = event => {
+      if (!target.contains(event.relatedTarget)) delete target.dataset.dropTarget;
+    };
+    target.ondrop = event => {
+      delete target.dataset.dropTarget;
+      if (!canDrop()) return;
+      event.preventDefault();
+      moveItem(dragging.snapshot, dragging.id, status);
+      dragging = undefined;
+    };
+  }
+
+  function moveItem(snapshot, item, status) {
+    return refresh({
+      revision: snapshot.revision,
+      request_id: crypto.randomUUID(),
+      operation: {action: 'move_item', item, status},
+    }, 'Status updated.');
+  }
+
+  function renderFuture(snapshot, viewer) {
+    const future = element('future');
+    const owners = snapshot.participants.filter(person => person.did !== snapshot.viewer);
+    owners.sort((a, b) => Number(b.role === 'future_agent') - Number(a.role === 'future_agent'));
+    const agents = snapshot.participants.filter(person => ['agent', 'future_agent'].includes(person.role));
+    const items = Object.entries(snapshot.future ?? {});
+    future.replaceChildren();
+    element('add-idea').hidden = viewer?.role !== 'human';
+
+    function ownerField(form, candidates, label = 'Owner ') {
+      const select = add(add(form, 'label', label), 'select');
+      for (const person of candidates) add(select, 'option', person.label).value = person.did;
+      return select;
+    }
+
+    function field(form, label, tag) {
+      const input = add(add(form, 'label', label), tag);
+      input.required = true;
+      input.maxLength = 4096;
+      return input;
+    }
+
+    function submit(form, label, change) {
+      const button = add(form, 'button', label);
+      form.addEventListener('submit', async event => {
+        event.preventDefault();
+        button.disabled = true;
+        const operation = change();
+        const saved = await refresh({revision: snapshot.revision, operation: {action: 'future', change: operation}}, 'Future item saved.');
+        if (saved && operation.kind === 'add' && drawerKey === 'new-idea') drawer.close();
+        button.disabled = false;
+      });
+    }
+
+    if (viewer?.role === 'human') {
+      const content = document.createElement('div');
+      cardDetails.set('new-idea', {title: 'Add idea', content});
+      element('add-idea').onclick = () => openDetails('new-idea');
+      const form = add(content, 'form');
+      const title = field(form, 'Future item title', 'input');
+      const owner = ownerField(form, [...owners, {did: viewer.did, label: 'Me'}]);
+      const note = field(form, 'Note', 'textarea');
+      submit(form, 'Add idea', () => ({
+        kind: 'add', item: crypto.randomUUID(), title: title.value.trim(),
+        owner: owner.value, note: note.value.trim(),
+      }));
+    }
+
+    items.sort((a, b) => Number(Boolean(b[1].owner)) - Number(Boolean(a[1].owner)));
+    const isPersonal = item => viewer?.role === 'human' && item.owner === snapshot.viewer;
+    for (const [id, item] of items) {
+      if (!matchesOwner(item.owner, snapshot.viewer)) continue;
+      const lane = item.status === 'done' ? element('done')
+        : isPersonal(item) ? element('queue')
+        : item.status === 'blocked' ? element('blocked')
+        : item.status === 'in_progress' ? element('streams') : future;
+      const {card, detail} = newCard(lane, 'idea:' + id, item.title);
+      addCardControls(detail, snapshot, 'idea', id, item.title);
+
+      if (snapshot.can_edit_profile && !isPersonal(item)) {
+        card.draggable = true;
+        card.ondragstart = event => {
+          dragging = {snapshot, id, status: item.status};
+          event.dataTransfer.effectAllowed = 'move';
+          event.dataTransfer.setData('text/plain', item.title);
+        };
+        card.ondragend = () => {
+          dragging = undefined;
+          document.querySelectorAll('[data-drop-target]').forEach(node => delete node.dataset.dropTarget);
+        };
+        const move = add(detail, 'label', 'Move to ');
+        const choices = add(move, 'select');
+        for (const key of Object.keys(statusDefaults)) {
+          add(choices, 'option', statusStyle(snapshot, key).label).value = key;
+        }
+        choices.value = item.status;
+        choices.onchange = () => moveItem(snapshot, id, choices.value);
+      }
+      const latest = item.updates.findLast(update => !update.status_only);
+      if (latest) {
+        add(card, 'p', latest.note);
+        add(detail, 'p', latest.note);
+      }
+      for (const target of [card, detail]) {
+        const metadata = add(target, 'div');
+        metadata.className = 'metadata';
+        if (!isPersonal(item) || item.status === 'done') add(metadata, 'small', statusStyle(snapshot, item.status).label + ' · ');
+        ownerBadge(metadata, snapshot, item.owner);
+      }
+      const history = add(detail, 'details');
+      add(history, 'summary', 'Timeline');
+      for (const update of [...item.updates].reverse()) {
+        add(history, 'p', update.note);
+        const owner = update.owner ? labelFor(snapshot, update.owner) : 'Unassigned';
+        const credit = add(history, 'small');
+        activityCredit(credit, snapshot, update.author, update.at);
+        credit.append(' · ' + statusStyle(snapshot, update.status).label + ' · ' + owner);
+      }
+      if (isPersonal(item) && item.status !== 'done') {
+        if (!agents.length) {
+          add(detail, 'p', 'Add an agent to this board to send a response.');
+        } else {
+          for (const form of [reply(card, 'Respond'), add(detail, 'form')]) {
+            const note = field(form, 'Progress note', 'textarea');
+            const owner = ownerField(form, agents, 'Send to agent ');
+            const placeholder = add(owner, 'option', 'Choose an agent');
+            placeholder.value = '';
+            placeholder.disabled = true;
+            const prior = item.updates.findLast(update =>
+              agents.some(agent => agent.did === update.owner));
+            owner.value = prior?.owner ?? '';
+            owner.required = true;
+            submit(form, 'Send response', () => ({
+              kind: 'assign', item: id, owner: owner.value, note: note.value.trim(),
+            }));
+          }
+        }
+      }
+      if ((!item.owner || isPersonal(item)) && item.status !== 'done' && viewer?.role === 'human' && owners.length) {
+        const assignment = add(detail, 'details');
+        add(assignment, 'summary', 'Assign item');
+        const form = add(assignment, 'form');
+        const owner = ownerField(form, owners);
+        const note = field(form, 'Assignment note', 'textarea');
+        submit(form, 'Assign', () => ({kind: 'assign', item: id, owner: owner.value, note: note.value.trim()}));
+      }
+      if (['agent', 'future_agent'].includes(viewer?.role) && item.owner === snapshot.viewer) {
+        const form = add(detail, 'form');
+        const next = add(add(form, 'label', 'Status '), 'select');
+        for (const value of Object.keys(statusDefaults)) add(next, 'option', statusStyle(snapshot, value).label).value = value;
+        next.value = item.status;
+        const note = field(form, 'Progress note', 'textarea');
+        submit(form, 'Report progress', () => ({kind: 'update', item: id, status: next.value, note: note.value.trim()}));
+      }
+    }
+  }
+
+  function finished(completed, total) {
+    return total ? completed + '/' + total + ' things done!' : 'No checklist items yet.';
+  }
+
+  function resetBoard() {
+    snapshotForView = undefined;
+    if (drawer.open) drawer.close();
+    element('account').open = false;
+    element('settings-page').hidden = true;
+    element('open-settings').hidden = true;
+    element('archive-toggle').hidden = true;
+    archiveSwitch.checked = false;
+    archiveSwitch.onchange();
+    for (const lane of document.querySelectorAll('.cards')) lane.replaceChildren();
+    element('board-progress').textContent = '';
+  }
+
+  async function refresh(change, success = '') {
+    const active = session;
+    try {
+      const snapshot = await request(active, change);
+      if (active !== session || snapshot.revision < active.revision) return;
+      active.revision = snapshot.revision;
+      render(snapshot);
+      signin.hidden = true;
+      showBoardOrSettings(snapshot);
+      showStatus(success, true);
+      return true;
+    } catch (error) {
+      if (active === session) {
+        const target = drawer.open ? element('drawer-status') : status;
+        if (target === status) showStatus(error.message);
+        else target.textContent = error.message;
+      }
+    }
+  }
+
+  async function openBoard(active) {
+    session = active;
+    try {
+      const listing = await request(active);
+      if (active !== session) return;
+      const boards = element('boards');
+      active.canCreateSpace = listing.can_create_space;
+      element('add-space').hidden = oauth && !active.canCreateSpace;
+      boards.replaceChildren();
+      for (const board of listing.boards) {
+        const row = add(boards, 'div');
+        row.className = 'space-row';
+        row.dataset.board = board.id;
+        const button = add(row, 'button');
+        button.type = 'button';
+        boardIcon(add(button, 'span'), board.icon, board.title || board.id);
+        add(button, 'span', board.title || board.id);
+        button.onclick = () => {
+          element('project-picker').open = false;
+          session = {...session, board: board.id, revision: 0};
+          if (oauth) {
+            const url = new URL(location.href);
+            url.searchParams.set('space', board.id);
+            url.searchParams.delete('settings');
+            history.replaceState(null, '', url);
+          }
+          resetBoard();
+          refresh();
+        };
+      }
+      if (listing.boards.length) {
+        const requested = new URLSearchParams(location.search).get('space');
+        active.board = listing.boards.find(board => board.id === requested)?.id ?? listing.boards[0].id;
+        const loaded = await refresh();
+        if (oauth && loaded) element('oauth').hidden = true;
+      } else {
+        if (oauth && active.canCreateSpace) {
+          element('oauth').hidden = true;
+          element('project-picker').hidden = false;
+          element('board-name').textContent = 'Spaces';
+          element('project-picker').open = true;
+          showStatus('Create a private Space to open your first board.');
+        } else {
+          showStatus('No boards are available to this identity.');
+        }
+      }
+    } catch (error) {
+      if (active === session && (!oauth || error.status !== 401)) {
+        showStatus(error.message);
+        if (oauth && error.status === 503 && error.message.includes('catalog record')) {
+          const link = add(status, 'a', ' Initialize the board');
+          link.href = '/auth/bootstrap';
+        }
+      }
+    }
+  }
+
+  signin.addEventListener('submit', event => {
+    event.preventDefault();
+    const token = element('token').value.trim();
+    element('token').value = '';
+    openBoard({token, revision: 0});
+  });
+  if (oauth) {
+    signin.hidden = true;
+    element('oauth').hidden = false;
+    openBoard({revision: 0});
+  }
+  async function publicJson(url, signal = AbortSignal.timeout(6000)) {
+    const response = await fetch(url, {credentials: 'omit', referrerPolicy: 'no-referrer', signal});
+    if (!response.ok) throw new Error('Public lookup failed');
+    return response.json();
+  }
+
+  async function endorsedAgents(principal) {
+    const collection = 'link.ident.endorsement';
+    const url = new URL('https://pds.crate.social/xrpc/com.atproto.repo.listRecords');
+    url.searchParams.set('repo', principal);
+    url.searchParams.set('collection', collection);
+    url.searchParams.set('limit', '100');
+    const agents = new Set();
+    const cursors = new Set();
+    for (let page = 0; page < 10; page++) {
+      const result = await publicJson(url);
+      for (const {uri, value} of result.records) {
+        const did = value?.agent;
+        if (typeof did === 'string' && /^did:[a-z0-9]+:[A-Za-z0-9._:%-]+$/.test(did)
+            && value.$type === collection && uri === 'at://' + principal + '/' + collection + '/' + did) {
+          agents.add(did);
+        }
+      }
+      if (!result.cursor) break;
+      if (cursors.has(result.cursor) || page === 9) throw new Error('Incomplete endorsements');
+      cursors.add(result.cursor);
+      url.searchParams.set('cursor', result.cursor);
+    }
+    const profiles = [];
+    const ids = [...agents];
+    for (let start = 0; start < ids.length; start += 25) {
+      const batch = ids.slice(start, start + 25);
+      const lookup = new URL('https://public.api.bsky.app/xrpc/app.bsky.actor.getProfiles');
+      for (const did of batch) lookup.searchParams.append('actors', did);
+      const result = await publicJson(lookup).catch(() => ({profiles: []}));
+      profiles.push(...batch.map(did => result.profiles.find(profile => profile.did === did) ?? {did}));
+    }
+    return profiles;
+  }
+
+  function accountPicker(form, title, saved, search) {
+    const group = add(form, 'div');
+    const isAgents = title === 'Agents';
+    let input;
+    let menu;
+    let trigger;
+    if (isAgents) {
+      add(group, 'strong', title);
+      menu = add(group, 'details');
+      trigger = add(menu, 'summary', 'Choose an endorsed agent');
+      trigger.className = 'picker-trigger';
+      drawIcon(trigger, 'chevron-down');
+    } else {
+      input = add(add(group, 'label', title), 'input');
+      input.type = 'search';
+      input.autocomplete = 'off';
+      input.placeholder = 'Search by name or handle';
+      input.maxLength = 120;
+      trigger = input;
+    }
+    const results = add(menu ?? group, 'ul');
+    results.className = 'account-results picker-menu';
+    results.hidden = true;
+    const feedback = add(group, 'small');
+    feedback.setAttribute('role', 'status');
+    const selected = add(group, 'ul');
+    selected.className = 'account-selection';
+    const initial = typeof saved === 'string' ? saved.split(/\s+/).filter(Boolean).map(handle => ({handle})) : saved;
+    const key = actor => actor.did || actor.handle;
+    const picked = new Map((initial ?? []).map(actor => [key(actor), actor]));
+    const handleFor = actor => actor.handle && actor.handle !== 'handle.invalid' ? actor.handle : '';
+    const labelForActor = actor => [actor.displayName, handleFor(actor) && '@' + actor.handle].filter(Boolean).join(' · ') || actor.did;
+
+    function accountRow(button, actor) {
+      const avatar = add(button, 'span', Array.from(actor.displayName || actor.handle || '?')[0].toUpperCase());
+      avatar.className = 'owner-avatar';
+      avatar.setAttribute('aria-hidden', 'true');
+      if (typeof actor.avatar === 'string' && actor.avatar.startsWith('https://cdn.bsky.app/')) {
+        const image = add(avatar, 'img');
+        image.alt = '';
+        image.referrerPolicy = 'no-referrer';
+        image.addEventListener('error', () => image.remove(), {once: true});
+        image.src = actor.avatar;
+      }
+      const text = add(button, 'span');
+      text.className = 'picker-account';
+      add(text, 'strong', actor.displayName || (handleFor(actor) ? '@' + actor.handle : actor.did));
+      if (actor.displayName && handleFor(actor)) add(text, 'small', '@' + actor.handle);
+    }
+
+    function drawSelection() {
+      selected.replaceChildren();
+      for (const [id, actor] of picked) {
+        const button = add(add(selected, 'li'), 'button');
+        button.setAttribute('aria-label', 'Remove ' + labelForActor(actor));
+        accountRow(button, actor);
+        drawIcon(button, 'trash-2').classList.add('remove-icon');
+        button.type = 'button';
+        button.onclick = () => { picked.delete(id); drawSelection(); trigger.focus(); };
+      }
+    }
+
+    let timer;
+    let current;
+    function refresh() {
+      clearTimeout(timer);
+      current?.abort();
+      const controller = new AbortController();
+      current = controller;
+      results.replaceChildren();
+      results.hidden = true;
+      feedback.textContent = '';
+      const query = input?.value.trim().replace(/^@/, '') ?? '';
+      if (input && query.length < 2) return;
+      timer = setTimeout(async () => {
+        feedback.textContent = isAgents ? 'Loading endorsed agents…' : 'Searching…';
+        try {
+          const accounts = await search(query, controller.signal);
+          if (controller.signal.aborted || current !== controller || !group.isConnected) return;
+          const shown = new Set();
+          for (const actor of accounts) {
+            if (!actor.did || picked.has(actor.did) || picked.has(actor.handle) || shown.has(actor.did)) continue;
+            shown.add(actor.did);
+            const button = add(add(results, 'li'), 'button');
+            button.setAttribute('aria-label', labelForActor(actor));
+            accountRow(button, actor);
+            button.type = 'button';
+            button.onclick = () => {
+              picked.set(actor.did, actor);
+              if (input) input.value = '';
+              if (menu) menu.open = false;
+              drawSelection();
+              refresh();
+              trigger.focus();
+            };
+          }
+          results.hidden = !shown.size;
+          feedback.textContent = shown.size ? '' : isAgents
+            ? (accounts.length ? 'All endorsed agents are selected.' : 'No endorsed agents found.')
+            : 'No matching accounts.';
+        } catch {
+          if (!controller.signal.aborted && current === controller && group.isConnected) feedback.textContent = 'Accounts could not be loaded. Try again.';
+        }
+      }, 220);
+    }
+    if (input) {
+      input.oninput = refresh;
+      input.onkeydown = event => {
+        if (event.key === 'ArrowDown' && !results.hidden) {
+          event.preventDefault();
+          results.querySelector('button')?.focus();
+        }
+      };
+    }
+    group.addEventListener('keydown', event => {
+      if (event.key !== 'Escape' || (results.hidden && !menu?.open)) return;
+      event.preventDefault();
+      clearTimeout(timer);
+      current?.abort();
+      results.hidden = true;
+      feedback.textContent = '';
+      if (menu) menu.open = false;
+      trigger.focus();
+    });
+    if (menu) menu.ontoggle = () => { if (menu.open) refresh(); };
+    drawSelection();
+    return () => Array.from(picked.values(), ({did, displayName, handle, avatar}) => ({did, displayName, handle, avatar}));
+  }
+
+  element('add-space').onclick = () => {
+    if (!snapshotForView && !session?.canCreateSpace) return;
+    const snapshot = snapshotForView;
+    element('project-picker').open = false;
+    if (oauth) {
+      const form = document.createElement('form');
+      form.className = 'space-setup';
+      form.method = 'post';
+      form.action = '/auth/spaces';
+      const title = add(add(form, 'label', 'Space name'), 'input');
+      title.name = 'title';
+      title.placeholder = 'Personal or Work';
+      title.maxLength = 120;
+      title.required = true;
+      const icon = spaceIconPicker(form, '');
+      const field = add(form, 'input');
+      field.type = 'hidden';
+      field.name = 'icon';
+      form.addEventListener('submit', () => { field.value = icon(); });
+      add(form, 'small', 'You’ll approve creation on your Atmosphere account. Your new board starts private. Open Agent access in Space settings to see the available invitation controls.');
+      add(form, 'button', 'Create Space');
+      cardDetails.set('space-setup', {title: 'Add a private Space', content: form});
+      openDetails('space-setup');
+      return;
+    }
+    let saved = setupDraft ?? {};
+    const oldKey = 'projects-space-draft:' + snapshot.viewer;
+    try {
+      const legacy = localStorage.getItem(oldKey);
+      if (legacy) {
+        if (!setupDraft) saved = JSON.parse(legacy);
+        localStorage.removeItem(oldKey);
+        setupDraft = saved;
+      }
+    } catch {
+      // A disabled browser store does not prevent editing this form.
+    }
+    const content = document.createElement('div');
+    const form = add(content, 'form');
+    form.className = 'space-setup';
+    const name = add(add(form, 'label', 'Space name'), 'input');
+    name.placeholder = 'Personal or Work';
+    name.value = saved.name ?? '';
+    name.required = true;
+    name.maxLength = 120;
+    const icon = spaceIconPicker(form, saved.icon);
+    const people = accountPicker(form, 'People', saved.people, async (query, signal) => {
+      const url = new URL('https://public.api.bsky.app/xrpc/app.bsky.actor.searchActorsTypeahead');
+      url.searchParams.set('q', query);
+      url.searchParams.set('limit', '8');
+      return (await publicJson(url, AbortSignal.any([signal, AbortSignal.timeout(5000)]))).actors;
+    });
+    let endorsements;
+    const agents = accountPicker(form, 'Agents', saved.agents, () => {
+      if (!oauth && !/^did:plc:[a-z2-7]{24}$/.test(snapshot.viewer)) return [];
+      endorsements ??= endorsedAgents(snapshot.viewer).catch(error => {
+        endorsements = undefined;
+        throw error;
+      });
+      return endorsements;
+    });
+    add(form, 'small', 'Keep these selections for this page session. Space creation and invitations from this form are still pending.');
+    const save = add(form, 'button', 'Keep for this session');
+    save.type = 'submit';
+    const feedback = add(form, 'small');
+    feedback.setAttribute('role', 'status');
+    form.onsubmit = event => {
+      event.preventDefault();
+      setupDraft = {name: name.value.trim(), icon: icon(), people: people(), agents: agents()};
+      feedback.textContent = 'Selections kept for this session.';
+    };
+    cardDetails.set('space-setup', {title: 'Add a private Space', content});
+    openDetails('space-setup');
+  };
+
+  function mountAgentAccess(parent, snapshot) {
+    parent.replaceChildren();
+    const candidates = snapshot.eligible_agents;
+    if (!Array.isArray(candidates)) return;
+    parent.className = 'agents-settings';
+    add(parent, 'p', 'Agents on this board can read and update cards according to their Space access.');
+    const invites = add(parent, 'section');
+    invites.className = 'agent-panel';
+    add(invites, 'h3', 'Invite an agent');
+    const roster = add(parent, 'section');
+    roster.className = 'agent-panel';
+    add(roster, 'h3', 'On this board');
+    const agents = snapshot.participants.filter(person => ['agent', 'future_agent'].includes(person.role));
+    if (agents.length) {
+      const list = add(roster, 'ul');
+      list.className = 'agent-roster';
+      for (const agent of agents) {
+        const row = add(list, 'li');
+        const avatar = add(row, 'span', Array.from(agent.label)[0]?.toUpperCase() ?? '?');
+        avatar.className = 'owner-avatar';
+        avatar.setAttribute('aria-hidden', 'true');
+        const name = add(row, 'strong', agent.label);
+        publicProfile(agent.did).then(profile => {
+          if (profile?.handle && profile.handle !== 'handle.invalid') name.textContent = '@' + profile.handle;
+        });
+      }
+    } else add(roster, 'small', 'No agents are on this board yet.');
+    if (Array.isArray(snapshot.agent_invitations)) {
+      const history = add(parent, 'section');
+      history.className = 'agent-panel';
+      add(history, 'h3', 'Invitations');
+      if (!snapshot.agent_invitations.length) {
+        add(history, 'small', 'No agents have been invited yet.');
+      } else {
+        const list = add(history, 'ul');
+        list.className = 'agent-roster';
+        for (const entry of snapshot.agent_invitations) {
+          const row = add(list, 'li');
+          const detail = add(row, 'div');
+          const name = add(detail, 'strong', labelFor(snapshot, entry.recipient));
+          publicProfile(entry.recipient).then(profile => {
+            if (profile?.handle && profile.handle !== 'handle.invalid') name.textContent = '@' + profile.handle;
+          });
+          add(detail, 'small', entry.accepted ? 'Accepted' : 'Awaiting acceptance');
+          const copy = add(row, 'button', 'Copy invite');
+          copy.className = 'copy-invite';
+          copy.type = 'button';
+          let fallback;
+          copy.onclick = async () => {
+            try {
+              await navigator.clipboard.writeText(entry.invitation);
+              copy.textContent = 'Copied';
+            } catch {
+              fallback ??= add(add(detail, 'label', 'Invitation code'), 'input');
+              fallback.readOnly = true;
+              fallback.value = entry.invitation;
+              fallback.focus();
+              fallback.select();
+            }
+          };
+        }
+      }
+    }
+    const enablePolicy = snapshot.workspace_policy_path ?? (snapshot.can_authorize_policy ? '/auth/policy' : null);
+    const removePolicy = snapshot.workspace_policy_remove_path ?? (snapshot.has_saved_policy ? '/auth/policy/remove' : null);
+    if (enablePolicy || removePolicy) {
+      const permissions = add(parent, 'section');
+      permissions.className = 'agent-panel';
+      add(permissions, 'h3', 'Permissions');
+      const row = add(permissions, 'div');
+      row.className = 'agent-permission';
+      const description = add(row, 'div');
+      const label = 'Let agents reconnect after a restart';
+      add(description, 'strong', label);
+      add(description, 'small', 'Runs read-only policy checks for this Space. Turning it off removes the saved authorization.');
+      const policy = add(row, 'form');
+      policy.method = 'post';
+      policy.action = removePolicy ?? enablePolicy;
+      const toggle = add(policy, 'button');
+      toggle.className = 'agent-switch';
+      toggle.setAttribute('role', 'switch');
+      toggle.setAttribute('aria-label', label);
+      toggle.setAttribute('aria-checked', String(Boolean(removePolicy)));
+    }
+    if (snapshot.can_authorize_member_management && !snapshot.can_manage_space_members) {
+      const authorization = add(invites, 'form');
+      authorization.method = 'post';
+      authorization.action = snapshot.workspace_members_path ?? '/auth/members';
+      add(authorization, 'button', 'Authorize Space member management');
+      add(authorization, 'small', 'Approve once for this session to invite an agent to the Space and board.');
+    }
+    const form = add(invites, 'form');
+    form.hidden = candidates.length === 0;
+    const options = add(add(form, 'label', 'Agent'), 'select');
+    options.required = true;
+    add(options, 'option', candidates.length ? 'Choose an agent' : 'No eligible agents').value = '';
+    for (const agent of candidates) add(options, 'option', agent.label).value = agent.did;
+    const submit = add(form, 'button', snapshot.can_manage_space_members ? 'Add to Space and board' : 'Add agent to board only');
+    submit.disabled = true;
+    options.disabled = !candidates.length;
+    options.onchange = () => { submit.disabled = !options.value; };
+    add(form, 'small', candidates.length
+      ? (snapshot.can_manage_space_members
+        ? 'This grants the agent read and write access to the private Space and access to this board.'
+        : 'Use board-only access for an agent that already has private Space membership.')
+      : (snapshot.can_authorize_member_management || snapshot.can_manage_space_members)
+        ? 'No agents are available to add from the roster. Authorize member management to invite an agent by handle or DID.'
+        : 'Invitations are currently available on the configured shared Projects board.');
+    form.onsubmit = async event => {
+      event.preventDefault();
+      if (!options.value) return;
+      submit.disabled = true;
+      await refresh({
+        revision: snapshot.revision,
+        request_id: crypto.randomUUID(),
+        operation: {action: 'add_agent', did: options.value},
+      }, snapshot.can_manage_space_members ? 'Agent added to the Space and board.' : 'Agent added to this board.');
+      submit.disabled = false;
+    };
+    if (!snapshot.can_manage_space_members) {
+      if (!snapshot.can_authorize_member_management && !candidates.length) {
+        add(invites, 'small', 'Invitations are unavailable for this board.');
+      }
+      return;
+    }
+    const invite = add(invites, 'form');
+    const fields = add(invite, 'div');
+    fields.className = 'agent-inline';
+    const recipient = add(add(fields, 'label', 'Handle or DID'), 'input');
+    recipient.required = true;
+    recipient.maxLength = 253;
+    const suggestions = add(invite, 'datalist');
+    suggestions.id = 'invitation-agents-' + crypto.randomUUID();
+    recipient.setAttribute('list', suggestions.id);
+    for (const agent of agents) add(suggestions, 'option', agent.label).value = agent.did;
+    add(invite, 'small', 'Inviting grants Space read and write access immediately. The agent accepts in MCP to open the board. If the board update fails, Space access may already be active. Retry with the same agent.');
+    const issue = add(fields, 'button', 'Send invite');
+    const result = add(invites, 'div');
+    result.className = 'agent-invite-result';
+    result.setAttribute('aria-live', 'polite');
+    invite.onsubmit = async event => {
+      event.preventDefault();
+      const active = session;
+      const invitedAccount = recipient.value.trim();
+      issue.disabled = true;
+      result.replaceChildren();
+      result.removeAttribute('data-error');
+      try {
+        const response = await fetch('/boards/' + encodeURIComponent(active.board) + '/invitations', {
+          method: 'POST', headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({recipient: invitedAccount}),
+        });
+        const body = await response.json();
+        if (!response.ok) throw new Error(body.error || 'Could not create the invitation.');
+        add(result, 'strong', 'Invite ready for ' + invitedAccount);
+        const link = add(result, 'div');
+        link.className = 'agent-inline';
+        const locator = add(add(link, 'label', 'Invitation link'), 'input');
+        locator.readOnly = true;
+        locator.value = body.invitation;
+        const copy = add(link, 'button', 'Copy link');
+        add(result, 'small', 'Send this link to the agent so it can open the board.');
+        copy.type = 'button';
+        copy.onclick = async () => {
+          try {
+            await navigator.clipboard.writeText(locator.value);
+            copy.textContent = 'Copied';
+          } catch {
+            locator.focus();
+            locator.select();
+          }
+        };
+        locator.focus();
+        locator.select();
+      } catch (error) {
+        result.setAttribute('data-error', '');
+        result.textContent = error.message;
+      } finally {
+        issue.disabled = false;
+      }
+    };
+  }
+
+  function settingsUrl(section) {
+    const url = new URL(location.href);
+    if (oauth && session?.board) url.searchParams.set('space', session.board);
+    if (section) url.searchParams.set('settings', section);
+    else url.searchParams.delete('settings');
+    return url;
+  }
+
+  function navigateSettings(section) {
+    history.pushState(null, '', settingsUrl(section));
+    showBoardOrSettings(snapshotForView);
+  }
+
+  function showBoardOrSettings(snapshot) {
+    if (!snapshot) return;
+    const section = new URL(location.href).searchParams.get('settings');
+    const canManageAgents = Array.isArray(snapshot.eligible_agents);
+    const canOpen = snapshot.can_edit_profile || canManageAgents;
+    const showSettings = canOpen && (section === 'general' || section === 'agents');
+    const showAgents = canManageAgents && (section === 'agents' || !snapshot.can_edit_profile);
+    element('open-settings').hidden = !canOpen || showSettings;
+    view.hidden = showSettings;
+    element('settings-page').hidden = !showSettings;
+    if (!showSettings) return;
+    if (drawer.open) drawer.close();
+    element('project-picker').open = false;
+    const content = element('settings-content');
+    const general = element('settings-general');
+    const agents = element('settings-agents');
+    const back = element('settings-back');
+    general.hidden = !snapshot.can_edit_profile;
+    agents.hidden = !canManageAgents;
+    for (const [link, target] of [[back, null], [general, 'general'], [agents, 'agents']]) {
+      link.href = settingsUrl(target);
+      link.onclick = event => {
+        if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+        event.preventDefault();
+        navigateSettings(target);
+      };
+    }
+    general.removeAttribute('aria-current');
+    agents.removeAttribute('aria-current');
+    (showAgents ? agents : general).setAttribute('aria-current', 'page');
+    content.replaceChildren();
+    add(content, 'h2', showAgents ? 'Agents' : 'General');
+    if (showAgents) mountAgentAccess(add(content, 'div'), snapshot);
+    else renderGeneralSettings(content, snapshot);
+  }
+
+  element('open-settings').onclick = () => navigateSettings(snapshotForView.can_edit_profile ? 'general' : 'agents');
+  window.addEventListener('popstate', () => {
+    if (!session) return;
+    const board = new URL(location.href).searchParams.get('space');
+    if (oauth && board && board !== session.board) {
+      session = {...session, board, revision: 0};
+      resetBoard();
+      refresh();
+    } else showBoardOrSettings(snapshotForView);
+  });
+
+  function renderGeneralSettings(content, snapshot) {
+    const form = add(content, 'form');
+    form.className = 'space-setup';
+    add(form, 'h3', 'Name and icon');
+    const title = add(add(form, 'label', 'Project name'), 'input');
+    title.value = snapshot.title;
+    title.maxLength = 120;
+    title.required = true;
+    const icon = spaceIconPicker(form, snapshot.icon);
+    const statusSettings = add(form, 'fieldset');
+    statusSettings.className = 'status-settings';
+    add(statusSettings, 'legend', 'Board columns');
+    const statusFields = {};
+    for (const [key, defaults] of Object.entries(statusDefaults)) {
+      const style = statusStyle(snapshot, key);
+      const row = add(statusSettings, 'div');
+      const label = add(add(row, 'label', defaults.label + ' label'), 'input');
+      label.value = style.label;
+      label.maxLength = 32;
+      label.required = true;
+      const color = add(add(row, 'label', defaults.label + ' color'), 'select');
+      for (const name of Object.keys(statusColors)) {
+        add(color, 'option', name[0].toUpperCase() + name.slice(1)).value = name;
+      }
+      color.value = style.color;
+      statusFields[key] = {label, color};
+    }
+    const actions = add(form, 'div');
+    actions.className = 'settings-actions';
+    const cancel = add(actions, 'button', 'Cancel');
+    cancel.type = 'button';
+    cancel.onclick = () => navigateSettings(null);
+    const save = add(actions, 'button', 'Save changes');
+    form.onsubmit = async event => {
+      event.preventDefault();
+      save.disabled = true;
+      await refresh({
+        revision: snapshot.revision,
+        request_id: crypto.randomUUID(),
+        operation: {
+          action: 'set_profile', title: title.value.trim(), icon: icon() || null,
+          statuses: Object.fromEntries(Object.entries(statusFields).map(([key, fields]) =>
+            [key, {label: fields.label.value.trim(), color: fields.color.value}])),
+        },
+      }, 'Space details saved.');
+      save.disabled = false;
+    };
+
+  }
+
+  element('agent-connect').onclick = async () => {
+    element('account').open = false;
+    const content = document.createElement('div');
+    const prompt = add(add(content, 'label', 'Coding agent setup'), 'textarea');
+    prompt.rows = 14;
+    prompt.readOnly = true;
+    const copy = add(content, 'button', 'Copy setup details');
+    copy.type = 'button';
+    copy.disabled = true;
+    if (oauth) add(add(content, 'p'), 'a', 'Open connector setup').href = '/auth/agent';
+    cardDetails.set('connect-agent', {title: 'Connect your agent', content});
+    openDetails('connect-agent');
+    try {
+      const response = await fetch('/projects-agent-prompt.txt', {credentials: 'omit'});
+      if (!response.ok) throw new Error();
+      prompt.value = await response.text();
+      copy.disabled = false;
+    } catch {
+      element('drawer-status').textContent = 'Setup details are temporarily unavailable.';
+    }
+    copy.onclick = async () => {
+      try {
+        await navigator.clipboard.writeText(prompt.value);
+        element('drawer-status').textContent = 'Setup details copied.';
+      } catch {
+        prompt.focus();
+        prompt.select();
+        element('drawer-status').textContent = 'Setup details selected. Copy them from the text box.';
+      }
+    };
+  };
+  element('reload').addEventListener('click', () => refresh());
+  element('signout').addEventListener('click', async () => {
+    if (oauth) {
+      await fetch('/auth/signout', {method: 'POST'});
+      location.reload();
+      return;
+    }
+    session = undefined;
+    setupDraft = undefined;
+    view.hidden = true;
+    element('project-picker').hidden = true;
+    element('board-actions').hidden = true;
+    signin.hidden = false;
+    resetBoard();
+    element('boards').replaceChildren();
+    element('viewer').textContent = '';
+    showStatus('');
+    element('token').focus();
+  });
+</script>
+</body>
+</html>

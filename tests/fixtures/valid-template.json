@@ -1,0 +1,17 @@
+{
+  "id": "planner",
+  "version": "0.1.0",
+  "spaceType": "social.crate.planner.notebook",
+  "policy": "personalspace",
+  "collections": {
+    "social.crate.planner.goal": {
+      "examples": [
+        {
+          "$type": "social.crate.planner.goal",
+          "title": "Take a walk after lunch",
+          "year": 2027
+        }
+      ]
+    }
+  }
+}

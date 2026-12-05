@@ -1,0 +1,31 @@
+.planner-header{background:#fff;border-bottom:1px solid #e6e8f4;color:#1b1e3d}
+.planner-header nav{box-sizing:border-box;max-width:var(--planner-shell-width,1200px);margin:auto;padding:8px var(--planner-gutter,clamp(16px,4vw,32px));display:flex;align-items:center;gap:4px 12px;min-height:60px;font:650 14px/1.4 Jakarta,system-ui,sans-serif}
+.planner-header a{color:inherit;text-decoration:none;padding:7px 8px;border-radius:999px;white-space:nowrap}
+.planner-header a[aria-current]{background:#e9ebff;color:#2a3390}
+.planner-header .planner-brand{display:inline-flex;align-items:center;gap:10px;padding:0 8px 0 0;font:700 1.375rem Fraunces,Georgia,serif}
+.planner-brand img{width:28px;height:31px}
+.planner-links{display:flex;gap:4px}
+.planner-account{position:relative;margin-left:auto}
+html:not([data-planner-hosted]):not([data-planner-preview]) .planner-account{display:none}
+html[data-planner-hosted] #connect,html[data-planner-preview] #connect{display:none!important}
+.planner-account summary{cursor:pointer;list-style:none;border-radius:50%}
+.planner-account summary::-webkit-details-marker{display:none}
+.planner-avatar{display:grid;place-items:center;width:36px;height:36px;border-radius:50%;background:#ffe3ea;color:#7a1f38;font-weight:750;overflow:hidden}
+.planner-avatar img{display:block;width:100%;height:100%;object-fit:cover}
+.planner-account-panel{position:absolute;z-index:10;right:0;top:calc(100% + 9px);width:min(244px,calc(100vw - 32px));padding:12px;background:white;border:1px solid #e1e4f5;border-radius:14px;box-shadow:0 12px 30px #1b1e3d20}
+.planner-account-panel p{margin:0 0 8px;padding:4px 8px;color:#555e82;font-size:.85rem;overflow-wrap:anywhere}
+.planner-account-panel strong{display:block;color:#1b1e3d}
+.planner-account-panel button,.planner-agent-dialog button{font:inherit;color:#2a3390;background:#e9ebff;border:0;border-radius:9px;padding:8px 10px;cursor:pointer}
+.planner-account-panel button{display:block;width:100%;text-align:left}
+.planner-account-panel button+button{margin-top:4px;background:transparent}
+.planner-account-panel button:hover,.planner-agent-dialog button:hover{background:#dadfff}
+.planner-agent-dialog{box-sizing:border-box;max-width:min(30rem,calc(100% - 2rem));padding:1.5rem;color:#1b1e3d;background:#fff;border:1px solid #e1e4f5;border-radius:18px;font:1rem/1.5 Jakarta,system-ui,sans-serif}
+.planner-agent-dialog::backdrop{background:#191b3966}
+.planner-agent-dialog h2{margin-top:0}
+.planner-agent-dialog input{box-sizing:border-box;width:100%;margin:4px 0 12px;padding:8px;font:inherit}
+.planner-agent-dialog button+button{margin-left:6px}
+html[data-planner-hosted] .connection{position:fixed;bottom:14px;right:14px;z-index:5;margin:0;padding:8px 12px;background:white;border:1px solid #e1e4f5;border-radius:12px}
+@media(max-width:560px){
+ .planner-header nav{flex-wrap:wrap}
+ .planner-header .planner-links{order:1;flex-basis:100%;flex-wrap:wrap}
+}

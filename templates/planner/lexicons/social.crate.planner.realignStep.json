@@ -1,0 +1,46 @@
+{
+  "lexicon": 1,
+  "id": "social.crate.planner.realignStep",
+  "defs": {
+    "main": {
+      "type": "record",
+      "key": "any",
+      "record": {
+        "type": "object",
+        "required": [
+          "year",
+          "path",
+          "step"
+        ],
+        "properties": {
+          "year": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9999
+          },
+          "path": {
+            "type": "string",
+            "enum": [
+              "full",
+              "short"
+            ]
+          },
+          "step": {
+            "type": "string",
+            "enum": [
+              "checkin",
+              "year-end",
+              "compass",
+              "release",
+              "sparks",
+              "intentions",
+              "goals",
+              "routines",
+              "letter"
+            ]
+          }
+        }
+      }
+    }
+  }
+}

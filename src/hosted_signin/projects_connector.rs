@@ -1,0 +1,130 @@
+use std::path::PathBuf;
+
+use ring::aead::LessSafeKey;
+use serde::{Deserialize, Serialize};
+
+use super::{
+    projects_sessions::{BrowserSessions, ConnectorBinding, Slot},
+    *,
+};
+use crate::backup_job::storage::{encryption_key, seal, unseal};
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct Refresh {
+    pub(super) family: String,
+    pub(super) secret: String,
+    pub(super) invitation: String,
+}
+
+pub(super) fn key_path(broker: &Broker) -> Option<PathBuf> {
+    if broker.scope != projects::SCOPE || !broker.upstream.selects_account() {
+        return None;
+    }
+    env::var_os("PROJECTS_MCP_SESSION_KEY_PATH").map(PathBuf::from)
+}
+
+fn binding(resource: &Url, client: &str) -> Vec<u8> {
+    serde_json::to_vec(&("projects-mcp-refresh-v1", resource.as_str(), client))
+        .expect("string tuple is serializable")
+}
+
+impl Refresh {
+    pub(super) fn encode(&self, broker: &Broker, client: &str) -> Result<String, ()> {
+        let key = encryption_key(&key_path(broker).ok_or(())?).map_err(|_| ())?;
+        self.encode_bound(&key, &broker.resource, client)
+    }
+
+    pub(super) fn decode(broker: &Broker, client: &str, token: &str) -> Result<Self, ()> {
+        let key = encryption_key(&key_path(broker).ok_or(())?).map_err(|_| ())?;
+        Self::decode_bound(&key, &broker.resource, client, token)
+    }
+
+    fn encode_bound(&self, key: &LessSafeKey, resource: &Url, client: &str) -> Result<String, ()> {
+        let bytes = serde_json::to_vec(self).map_err(|_| ())?;
+        let encrypted = seal(key, &binding(resource, client), bytes).map_err(|_| ())?;
+        Ok(URL_SAFE_NO_PAD.encode(encrypted))
+    }
+
+    fn decode_bound(
+        key: &LessSafeKey,
+        resource: &Url,
+        client: &str,
+        token: &str,
+    ) -> Result<Self, ()> {
+        if token.len() > 4096 {
+            return Err(());
+        }
+        let mut bytes = URL_SAFE_NO_PAD.decode(token).map_err(|_| ())?;
+        let plaintext = unseal(key, &binding(resource, client), &mut bytes).map_err(|_| ())?;
+        serde_json::from_slice(plaintext).map_err(|_| ())
+    }
+
+    pub(super) fn slot(&self, broker: &Broker, client: &str) -> Result<Slot, ()> {
+        let address =
+            projects_space::ProjectGrant::invitation_address(&self.invitation).map_err(|_| ())?;
+        let metadata = broker
+            .upstream
+            .projects_owned_agent_metadata(
+                address.space.space_did.as_str(),
+                address.space.space_key.as_str(),
+            )
+            .ok_or(())?;
+        let scopes = metadata["scope"]
+            .as_str()
+            .ok_or(())?
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect();
+        BrowserSessions::connector_slot(
+            key_path(broker).ok_or(())?,
+            endpoint(&broker.upstream.browser_pds_origin().ok_or(())?).map_err(|_| ())?,
+            metadata["client_id"].as_str().ok_or(())?,
+            scopes,
+            ConnectorBinding {
+                family: &self.family,
+                client,
+                resource: broker.resource.as_str(),
+                invitation: &self.invitation,
+            },
+        )
+        .map_err(|_| ())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ring::aead::{AES_256_GCM, UnboundKey};
+
+    #[test]
+    fn refresh_envelope_is_bound_to_client_and_resource() {
+        let key = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &[42; 32]).unwrap());
+        let resource = Url::parse("https://projects.example/mcp").unwrap();
+        let other_resource = Url::parse("https://projects-preview.example/mcp").unwrap();
+        let grant = Refresh {
+            family: nonce(),
+            secret: nonce(),
+            invitation: "synthetic-private-invitation".into(),
+        };
+        let token = grant.encode_bound(&key, &resource, "client-a").unwrap();
+        let restored = Refresh::decode_bound(&key, &resource, "client-a", &token).unwrap();
+        assert_eq!(restored.family, grant.family);
+        assert_eq!(restored.secret, grant.secret);
+        assert_eq!(restored.invitation, grant.invitation);
+        assert!(Refresh::decode_bound(&key, &resource, "client-b", &token).is_err());
+        assert!(Refresh::decode_bound(&key, &other_resource, "client-a", &token).is_err());
+
+        let mut tampered = URL_SAFE_NO_PAD.decode(&token).unwrap();
+        let last = tampered.last_mut().unwrap();
+        *last ^= 1;
+        assert!(
+            Refresh::decode_bound(
+                &key,
+                &resource,
+                "client-a",
+                &URL_SAFE_NO_PAD.encode(tampered)
+            )
+            .is_err()
+        );
+    }
+}

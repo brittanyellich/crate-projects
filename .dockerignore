@@ -1,0 +1,12 @@
+**
+!Cargo.toml
+!Cargo.lock
+!src/
+!src/**
+!docs/
+!docs/**
+!templates/
+!templates/planner/
+!templates/planner/**
+!web/
+!web/**

@@ -1,0 +1,163 @@
+{
+  "lexicon": 1,
+  "id": "social.crate.planner.task",
+  "defs": {
+    "main": {
+      "type": "record",
+      "key": "tid",
+      "record": {
+        "type": "object",
+        "required": [
+          "title",
+          "status",
+          "plannedFor"
+        ],
+        "properties": {
+          "title": {
+            "type": "string",
+            "maxLength": 256
+          },
+          "status": {
+            "type": "string",
+            "maxLength": 16,
+            "enum": [
+              "open",
+              "inProgress",
+              "done",
+              "waiting",
+              "dropped"
+            ]
+          },
+          "plannedFor": {
+            "type": "string",
+            "maxLength": 10
+          },
+          "goal": {
+            "type": "string",
+            "maxLength": 512
+          },
+          "area": {
+            "type": "string",
+            "maxLength": 40,
+            "enum": [
+              "personal",
+              "recreation",
+              "workLearning",
+              "relationships",
+              "health",
+              "growth",
+              "financial",
+              "environment"
+            ]
+          },
+          "checklist": {
+            "type": "array",
+            "items": {
+              "type": "ref",
+              "ref": "#step"
+            },
+            "maxLength": 50
+          },
+          "progressNotes": {
+            "type": "array",
+            "items": {
+              "type": "ref",
+              "ref": "#progress"
+            },
+            "maxLength": 100
+          },
+          "carryCount": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 10000
+          },
+          "win": {
+            "type": "boolean"
+          },
+          "source": {
+            "type": "string",
+            "maxLength": 512
+          },
+          "doneAt": {
+            "type": "string",
+            "maxLength": 40
+          },
+          "triageHistory": {
+            "type": "array",
+            "maxLength": 256,
+            "items": {
+              "type": "ref",
+              "ref": "#triage"
+            }
+          }
+        }
+      }
+    },
+    "step": {
+      "type": "object",
+      "required": [
+        "title",
+        "done"
+      ],
+      "properties": {
+        "title": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "done": {
+          "type": "boolean"
+        }
+      }
+    },
+    "progress": {
+      "type": "object",
+      "required": [
+        "date",
+        "text"
+      ],
+      "properties": {
+        "date": {
+          "type": "string",
+          "maxLength": 10
+        },
+        "text": {
+          "type": "string",
+          "maxLength": 2048
+        }
+      }
+    },
+    "triage": {
+      "type": "object",
+      "required": [
+        "date",
+        "action",
+        "from"
+      ],
+      "properties": {
+        "date": {
+          "type": "string",
+          "maxLength": 10
+        },
+        "action": {
+          "type": "string",
+          "maxLength": 16,
+          "enum": [
+            "carry",
+            "date",
+            "someday",
+            "dropped",
+            "waiting"
+          ]
+        },
+        "from": {
+          "type": "string",
+          "maxLength": 10
+        },
+        "to": {
+          "type": "string",
+          "maxLength": 10
+        }
+      }
+    }
+  }
+}

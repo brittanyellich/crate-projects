@@ -1,0 +1,220 @@
+{
+  "id": "planner",
+  "version": "0.1.0",
+  "spaceType": "social.crate.planner.notebook",
+  "policy": "personalspace",
+  "collections": {
+    "social.crate.planner.checkin": {
+      "examples": [
+        {
+          "$type": "social.crate.planner.checkin",
+          "year": 2027,
+          "energy": 6,
+          "feeling": "Hopeful",
+          "lifting": "Time to think"
+        }
+      ]
+    },
+    "social.crate.planner.reflection": {
+      "examples": [
+        {
+          "$type": "social.crate.planner.reflection",
+          "year": 2027,
+          "ritual": "weekly",
+          "period": "2027-W02",
+          "answers": [
+            {
+              "prompt": "What worked?",
+              "answer": "A short morning walk"
+            }
+          ]
+        }
+      ]
+    },
+    "social.crate.planner.compass": {
+      "examples": [
+        {
+          "$type": "social.crate.planner.compass",
+          "year": 2027,
+          "areas": {
+            "personal": {
+              "score": 6,
+              "target": 7
+            },
+            "recreation": {
+              "score": 6,
+              "target": 7
+            },
+            "workLearning": {
+              "score": 6,
+              "target": 7
+            },
+            "relationships": {
+              "score": 6,
+              "target": 7
+            },
+            "health": {
+              "score": 6,
+              "target": 7
+            },
+            "growth": {
+              "score": 6,
+              "target": 7
+            },
+            "financial": {
+              "score": 6,
+              "target": 7
+            },
+            "environment": {
+              "score": 6,
+              "target": 7
+            }
+          },
+          "focusAreas": [
+            "health"
+          ]
+        }
+      ]
+    },
+    "social.crate.planner.intentions": {
+      "examples": [
+        {
+          "$type": "social.crate.planner.intentions",
+          "year": 2027,
+          "word": "Steady",
+          "values": [
+            "Health"
+          ],
+          "yes": [
+            "Walking"
+          ],
+          "no": [],
+          "habits": [
+            "Lunch walk"
+          ],
+          "focus": [
+            {
+              "area": "health",
+              "focus": "Move regularly",
+              "why": "Feel better after work"
+            }
+          ]
+        }
+      ]
+    },
+    "social.crate.planner.goal": {
+      "examples": [
+        {
+          "$type": "social.crate.planner.goal",
+          "year": 2027,
+          "title": "Walk three times each week",
+          "area": "health",
+          "kind": "progress",
+          "horizon": "annual",
+          "status": "active"
+        }
+      ]
+    },
+    "social.crate.planner.routine": {
+      "examples": [
+        {
+          "$type": "social.crate.planner.routine",
+          "year": 2027,
+          "habit": "Walk",
+          "cadence": "Weekdays",
+          "anchor": "After lunch",
+          "intention": "2027"
+        }
+      ]
+    },
+    "social.crate.planner.routineLog": {
+      "examples": [
+        {
+          "$type": "social.crate.planner.routineLog",
+          "year": 2027,
+          "routine": "3jzfcijpj2z2a",
+          "day": "2027-01-11",
+          "completed": true
+        }
+      ]
+    },
+    "social.crate.planner.letter": {
+      "examples": [
+        {
+          "$type": "social.crate.planner.letter",
+          "year": 2027,
+          "text": "Give yourself room to change course.",
+          "affirmations": [
+            "Small steps count."
+          ]
+        }
+      ]
+    },
+    "social.crate.planner.realignStep": {
+      "examples": [
+        {
+          "$type": "social.crate.planner.realignStep",
+          "year": 2027,
+          "path": "full",
+          "step": "checkin"
+        }
+      ]
+    },
+    "social.crate.planner.realignDraft": {
+      "examples": [
+        {
+          "$type": "social.crate.planner.realignDraft",
+          "year": 2027,
+          "stateJson": "{}"
+        }
+      ]
+    },
+    "social.crate.planner.task": {
+      "examples": [
+        {
+          "$type": "social.crate.planner.task",
+          "title": "Draft the introduction",
+          "status": "open",
+          "plannedFor": "2027-01-05"
+        }
+      ]
+    },
+    "social.crate.planner.day": {
+      "examples": [
+        {
+          "$type": "social.crate.planner.day",
+          "date": "2027-01-05",
+          "energy": 6,
+          "word": "Steady"
+        }
+      ]
+    },
+    "social.crate.planner.meetingNote": {
+      "examples": [
+        {
+          "$type": "social.crate.planner.meetingNote",
+          "date": "2027-01-05",
+          "eventId": "example-event",
+          "title": "Planning sync",
+          "noteLink": "obsidian://open?vault=Personal&file=Planning%20sync"
+        }
+      ]
+    },
+    "social.crate.planner.calendarDay": {
+      "examples": [
+        {
+          "$type": "social.crate.planner.calendarDay",
+          "date": "2027-01-05",
+          "events": [
+            {
+              "id": "planning-sync",
+              "title": "Planning sync",
+              "start": "2027-01-05T10:00:00-08:00",
+              "end": "2027-01-05T10:30:00-08:00"
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

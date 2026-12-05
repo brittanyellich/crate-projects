@@ -1,0 +1,73 @@
+{
+  "lexicon": 1,
+  "id": "social.crate.projects.event",
+  "defs": {
+    "main": {
+      "type": "record",
+      "key": "any",
+      "record": {
+        "type": "object",
+        "properties": {
+          "catalog": { "type": "unknown", "description": "Initial board catalog keyed by board ID." },
+          "event": { "type": "ref", "ref": "#event" }
+        }
+      }
+    },
+    "event": {
+      "type": "object",
+      "required": ["board", "at", "change"],
+      "properties": {
+        "board": { "type": "string" },
+        "at": { "type": "string", "format": "datetime" },
+        "change": { "type": "ref", "ref": "#change" }
+      }
+    },
+    "change": {
+      "type": "object",
+      "required": ["revision", "operation"],
+      "properties": {
+        "revision": { "type": "integer", "minimum": 1 },
+        "request_id": { "type": "string" },
+        "workstream": { "type": "string" },
+        "operation": { "type": "unknown", "description": "An action-tagged Projects operation. For set_profile and move_item, use the fields in #spaceProfile and #moveItem." }
+      }
+    },
+    "spaceProfile": {
+      "type": "object",
+      "required": ["action", "title"],
+      "nullable": ["icon"],
+      "properties": {
+        "action": { "type": "string", "const": "set_profile" },
+        "title": { "type": "string", "minLength": 1, "maxGraphemes": 120 },
+        "icon": { "type": "string", "minLength": 1, "maxGraphemes": 12, "description": "An optional short text icon, such as an emoji. Null clears the icon." },
+        "statuses": { "type": "ref", "ref": "#statuses" }
+      }
+    },
+    "statuses": {
+      "type": "object",
+      "properties": {
+        "queued": { "type": "ref", "ref": "#statusStyle" },
+        "in_progress": { "type": "ref", "ref": "#statusStyle" },
+        "blocked": { "type": "ref", "ref": "#statusStyle" },
+        "done": { "type": "ref", "ref": "#statusStyle" }
+      }
+    },
+    "statusStyle": {
+      "type": "object",
+      "required": ["label", "color"],
+      "properties": {
+        "label": { "type": "string", "minLength": 1, "maxGraphemes": 32 },
+        "color": { "type": "string", "enum": ["gray", "purple", "red", "green", "blue", "orange"] }
+      }
+    },
+    "moveItem": {
+      "type": "object",
+      "required": ["action", "item", "status"],
+      "properties": {
+        "action": { "type": "string", "const": "move_item" },
+        "item": { "type": "string" },
+        "status": { "type": "string", "enum": ["queued", "in_progress", "blocked", "done"] }
+      }
+    }
+  }
+}

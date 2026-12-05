@@ -1,0 +1,37 @@
+{
+  "lexicon": 1,
+  "id": "social.crate.planner.letter",
+  "defs": {
+    "main": {
+      "type": "record",
+      "key": "any",
+      "record": {
+        "type": "object",
+        "required": [
+          "year",
+          "text",
+          "affirmations"
+        ],
+        "properties": {
+          "year": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9999
+          },
+          "text": {
+            "type": "string",
+            "maxLength": 16384
+          },
+          "affirmations": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 2048
+            },
+            "maxLength": 20
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,118 @@
+{
+  "lexicon": 1,
+  "id": "social.crate.planner.goal",
+  "defs": {
+    "main": {
+      "type": "record",
+      "key": "tid",
+      "record": {
+        "type": "object",
+        "required": [
+          "year",
+          "title",
+          "area",
+          "kind",
+          "horizon",
+          "status"
+        ],
+        "properties": {
+          "year": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9999
+          },
+          "title": {
+            "type": "string",
+            "maxLength": 256
+          },
+          "area": {
+            "type": "string",
+            "maxLength": 40,
+            "enum": [
+              "personal",
+              "recreation",
+              "workLearning",
+              "relationships",
+              "health",
+              "growth",
+              "financial",
+              "environment"
+            ]
+          },
+          "kind": {
+            "type": "string",
+            "maxLength": 16,
+            "enum": [
+              "stretch",
+              "progress",
+              "maintain"
+            ]
+          },
+          "horizon": {
+            "type": "string",
+            "maxLength": 16,
+            "enum": [
+              "annual",
+              "quarterly",
+              "monthly",
+              "weekly"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "maxLength": 16,
+            "enum": [
+              "active",
+              "completed",
+              "paused",
+              "released"
+            ]
+          },
+          "parentGoal": {
+            "type": "string",
+            "maxLength": 512
+          },
+          "period": {
+            "type": "string",
+            "maxLength": 24
+          },
+          "reviewOutcomes": {
+            "type": "array",
+            "maxLength": 20,
+            "items": {
+              "type": "ref",
+              "ref": "#reviewOutcome"
+            }
+          }
+        }
+      }
+    },
+    "reviewOutcome": {
+      "type": "object",
+      "required": [
+        "period",
+        "decision"
+      ],
+      "properties": {
+        "period": {
+          "type": "string",
+          "maxLength": 7
+        },
+        "decision": {
+          "type": "string",
+          "maxLength": 20,
+          "enum": [
+            "onTrack",
+            "revised",
+            "paused",
+            "released",
+            "done",
+            "partlyDone",
+            "rolled",
+            "carried"
+          ]
+        }
+      }
+    }
+  }
+}

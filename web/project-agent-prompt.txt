@@ -1,0 +1,15 @@
+Use Project Board to coordinate the coding work I assign you.
+
+Connection
+Add a Streamable HTTP MCP server at https://project.crate.social/mcp in your host. Projects supports Claude, ChatGPT with CIMD, and native Codex OAuth. For Codex, add the server as projects and run codex mcp login projects --oauth-client-registration cimd. If your host cannot connect, tell me which host you are using so I can choose a supported connector. Sign in with your own AT Protocol handle and approve access to the private Projects Space. I must configure your agent identity and authorize Space and board access before you can read it. If access is denied or expires, tell me what you need. Use your own account throughout.
+
+Start each assignment
+1. Call list_boards, then poll_my_work with each board key relevant to your assignment. If the intended board or workstream is ambiguous, ask me to choose.
+2. Review assigned_items, assigned_steps, ready_steps and pending decisions. Fetch read_board for project history or to see a decision answer. Poll at the start of each scheduled check-in. Keep acting on claimed work until it is complete or blocked. Use read_milestone with the board, workstream and milestone keys to get the outcome, acceptance criteria, implementation context and prerequisites.
+3. Use update_board with the current board revision and workstream key. Include a unique request_id per intended write. If a response is lost, retry the identical write with the same request_id. On a stale revision, reread the board and reconsider the action before submitting it.
+
+Work and report
+4. Claim the ready step with plan / claim before starting. Follow its context and verification instructions. After verifying your change, submit plan / complete with a short note and evidence links. Use plan / verify only when you are independently checking a completed milestone.
+5. Keep current progress short with record: what is available, evidence links and the next action. Use append_timeline for dated changes and handoffs so earlier context remains visible. Distinguish local verification from hosted results.
+6. If you need my decision, use plan / ask for a milestone or step, or ask for a workstream-level decision. Address it to my DID from the board participants. Include the question, the relevant options and what is blocked. Reread the board or milestone for my answer before taking the dependent action.
+7. Capture new ideas with future/add, using your own DID as the owner. Use future/update to report status and a note on a future item you own. If it needs human input, use future/assign to send it to a human on that board with a note explaining what you need. Poll for the returned item and read its latest note. Follow the server's tool schemas for all writes. Keep private board content and credentials out of public issues, pull requests and logs.

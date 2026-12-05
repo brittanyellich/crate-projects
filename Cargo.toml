@@ -1,0 +1,47 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "crate-projects"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+sha2 = "0.10"
+rustix = { version = "1", features = ["fs", "process"] }
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json"] }
+subtle = "2"
+rmcp = { version = "3.12", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server"] }
+atrium-common = "0.1"
+atrium-api = { version = "0.26", default-features = false, features = ["agent"] }
+atrium-identity = "0.2"
+atrium-oauth = { version = "0.2", default-features = false }
+atrium-xrpc = "0.12.4"
+tokio = { version = "1", features = ["rt", "macros", "net", "io-util", "time"] }
+url = "2"
+serde_html_form = "0.2"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+semver = "1"
+atproto-space-client = "=0.15.0"
+atproto-identity = { version = "=0.15.0", default-features = false }
+atproto-space = "=0.15.0"
+async-trait = "0.1"
+anyhow = "1"
+jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }
+base64 = "0.22"
+rsa = "0.10"
+
+rand = "0.10"
+jose-jwk = { version = "0.1", default-features = false }
+
+ring = "0.17"
+tempfile = "3"
+
+tower = { version = "0.5", features = ["util"] }
+
+[dev-dependencies]
+axum = { version = "0.8", default-features = false, features = ["json", "query"] }
