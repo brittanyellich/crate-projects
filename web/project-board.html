@@ -38,6 +38,20 @@
   #signin { margin-top: 24px; }
   main:has(> #oauth:not([hidden])) { padding: 0 0 48px; }
   main:has(> #oauth:not([hidden])) > header { display: none; }
+  main:has(> #opening:not([hidden])) > header { display: none; }
+  [data-theme="dark"] .opening { color: #d9cffb; }
+  [data-theme="dark"] .opening rect.track { fill: #403b54; }
+  .opening { display: grid; justify-items: center; gap: 14px; padding: 18vh 24px; color: #39248a; text-align: center; }
+  .opening p { margin: 0; font-size: 17px; font-weight: 600; }
+  .opening svg { width: 56px; height: 56px; }
+  .opening rect { fill: #5b4bc4; transform-box: fill-box; transform-origin: bottom; }
+  .opening rect.track { fill: #e8e2fa; }
+  @media (prefers-reduced-motion: no-preference) {
+    .opening rect.fill { animation: lane-fill 1.4s ease-in-out infinite; }
+    .opening rect.fill:nth-of-type(4) { animation-delay: .18s; }
+    .opening rect.fill:nth-of-type(6) { animation-delay: .36s; }
+  }
+  @keyframes lane-fill { 0% { transform: scaleY(.2); } 50% { transform: scaleY(1); } 100% { transform: scaleY(.2); } }
   main:has(> #oauth:not([hidden])) > #status { padding: 0 24px; max-width: 1080px; margin-inline: auto; }
   .welcome-bar { padding: 16px 24px; background: #fff; border-bottom: 1px solid #e6e3f0; }
   .welcome-bar > div { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px 16px; max-width: 1080px; margin-inline: auto; }
@@ -435,6 +449,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
     </div>
   </header>
   <p id="status" role="status"></p>
+  <div id="opening" class="opening" role="status" hidden><svg viewBox="0 0 48 48" aria-hidden="true"><rect class="track" x="6" y="6" width="9" height="36" rx="3"/><rect class="fill" x="6" y="6" width="9" height="36" rx="3"/><rect class="track" x="19.5" y="6" width="9" height="36" rx="3"/><rect class="fill" x="19.5" y="6" width="9" height="36" rx="3"/><rect class="track" x="33" y="6" width="9" height="36" rx="3"/><rect class="fill" x="33" y="6" width="9" height="36" rx="3"/></svg><p>Opening your board…</p></div>
   <p id="agents-notice" role="status" hidden>Agents can keep working while you’re away. Turn off in Permissions.</p>
   <section id="oauth" hidden aria-label="Welcome to Projects">
     <div class="welcome-bar">
@@ -1929,6 +1944,8 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
     } catch (error) {
       if (active === session && oauth && error.status === 401 && error.message.startsWith('Projects needs updated permissions')) {
         showStatus(error.message);
+      } else if (active === session && oauth && error.status === 401) {
+        element('oauth').hidden = false;
       } else if (active === session && (!oauth || error.status !== 401)) {
         showStatus(error.message);
         if (oauth && error.status === 503 && error.message.includes('catalog record')) {
@@ -1947,8 +1964,10 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
   });
   if (oauth) {
     signin.hidden = true;
-    element('oauth').hidden = false;
-    openBoard({revision: 0});
+    // The server shows the opening state instead of the landing page when a
+    // session cookie is present; fall back to the landing page if it's stale.
+    if (element('opening').hidden) element('oauth').hidden = false;
+    openBoard({revision: 0}).finally(() => { element('opening').hidden = true; });
   }
   async function publicJson(url, signal = AbortSignal.timeout(6000)) {
     const response = await fetch(url, {credentials: 'omit', referrerPolicy: 'no-referrer', signal});

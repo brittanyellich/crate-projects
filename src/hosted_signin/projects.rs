@@ -21,7 +21,7 @@ use super::{
     *,
 };
 use crate::project_board::{
-    BoardAccess, Mcp, board_page,
+    BoardAccess, Mcp, board_page_for,
     store::{Change, Error as BoardError, Role},
     web_result,
 };
@@ -1910,7 +1910,12 @@ async fn sign_out(State(broker): State<Arc<Broker>>, headers: HeaderMap) -> Resp
 
 pub(super) fn browser_router(broker: Arc<Broker>) -> Router {
     Router::new()
-        .route("/", get(|| async { board_page(true) }))
+        .route(
+            "/",
+            get(|headers: HeaderMap| async move {
+                board_page_for(true, cookie_value(&headers, COOKIE).is_some())
+            }),
+        )
         .route(
             "/projects-icon.png",
             get(crate::project_board::projects_icon),
