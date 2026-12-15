@@ -57,7 +57,22 @@ To undo step 4, put the secret back; records always win over the fallback, so th
 
 ## Ship the container
 
-After merging the reviewed release to `main`, run **Deploy Projects** from GitHub Actions on `main`. The workflow reuses the `planner-production` GitHub environment for the `CLOUDFLARE_ACCOUNT_ID` variable and `CLOUDFLARE_API_TOKEN` secret. The token must cover the existing Projects Worker, container, and route in that account. Projects stages its own Wrangler configuration and deploys only `crate-projects`. The workflow builds and smoke-tests the selected revision before deploying, then checks the public host. Keep the runtime signing JWK, authority DID and roster in the existing Worker configuration.
+After merging the reviewed release to `main`, run **Deploy Projects** (`.github/workflows/deploy.yml`) from GitHub Actions on `main`. It runs only by manual dispatch and refuses other branches. The job uses the `production` GitHub environment, so add required reviewers there to gate each deploy. The environment needs:
+
+- secret `CLOUDFLARE_API_TOKEN`: covers the existing Projects Worker, container and route in the account;
+- variable `CLOUDFLARE_ACCOUNT_ID`.
+
+Runtime secrets (signing JWK, session keys, and the migration-only `PROJECTS_AUTHORITY_DID` and `PROJECTS_ROSTER`) stay in the Worker configuration; the workflow deploys with `--keep-vars` and never sets them. Projects stages its own Wrangler configuration and deploys only `crate-projects`. The workflow builds and smoke-tests the staged revision in a container first, deploys, then runs `deploy/projects/smoke.sh` against the public host (with two retries).
+
+### Rollback
+
+If the public smoke check fails or a release misbehaves:
+
+1. Roll the Worker back to the previous version: `npx wrangler@4.169.0 rollback` from a stage of the current release (or choose the previous deployment under **Workers → crate-projects → Deployments** in Cloudflare). Confirm the container image went back too. If it did not, stage the last good commit with `deploy/projects/stage.sh <sha>` and run `npx wrangler@4.169.0 deploy --keep-vars` from that stage.
+2. Run `deploy/projects/smoke.sh` to confirm.
+3. For a code fix, revert the commit on `main` through a reviewed PR and run **Deploy Projects** again.
+
+Board records live in the PDS, so rollback does not lose board data. Browser and connector sessions may need to sign in again. A release that changed OAuth scopes asks users to consent again after rolling forward, not after rolling back.
 
 Use an authenticated Cloudflare account with existing container access and the reviewed Wrangler version used by Planner. Stage the reviewed commit with `deploy/projects/stage.sh <sha>`. Supply a new, app-specific P-256 signing JWK secret with a `kid`, plus `PROJECTS_AUTHORITY_DID` and (until migrated, see above) `PROJECTS_ROSTER`, using a private Wrangler secrets file outside the stage. The entry point writes its signing key with owner-only permissions in the container. Keep the dedicated custom domain untouched if Cloudflare reports a conflicting origin until that conflict is resolved.
 

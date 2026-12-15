@@ -10,3 +10,4 @@ jobs:
       - run: rustup toolchain install 1.100.0 --profile minimal
       - run: cargo +1.100.0 test --workspace --locked
       - run: node --test tests/projects-policy-worker.mjs
+      - run: node --test tests/deploy-workflow.mjs

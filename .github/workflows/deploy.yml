@@ -1,0 +1,52 @@
+name: Deploy Projects
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: projects-cloudflare-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Stage the selected main revision
+        id: stage
+        run: |
+          stage=$(sh deploy/projects/stage.sh "$GITHUB_SHA")
+          printf 'directory=%s\n' "$stage" >> "$GITHUB_OUTPUT"
+      - name: Build and smoke-test the staged release
+        run: |
+          docker build --tag projects-release-smoke "$STAGE_DIRECTORY"
+          sh deploy/projects/smoke-container.sh projects-release-smoke
+        env:
+          STAGE_DIRECTORY: ${{ steps.stage.outputs.directory }}
+      - name: Deploy to the existing Projects Worker
+        working-directory: ${{ steps.stage.outputs.directory }}
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          : "${CLOUDFLARE_API_TOKEN:?Set the production CLOUDFLARE_API_TOKEN secret}"
+          : "${CLOUDFLARE_ACCOUNT_ID:?Set the production CLOUDFLARE_ACCOUNT_ID variable}"
+          npx --yes wrangler@4.169.0 deploy --keep-vars
+      - name: Verify public Projects routes
+        run: |
+          for delay in 5 10; do
+            if sh deploy/projects/smoke.sh; then
+              exit 0
+            fi
+            printf 'Public Projects smoke check failed. Retrying in %s seconds.\n' "$delay"
+            sleep "$delay"
+          done
+          sh -x deploy/projects/smoke.sh
