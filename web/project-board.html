@@ -57,6 +57,17 @@
   .welcome-card form { margin: 16px 0 8px; }
   .welcome-card label { font-weight: 600; }
   .welcome-card input { margin-top: 6px; }
+  .welcome-signin form { position: relative; }
+  .handle-typeahead { position: absolute; grid-row: 2; z-index: 5; top: 0; left: 0; right: 0; margin: 0; padding: 4px; list-style: none; background: #fff; border: 1px solid #d9d5e6; border-radius: 12px; box-shadow: 0 12px 30px #1c1a2926; max-height: 320px; overflow-y: auto; }
+  .handle-typeahead li { display: flex; align-items: center; gap: 10px; padding: 8px; border-radius: 8px; cursor: pointer; }
+  .handle-typeahead li:hover, .handle-typeahead li[aria-selected="true"] { background: #eceaf4; }
+  .handle-typeahead li[aria-selected="true"] { outline: 2px solid #5b4bc4; outline-offset: -2px; }
+  .handle-typeahead .avatar { display: grid; place-items: center; flex: none; width: 32px; height: 32px; overflow: hidden; border-radius: 50%; background: #e6e1fa; color: #4b3bb5; font-weight: 700; }
+  .handle-typeahead .avatar img { width: 100%; height: 100%; object-fit: cover; }
+  .handle-typeahead li > span:last-child { display: grid; min-width: 0; }
+  .handle-typeahead strong, .handle-typeahead small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  [data-theme="dark"] .handle-typeahead { background: #262335; border-color: #403b54; }
+  [data-theme="dark"] .handle-typeahead li:is(:hover, [aria-selected="true"]) { background: #302b44; }
   .welcome-card form button { width: 100%; background: #5844c2; border-color: #5844c2; color: white; }
   .welcome-note, .welcome-features p, .welcome-steps p, .welcome-connect p, #oauth figcaption { color: #5e5a72; }
   .welcome-section { margin-top: clamp(48px, 8vw, 88px); }
@@ -238,7 +249,12 @@
   #project-picker button { min-height: 32px; padding: 4px 10px; }
   #account > div { width: min(18rem, 78vw); display: grid; gap: 4px; box-shadow: 0 12px 30px #1c1a291f; }
   .account-identity { padding: 6px 8px 10px; border-bottom: 1px solid #e6e3f0; margin-bottom: 4px; }
+  .account-identity { display: flex; align-items: center; gap: 10px; }
+  .account-identity > span:last-child { min-width: 0; }
   .account-identity strong { display: block; font-size: 16px; }
+  .account-avatar { display: grid; place-items: center; flex: none; width: 40px; height: 40px; overflow: hidden; border-radius: 50%; background: #e6e1fa; color: #4b3bb5; font-weight: 700; }
+  :is(.account-avatar, #account summary) img { width: 100%; height: 100%; object-fit: cover; border-radius: 50%; }
+  #account summary { overflow: hidden; }
   #account > div > :is(button, a) { width: 100%; text-align: left; padding: 8px; min-height: 36px; border: 0; border-radius: 8px; background: transparent; color: inherit; }
   #account > div > :is(button, a):hover { background: #eceaf4; }
   .space-setup { display: grid; gap: 12px; }
@@ -407,7 +423,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
       <details id="account">
         <summary id="account-mark" aria-label="Account menu"></summary>
         <div>
-          <div class="account-identity"><strong id="viewer"></strong><small id="viewer-handle" hidden></small></div>
+          <div class="account-identity"><span id="account-avatar" class="account-avatar" aria-hidden="true" hidden></span><span><strong id="viewer"></strong><small id="viewer-handle" hidden></small></span></div>
           <div class="segments theme-options" id="theme-options" role="group" aria-label="Color theme">
             <button type="button" data-theme-choice="light" aria-pressed="true">Light</button>
             <button type="button" data-theme-choice="dark" aria-pressed="false">Dark</button>
@@ -443,7 +459,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
           <h2 id="signin-heading">Sign in</h2>
           <form method="post" action="/auth/human">
             <label>Your Atmosphere handle
-              <input name="account" autocomplete="username" maxlength="253" required placeholder="you.example.com">
+              <input id="signin-handle" name="account" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="253" required placeholder="you.example.com">
             </label>
             <button>Sign in with Atmosphere</button>
           </form>
@@ -636,6 +652,121 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
   const view = element('board-view');
   const status = element('status');
   const oauth = document.querySelector('main').dataset.auth === 'oauth';
+
+  // Handle typeahead, ported from crate-social's web/crate-local/handle-typeahead.js:
+  // ARIA combobox, arrow keys move, Enter picks, Escape closes.
+  function handleTypeahead(input, {limit = 6} = {}) {
+    const endpoint = 'https://public.api.bsky.app/xrpc/app.bsky.actor.searchActorsTypeahead';
+    const list = document.createElement('ul');
+    list.id = input.id + '-suggestions';
+    list.className = 'handle-typeahead';
+    list.setAttribute('role', 'listbox');
+    list.setAttribute('aria-label', 'Matching accounts');
+    list.hidden = true;
+    (input.closest('label') ?? input).after(list);
+    input.setAttribute('role', 'combobox');
+    input.setAttribute('aria-autocomplete', 'list');
+    input.setAttribute('aria-controls', list.id);
+    input.setAttribute('aria-expanded', 'false');
+    let actors = [];
+    let active = -1;
+    let timer;
+    let request;
+    const close = () => {
+      list.hidden = true;
+      active = -1;
+      input.setAttribute('aria-expanded', 'false');
+      input.removeAttribute('aria-activedescendant');
+    };
+    const highlight = index => {
+      active = index;
+      for (const [i, option] of [...list.children].entries()) option.setAttribute('aria-selected', String(i === index));
+      if (index >= 0) {
+        input.setAttribute('aria-activedescendant', list.children[index].id);
+        list.children[index].scrollIntoView({block: 'nearest'});
+      } else input.removeAttribute('aria-activedescendant');
+    };
+    const choose = actor => {
+      input.value = actor.handle;
+      close();
+    };
+    const render = () => {
+      list.replaceChildren(...actors.map((actor, index) => {
+        const option = document.createElement('li');
+        option.id = list.id + '-' + index;
+        option.setAttribute('role', 'option');
+        option.setAttribute('aria-selected', 'false');
+        const avatar = document.createElement('span');
+        avatar.className = 'avatar';
+        avatar.textContent = (actor.displayName || actor.handle).trim().slice(0, 1).toUpperCase();
+        if (URL.canParse(actor.avatar ?? '') && new URL(actor.avatar).origin === 'https://cdn.bsky.app') {
+          const image = new Image();
+          image.alt = '';
+          image.referrerPolicy = 'no-referrer';
+          image.onload = () => avatar.replaceChildren(image);
+          image.src = actor.avatar;
+        }
+        const text = document.createElement('span');
+        const name = document.createElement('strong');
+        name.textContent = actor.displayName?.trim() || actor.handle;
+        const handle = document.createElement('small');
+        handle.textContent = '@' + actor.handle;
+        text.append(name, handle);
+        option.append(avatar, text);
+        option.addEventListener('mousedown', event => {
+          event.preventDefault();
+          choose(actor);
+        });
+        return option;
+      }));
+      list.hidden = !actors.length;
+      input.setAttribute('aria-expanded', String(actors.length > 0));
+      active = -1;
+      input.removeAttribute('aria-activedescendant');
+    };
+    async function search(query) {
+      request?.abort();
+      request = new AbortController();
+      try {
+        const url = endpoint + '?' + new URLSearchParams({q: query, limit: String(limit)});
+        const response = await fetch(url, {credentials: 'omit', referrerPolicy: 'no-referrer',
+          signal: AbortSignal.any([request.signal, AbortSignal.timeout(5000)])});
+        if (!response.ok) return;
+        const body = await response.json();
+        actors = (body.actors ?? []).filter(actor => typeof actor.handle === 'string' && actor.handle !== 'handle.invalid');
+        if (document.activeElement === input) render();
+      } catch {
+        // Suggestions are optional; typing a full handle still works.
+      }
+    }
+    input.addEventListener('input', () => {
+      clearTimeout(timer);
+      const query = input.value.trim().replace(/^@/, '');
+      if (query.length < 2 || query.startsWith('did:')) {
+        request?.abort();
+        actors = [];
+        return close();
+      }
+      timer = setTimeout(() => search(query), 200);
+    });
+    input.addEventListener('keydown', event => {
+      if (list.hidden) return;
+      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+        event.preventDefault();
+        const step = event.key === 'ArrowDown' ? 1 : -1;
+        highlight(active < 0 && step < 0 ? actors.length - 1 : (active + step + actors.length) % actors.length);
+      } else if (event.key === 'Enter' && active >= 0) {
+        event.preventDefault();
+        choose(actors[active]);
+      } else if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        close();
+      }
+    });
+    input.addEventListener('blur', close);
+  }
+  if (oauth) handleTypeahead(element('signin-handle'));
   let statusTimer;
   function showStatus(message, dismiss = false) {
     clearTimeout(statusTimer);
@@ -1010,7 +1141,6 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
         openDetails('new-workstream');
       };
     }
-    element('account-mark').textContent = snapshot.viewer_label.trim().slice(0, 1).toUpperCase();
     const archived = snapshot.archived_cards ?? [];
     element('archive-toggle').hidden = !archived.length;
     element('archived-count').textContent = archived.length;
@@ -1076,12 +1206,9 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
       return chars.length <= length ? text : chars.slice(0, length).join('').trimEnd() + '…';
     }
 
-    element('viewer').textContent = snapshot.viewer_label;
-    element('viewer-handle').hidden = true;
+    showAccount(snapshot.viewer_label);
     publicProfile(snapshot.viewer).then(profile => {
-      if (snapshotForView !== snapshot || !profile?.handle || profile.handle === 'handle.invalid') return;
-      element('viewer-handle').textContent = '@' + profile.handle;
-      element('viewer-handle').hidden = false;
+      if (snapshotForView === snapshot && profile) showAccount(snapshot.viewer_label, profile);
     });
     const projectList = Object.values(snapshot.workstreams);
     const viewer = snapshot.participants.find(person => person.did === snapshot.viewer);
@@ -1443,6 +1570,34 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
         .catch(() => null));
     }
     return publicProfiles.get(did);
+  }
+
+  function showAccount(label, profile) {
+    const validHandle = handle => typeof handle === 'string' && handle !== 'handle.invalid' && !handle.startsWith('did:');
+    const handle = validHandle(profile?.handle) ? profile.handle : validHandle(label?.trim()) ? label.trim().replace(/^@/, '') : '';
+    const name = profile?.displayName?.trim() || handle || (label && !label.startsWith('did:') ? label.trim() : 'Your account');
+    element('viewer').textContent = name;
+    const handleLine = element('viewer-handle');
+    handleLine.textContent = handle ? '@' + handle : '';
+    handleLine.hidden = !handle || name === handle;
+    const mark = element('account-mark');
+    const avatar = element('account-avatar');
+    mark.setAttribute('aria-label', 'Account menu for ' + name);
+    const initial = (handle || name).slice(0, 1).toUpperCase();
+    const image = new Image();
+    image.alt = '';
+    image.referrerPolicy = 'no-referrer';
+    if (URL.canParse(profile?.avatar ?? '') && new URL(profile.avatar).origin === 'https://cdn.bsky.app') {
+      image.onload = () => {
+        mark.replaceChildren(image);
+        avatar.replaceChildren(image.cloneNode());
+        avatar.hidden = false;
+      };
+      image.src = profile.avatar;
+    }
+    mark.textContent = initial;
+    avatar.textContent = initial;
+    avatar.hidden = false;
   }
 
   const activityTime = new Intl.DateTimeFormat(undefined, {dateStyle: 'medium', timeStyle: 'short'});
@@ -2390,6 +2545,9 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
     resetBoard();
     element('boards').replaceChildren();
     element('viewer').textContent = '';
+    element('viewer-handle').hidden = true;
+    element('account-avatar').hidden = true;
+    element('account-mark').replaceChildren();
     showStatus('');
     element('token').focus();
   });

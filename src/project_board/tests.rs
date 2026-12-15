@@ -648,3 +648,26 @@ fn future_agents_read_crafts_but_cannot_change_them() {
         "Run the release checklist."
     );
 }
+
+#[tokio::test]
+async fn signed_out_page_wires_profile_and_handle_typeahead() {
+    let response = board_page(true).into_response();
+    let policy = response.headers()[header::CONTENT_SECURITY_POLICY]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(policy.contains("connect-src 'self' https://public.api.bsky.app"));
+    assert!(policy.contains("img-src 'self' https://cdn.bsky.app"));
+    let bytes = axum::body::to_bytes(response.into_body(), 1_000_000)
+        .await
+        .unwrap();
+    let page = String::from_utf8(bytes.to_vec()).unwrap();
+    assert!(page.contains(r#"<input id="signin-handle" name="account""#));
+    assert!(page.contains("app.bsky.actor.searchActorsTypeahead"));
+    assert!(page.contains("setAttribute('role', 'combobox')"));
+    assert!(page.contains("setAttribute('aria-activedescendant'"));
+    assert!(page.contains("query.length < 2"));
+    assert!(page.contains("event.key === 'Escape'"));
+    assert!(page.contains(r#"<span id="account-avatar""#));
+    assert!(!page.contains("element('viewer').textContent = snapshot.viewer_label"));
+}
