@@ -22,3 +22,17 @@ a fresh agent grant before membership removal and checks that a fresh sync
 credential is denied. Previously minted Space credentials have a separate
 lifecycle. This test makes no claim about their immediate invalidation or
 about federation across multiple PDS origins.
+
+## Members on another PDS
+
+```sh
+tests/vlpds/run-cross-pds.sh /path/to/vlpds --no-default-features
+```
+
+Runs two vlpds servers (pinned to f6c464e, the version pds.crate.social reports at /xrpc/_health as of 2026-12-15) on one mock PLC directory: the Space owner on one
+(standing in for pds.crate.social), a member on the other. It checks that the
+member's PDS gets Space access from the owner's PDS, that the member's record
+lands in its own repo on its own PDS, that the owner reads it through signed
+sync, and that removal at the owner's PDS ends the member's access. Loopback
+origins are pinned in the fixture, so the public-address guard is not used
+here; it has unit tests.
