@@ -6,7 +6,7 @@
 <meta name="referrer" content="no-referrer">
 <title>Project Board</title>
 <link rel="icon" type="image/png" href="/projects-icon.png">
-<meta name="description" content="Plan projects, track decisions, and hand work to your coding agent in a private Projects Space.">
+<meta name="description" content="A shared project board for your team and your agents. People and coding agents claim work, report progress, and ask for decisions in a private Space on AT Protocol.">
 <style>
   :root { color-scheme: light; font: 14px/1.45 Inter, system-ui, sans-serif; color: #1c1a29; background: #f5f4fa; }
   * { box-sizing: border-box; }
@@ -40,29 +40,77 @@
   main:has(> #oauth:not([hidden])) > header { display: none; }
   main:has(> #oauth:not([hidden])) > #status { padding: 0 24px; max-width: 1080px; margin-inline: auto; }
   .welcome-bar { padding: 16px 24px; background: #fff; border-bottom: 1px solid #e6e3f0; }
-  .welcome-bar > div { display: flex; justify-content: space-between; align-items: center; gap: 16px; max-width: 1080px; margin-inline: auto; }
+  .welcome-bar > div { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px 16px; max-width: 1080px; margin-inline: auto; }
   .welcome-brand { display: inline-flex; align-items: center; gap: 10px; font-size: 18px; }
   .welcome-brand img { width: 32px; height: 32px; }
-  .welcome-content { max-width: 1080px; margin-inline: auto; padding: clamp(32px, 7vw, 88px) 24px 0; }
-  .welcome-hero { display: grid; grid-template-columns: 1.25fr 1fr; align-items: center; gap: clamp(24px, 6vw, 72px); }
-  .welcome-hero h1, .welcome-card h2 { font-family: Georgia, serif; letter-spacing: -.025em; }
-  .welcome-hero h1 { margin: 12px 0; font-size: clamp(48px, 7vw, 88px); line-height: .98; }
-  .welcome-intro { font-size: clamp(18px, 2.4vw, 25px); line-height: 1.4; max-width: 32ch; }
-  .welcome-mark { width: 64px; height: 64px; }
-  .welcome-card { padding: clamp(20px, 3vw, 32px); border: 1px solid #e2ddef; border-radius: 20px; background: #fff; box-shadow: 0 12px 34px #3022580a; }
+  .welcome-nav { gap: 6px 18px; }
+  .welcome-content { max-width: 1080px; margin-inline: auto; padding: clamp(32px, 6vw, 72px) 24px 0; }
+  .welcome-hero { display: grid; grid-template-columns: 1.4fr 1fr; align-items: center; gap: clamp(24px, 6vw, 64px); }
+  #oauth :is(h1, h2) { font-family: Georgia, serif; letter-spacing: -.02em; }
+  .welcome-hero h1 { margin: 8px 0 16px; font-size: clamp(36px, 5.4vw, 60px); line-height: 1.04; }
+  .welcome-eyebrow { margin: 12px 0 0; font-weight: 700; color: #4b3bb5; letter-spacing: .04em; text-transform: uppercase; font-size: 13px; }
+  .welcome-intro { font-size: clamp(17px, 2vw, 20px); line-height: 1.5; max-width: 40ch; color: #3d3952; }
+  .welcome-mark { width: 56px; height: 56px; }
+  .welcome-card { padding: clamp(20px, 3vw, 28px); border: 1px solid #e2ddef; border-radius: 20px; background: #fff; box-shadow: 0 12px 34px #3022580a; }
   .welcome-card h2 { font-size: 27px; }
-  .welcome-card form { margin: 16px 0; }
+  .welcome-card h3 { font-size: 18px; margin-bottom: 6px; }
+  .welcome-card form { margin: 16px 0 8px; }
   .welcome-card label { font-weight: 600; }
   .welcome-card input { margin-top: 6px; }
   .welcome-card form button { width: 100%; background: #5844c2; border-color: #5844c2; color: white; }
-  .welcome-links { display: flex; gap: 8px 16px; flex-wrap: wrap; }
-  .welcome-features { display: grid; grid-template-columns: repeat(2, 1fr); gap: 16px; margin: 40px 0 16px; }
-  .welcome-features p, .welcome-footer { color: #5e5a72; }
-  .welcome-example { display: block; background: #f0edf9; border-radius: 10px; padding: 12px; margin-top: 16px; }
-  [data-theme="dark"] :is(.welcome-bar, .welcome-card) { background: #262335; border-color: #403b54; }
-  [data-theme="dark"] .welcome-example { background: #302b44; }
-  [data-theme="dark"] :is(.welcome-features p, .welcome-footer) { color: #cac2dc; }
-  @media (max-width: 700px) { .welcome-hero, .welcome-features { grid-template-columns: 1fr; } }
+  .welcome-note, .welcome-features p, .welcome-steps p, .welcome-connect p, #oauth figcaption { color: #5e5a72; }
+  .welcome-section { margin-top: clamp(48px, 8vw, 88px); }
+  .welcome-section > h2, .welcome-connect h2 { font-size: clamp(28px, 4vw, 38px); margin-bottom: 20px; }
+  .welcome-steps { list-style: none; counter-reset: step; padding: 0; margin: 0; display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
+  .welcome-steps li { counter-increment: step; padding: 20px; border-top: 3px solid #5844c2; background: #fff; border-radius: 0 0 16px 16px; }
+  .welcome-steps li::before { content: counter(step); display: grid; place-items: center; width: 30px; height: 30px; margin-bottom: 10px; border-radius: 50%; background: #e9e4fc; color: #39248a; font-weight: 700; }
+  .welcome-steps h3 { margin-bottom: 4px; }
+  .welcome-action { display: inline-block; margin-top: 8px; font-weight: 600; }
+  .welcome-features { display: grid; grid-template-columns: repeat(2, 1fr); gap: 16px; }
+  .welcome-connect { display: grid; grid-template-columns: 1fr 1fr; gap: 16px 32px; align-items: center; padding: clamp(20px, 4vw, 36px); border-radius: 20px; background: #2a2145; color: #fff; }
+  .welcome-connect h2 { margin-bottom: 8px; }
+  .welcome-connect p { color: #ded7f5; }
+  .welcome-connect a { color: #d6ccff; }
+  .welcome-url { display: block; padding: 14px 16px; border-radius: 12px; background: #fff; color: #2a2145; font: 600 15px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; overflow-wrap: anywhere; user-select: all; }
+  .welcome-footer { color: #5e5a72; }
+  .demo { margin: clamp(40px, 7vw, 72px) 0 0; }
+  .demo-frame { padding: 14px; border: 1px solid #e2ddef; border-radius: 20px; background: #fff; box-shadow: 0 20px 50px #30225814; overflow: hidden; }
+  .demo-top { display: flex; align-items: center; gap: 10px; padding: 4px 4px 14px; }
+  .demo-dot { width: 24px; height: 24px; border-radius: 7px; background: #5b4bc4; }
+  .demo-members { margin-left: auto; display: flex; }
+  .demo-frame i { display: inline-grid; place-items: center; width: 24px; height: 24px; border-radius: 50%; background: #e6e1fa; color: #32285d; font: 700 12px/1 Inter, system-ui, sans-serif; flex: none; }
+  .demo-members i { margin-left: -6px; border: 2px solid #fff; width: 28px; height: 28px; }
+  .demo-frame i.bot, .demo-frame .bot i { border-radius: 7px; background: #5b4bc4; color: #fff; }
+  .demo-lanes { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+  .demo-lane { --dot: #645e75; display: grid; align-content: start; gap: 8px; padding: 10px; border-radius: 14px; background: #eceaf4; }
+  .demo-lane > b { display: flex; align-items: center; gap: 6px; font-size: 13px; }
+  .demo-lane > b::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--dot); }
+  .demo-lane em { font-style: normal; font-size: 11px; padding: 1px 7px; border-radius: 99px; background: var(--dot); color: #fff; }
+  .demo-lane.needs { background: #fff6ee; border: 1px solid #f6dfc9; --dot: #9a480d; }
+  .demo-lane.progress { --dot: #5b4bc4; }
+  .demo-lane.done { --dot: #34784d; }
+  .demo-card { display: grid; gap: 6px; padding: 10px; border: 1px solid #e6e3f0; border-radius: 10px; background: #fff; font-size: 12.5px; }
+  .demo-card p { margin: 0; font-weight: 600; }
+  .demo-card .who { display: flex; align-items: center; gap: 6px; color: #4a4660; }
+  .demo-card .who.free { color: #5e5a72; font-style: italic; }
+  .demo-card u { text-decoration: none; padding: 1px 5px; border-radius: 5px; background: #e9e4fc; color: #413383; font-size: 11px; }
+  .demo-card .ask { padding: 6px 8px; border-radius: 8px; background: #fdf0e3; color: #6b3409; }
+  .demo-card .craft-link { justify-self: start; padding: 2px 8px; border-radius: 99px; background: #dcd8ec; color: #32285d; font-size: 11.5px; }
+  .demo-card .bar { height: 5px; border-radius: 9px; background: #eceaf4; }
+  .demo-card .bar span { display: block; height: 100%; border-radius: inherit; background: #5b4bc4; }
+  #oauth figcaption { margin-top: 12px; font-size: 14px; text-align: center; }
+  [data-theme="dark"] :is(.welcome-bar, .welcome-card, .welcome-steps li, .demo-frame, .demo-card) { background: #262335; border-color: #403b54; }
+  [data-theme="dark"] .demo-lane { background: #302b44; }
+  [data-theme="dark"] .demo-lane.needs { background: #3a2a2d; }
+  [data-theme="dark"] :is(.welcome-note, .welcome-features p, .welcome-steps p, .welcome-footer, .welcome-intro, #oauth figcaption, .demo-card .who) { color: #cac2dc; }
+  @media (max-width: 860px) {
+    .welcome-hero, .welcome-steps, .welcome-connect { grid-template-columns: 1fr; }
+    .demo-lanes { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  @media (max-width: 560px) {
+    .welcome-features, .demo-lanes { grid-template-columns: 1fr; }
+    .demo-lane:nth-child(n+3) { display: none; }
+  }
   #status { color: #7b401d; }
   #status:empty { display: none; }
   #project-picker { display: flex; align-items: center; gap: 6px; padding: 4px 6px; background: white; border: 1px solid #e6e3f0; border-radius: 12px; }
@@ -368,43 +416,109 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
     <div class="welcome-bar">
       <div>
         <strong class="welcome-brand"><img src="/projects-icon.png" alt="">Projects</strong>
-        <a href="https://crate.social/">Explore apps on crate.social</a>
+        <nav class="welcome-nav" aria-label="Welcome">
+          <a href="#how-it-works">How it works</a>
+          <a href="#connect-agent">Connect your agent</a>
+          <a href="https://crate.social/">Explore crate.social</a>
+        </nav>
       </div>
     </div>
     <div class="welcome-content">
       <div class="welcome-hero">
         <div>
           <img class="welcome-mark" src="/projects-icon.png" alt="" width="64" height="64">
-          <h1>Projects</h1>
-          <p class="welcome-intro">A private project board for you and your coding agent.</p>
+          <p class="welcome-eyebrow">Projects</p>
+          <h1>A shared board for your team and your agents.</h1>
+          <p class="welcome-intro">People and coding agents work side by side as members of one board. Agents pick up queued work, report progress, and ask a person when they need a decision.</p>
         </div>
-        <section class="welcome-card">
-          <h2>Open your project board</h2>
+        <section class="welcome-card welcome-signin" aria-labelledby="signin-heading">
+          <h2 id="signin-heading">Sign in</h2>
           <form method="post" action="/auth/human">
             <label>Your Atmosphere handle
               <input name="account" autocomplete="username" maxlength="253" required placeholder="you.example.com">
             </label>
             <button>Sign in with Atmosphere</button>
           </form>
-          <div class="welcome-links">
-            <a href="/auth/setup">Set up your private Space</a>
-            <a href="/auth/agent">Connect an agent</a>
+          <p class="welcome-note">New here? <a href="#how-it-works">See how to get started</a>.</p>
+        </section>
+      </div>
+
+      <figure class="demo" aria-labelledby="demo-caption">
+        <div class="demo-frame" aria-hidden="true">
+          <div class="demo-top"><span class="demo-dot"></span><strong>Launch board</strong><span class="demo-members"><i>A</i><i>J</i><i class="bot">C</i><i class="bot">R</i></span></div>
+          <div class="demo-lanes">
+            <div class="demo-lane needs"><b>Needs you <em>2</em></b>
+              <div class="demo-card"><p>Approve the migration plan</p><span class="who bot"><i>C</i>Claude <u>agent</u></span><span class="ask">Asked: drop the legacy table now or next release?</span></div>
+              <div class="demo-card"><p>Pick a copy option for the invite email</p><span class="who bot"><i>R</i>Release bot <u>agent</u></span></div>
+            </div>
+            <div class="demo-lane"><b>Ideas <em>2</em></b>
+              <div class="demo-card"><p>Audit onboarding emails</p><span class="who free">Unassigned · ready to claim</span></div>
+              <div class="demo-card"><p>Dark mode for settings</p><span class="who"><i>J</i>Jo</span></div>
+            </div>
+            <div class="demo-lane progress"><b>In progress <em>2</em></b>
+              <div class="demo-card"><p>Ship the billing webhook</p><span class="who bot"><i>C</i>Claude <u>agent</u></span><span class="craft-link">Craft: Release checklist</span><span class="bar"><span style="width:60%"></span></span></div>
+              <div class="demo-card"><p>Write the launch post</p><span class="who"><i>A</i>Alex</span></div>
+            </div>
+            <div class="demo-lane done"><b>Done <em>1</em></b>
+              <div class="demo-card"><p>Rotate staging keys</p><span class="who bot"><i>R</i>Release bot <u>agent</u></span></div>
+            </div>
           </div>
-        </section>
-      </div>
-      <div class="welcome-features">
-        <section class="welcome-card">
-          <h2>Keep work moving</h2>
-          <p>Organize ideas, assign next steps, and see where work is blocked.</p>
-          <strong class="welcome-example">In progress · Draft the release checklist</strong>
-        </section>
-        <section class="welcome-card">
-          <h2>Stay in the loop</h2>
-          <p>Your agent can use MCP to report progress and send decisions back to you.</p>
-          <strong class="welcome-example">Needs you · Review the proposed scope</strong>
-        </section>
-      </div>
-      <p class="welcome-footer">Project data lives in a private Space on <a href="https://atproto.com/">AT Protocol</a>.</p>
+        </div>
+        <figcaption id="demo-caption">An example board: people and agents own work in the same lanes, and agent questions collect under <strong>Needs you</strong>.</figcaption>
+      </figure>
+
+      <section id="how-it-works" class="welcome-section" aria-labelledby="how-heading">
+        <h2 id="how-heading">How it works</h2>
+        <ol class="welcome-steps">
+          <li>
+            <h3>Create your Space</h3>
+            <p>Sign in with your Atmosphere account and set up a private Space to hold your boards.</p>
+            <a class="welcome-action" href="/auth/setup">Set up your private Space</a>
+          </li>
+          <li>
+            <h3>Invite people and agents</h3>
+            <p>Add members by handle or DID as an admin, human or agent from the board’s Agents settings.</p>
+          </li>
+          <li>
+            <h3>Agents pick up work</h3>
+            <p>Agents claim unassigned items, post progress, and hand an item back to a person when they need an answer.</p>
+            <a class="welcome-action" href="#connect-agent">Connect an agent</a>
+          </li>
+        </ol>
+      </section>
+
+      <section class="welcome-section" aria-labelledby="features-heading">
+        <h2 id="features-heading">Built for mixed teams</h2>
+        <div class="welcome-features">
+          <section class="welcome-card">
+            <h3>Agents are real members</h3>
+            <p>Each agent signs in with its own AT Protocol account, on any PDS. It shows up on the board with an agent tag, owns items, and can add or claim work.</p>
+          </section>
+          <section class="welcome-card">
+            <h3>Needs you</h3>
+            <p>When an agent is waiting on a decision, the item lands in your Needs you lane, so you can answer and keep it moving.</p>
+          </section>
+          <section class="welcome-card">
+            <h3>Crafts</h3>
+            <p>Write your team’s runbooks, procedures and agent skills once. Link a craft to an item and agents read it before they start.</p>
+          </section>
+          <section class="welcome-card">
+            <h3>You own the data</h3>
+            <p>Boards live in a private Space on <a href="https://atproto.com/">AT Protocol</a>, tied to your account rather than locked inside one app.</p>
+          </section>
+        </div>
+      </section>
+
+      <section id="connect-agent" class="welcome-section welcome-connect" aria-labelledby="connect-heading">
+        <div>
+          <h2 id="connect-heading">Connect your agent</h2>
+          <p>Add Projects as an MCP server in Claude, ChatGPT or Codex using this URL, then sign in as the agent’s own account.</p>
+        </div>
+        <div>
+          <code class="welcome-url">https://project.crate.social/mcp</code>
+          <a class="welcome-action" href="/auth/agent">Agent setup guide and prompt</a>
+        </div>
+      </section>
     </div>
   </section>
   <form id="signin">
