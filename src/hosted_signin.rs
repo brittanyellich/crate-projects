@@ -878,6 +878,19 @@ async fn callback(
             .project
             .as_ref()
             .is_some_and(projects_space::ProjectGrant::is_owner);
+    // A plain Projects sign-in was started by this browser (the callback is
+    // bound to its cookie and OAuth state) and the person has just approved the
+    // scopes on their PDS, so a second confirmation adds nothing. Setup, member
+    // management and the saved agent policy still ask explicitly.
+    if broker.scope == projects::SCOPE
+        && !setup
+        && !projects_policy
+        && !manage_projects_members
+        && pending.request.browser_goal.is_some()
+    {
+        let first_board = projects_owner.then_some("Projects");
+        return projects::complete(&broker, login, true, first_board).await;
+    }
     let mut store = broker.store.lock().await;
     store.prune();
     if store.approvals.len() >= LIMIT {
