@@ -162,13 +162,13 @@ test('the Worker forwards member management routes', async () => {
       },
     }) },
   };
-  for (const path of ['/members', '/members/remove']) {
+  for (const path of ['/members', '/members/remove', '/members/import-roster']) {
     const response = await worker.fetch(new Request(`https://${name}${path}`), env);
     assert.equal(response.status, 200);
   }
   const outside = await worker.fetch(new Request(`https://${name}/members/other`), env);
   assert.equal(outside.status, 404);
-  assert.deepEqual(requests, ['/members', '/members/remove']);
+  assert.deepEqual(requests, ['/members', '/members/remove', '/members/import-roster']);
 });
 
 test('workspace policy grants survive reconstruction and removal is scoped', async () => {

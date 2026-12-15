@@ -12,7 +12,7 @@ const paths = new Set([
   "/oauth/atproto/client-metadata.json", "/oauth/atproto/projects-setup-metadata.json", "/oauth/atproto/callback",
   "/oauth/atproto/projects-browser-metadata.json",
   "/oauth/atproto/projects-personal-setup-metadata.json", "/oauth/atproto/projects-personal-metadata.json",
-  "/members", "/members/remove",
+  "/members", "/members/remove", "/members/import-roster",
   "/auth/members", "/oauth/atproto/projects-members-metadata.json",
   "/auth/policy", "/auth/policy/remove", "/oauth/atproto/projects-policy-metadata.json",
   "/auth/spaces", "/oauth/atproto/projects-spaces-metadata.json", "/oauth/atproto/projects-create-space-metadata.json",
