@@ -100,7 +100,11 @@ pub(super) async fn policy_slot_empty(broker: &Broker) -> bool {
         return false;
     };
     let _lock = slot.lock().await;
-    matches!(slot.subject().await, Ok(None))
+    match slot.subject().await {
+        Ok(subject) => subject.is_none(),
+        // A grant saved under another configuration can't be used; replace it.
+        Err(error) => error.kind() == std::io::ErrorKind::InvalidData,
+    }
 }
 
 /// Continues a finished sign-in straight into the policy grant, keeping the
@@ -110,9 +114,20 @@ pub(super) async fn chain_policy(
     account: String,
     signed_in: Response,
 ) -> Response {
+    chain_policy_for(broker, account, None, signed_in).await
+}
+
+/// `space` selects a workspace Space's own policy; `None` is the main Space.
+async fn chain_policy_for(
+    broker: &Broker,
+    account: String,
+    space: Option<Arc<ProjectsSpace>>,
+    signed_in: Response,
+) -> Response {
     let mut response = start_authorization_direct(
         broker,
         browser_request(account, POLICY_TARGET, broker.resource.as_str()),
+        space,
     )
     .await;
     if response.status() != StatusCode::SEE_OTHER {
@@ -1308,7 +1323,7 @@ pub(super) async fn complete_policy(
     }
     let location = if project.selected_policy_slot.is_some() {
         format!(
-            "{}/?space={}",
+            "{}/?space={}&agents=on",
             broker.issuer,
             project.workspace_key().expect("scoped workspace policy")
         )
@@ -1433,6 +1448,12 @@ pub(super) async fn complete_space_creation(
         Ok(key) => key,
         Err(error) => return web_result(Err(error)).into_response(),
     };
+    // A Space the owner creates gets agent policy checks on by default, like
+    // the main Space; the board offers to turn them off.
+    let policy_space = workspace_policy_enabled()
+        .then(|| project.workspace_policy_runtime(&key).ok())
+        .flatten();
+    let account = login.did.clone();
     let mut response = complete(broker, login, true, None).await;
     if response.status() == StatusCode::SEE_OTHER {
         response.headers_mut().insert(
@@ -1440,6 +1461,9 @@ pub(super) async fn complete_space_creation(
             header::HeaderValue::from_str(&format!("{}/?space={key}", broker.issuer))
                 .expect("generated Space key"),
         );
+        if let Some(space) = policy_space {
+            return chain_policy_for(broker, account, Some(space), response).await;
+        }
     }
     response
 }

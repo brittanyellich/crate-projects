@@ -925,6 +925,24 @@ async fn owner_sign_in_saves_agent_policy_by_default_until_turned_off() {
     assert_eq!(saved_policies(&fixture), 1);
     check_board(&http, &base, &owner).await;
 
+    // A saved policy that can no longer be opened (for example sealed under
+    // another configuration) doesn't block the default: sign-in replaces it.
+    let sealed = std::fs::read_dir(fixture.directory.path().join("policy"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .find(|entry| entry.path().extension().is_some_and(|ext| ext == "enc"))
+        .unwrap()
+        .path();
+    let mut corrupted = std::fs::read(&sealed).unwrap();
+    let last = corrupted.len() - 1;
+    corrupted[last] ^= 0xff;
+    std::fs::write(&sealed, corrupted).unwrap();
+    let (replaced, _) = pds_callback(&http, &base, &fixture.pds, start_sign_in().await).await;
+    assert!(!replaced.headers()[header::LOCATION].to_str().unwrap().starts_with(HOST));
+    let (policy, _) = pds_callback(&http, &base, &fixture.pds, replaced).await;
+    assert_eq!(policy.headers()[header::LOCATION], format!("{HOST}/?agents=on"));
+    assert_eq!(saved_policies(&fixture), 1);
+
     // With a policy saved, signing in again does not ask for it again.
     let (again, _) = pds_callback(&http, &base, &fixture.pds, start_sign_in().await).await;
     assert_eq!(again.headers()[header::LOCATION], format!("{HOST}/"));

@@ -798,6 +798,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
   const params = new URLSearchParams(location.search);
   if (params.get('agents') === 'on') {
     element('agents-notice').hidden = false;
+    preference('projects-agents-notice', 'seen');
     params.delete('agents');
     history.replaceState(null, '', location.pathname + (params.size ? `?${params}` : ''));
   }
@@ -2279,6 +2280,12 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
     }
     const enablePolicy = snapshot.workspace_policy_path ?? (snapshot.can_authorize_policy ? '/auth/policy' : null);
     const removePolicy = snapshot.workspace_policy_remove_path ?? (snapshot.has_saved_policy ? '/auth/policy/remove' : null);
+    // Owners whose policy was already on before it became the default see the
+    // notice once too.
+    if (removePolicy && preference('projects-agents-notice') !== 'seen') {
+      element('agents-notice').hidden = false;
+      preference('projects-agents-notice', 'seen');
+    }
     if (enablePolicy || removePolicy) {
       const permissions = add(parent, 'section');
       permissions.className = 'agent-panel';
