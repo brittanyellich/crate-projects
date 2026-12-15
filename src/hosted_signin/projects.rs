@@ -695,6 +695,16 @@ impl ServerHandler for Tools {
                 .clone(),
             ),
         ));
+        result.tools.push(Tool::new(
+            "list_members",
+            "List the members of this Projects Space and their roles (owner, admin, human, agent).",
+            Arc::new(
+                json!({"type": "object", "properties": {}, "additionalProperties": false})
+                    .as_object()
+                    .expect("tool schema is an object")
+                    .clone(),
+            ),
+        ));
         Ok(result)
     }
 
@@ -727,6 +737,18 @@ impl ServerHandler for Tools {
                 None => {
                     CallToolResult::error(vec![ContentBlock::text("Sign in as the invited agent.")])
                 }
+            }
+            .into());
+        }
+        if params.name == "list_members" {
+            return Ok(match grant {
+                Some(grant) => match grant.list_members().await {
+                    Ok(members) => CallToolResult::structured(members),
+                    Err(error) => CallToolResult::error(vec![ContentBlock::text(
+                        crate::project_board::message(error),
+                    )]),
+                },
+                None => CallToolResult::error(vec![ContentBlock::text("Sign in first.")]),
             }
             .into());
         }
@@ -1672,6 +1694,74 @@ async fn issue_invitation(
     web_result(result).into_response()
 }
 
+async fn list_members(State(broker): State<Arc<Broker>>, headers: HeaderMap) -> Response {
+    let result = match session(&broker, &headers).await {
+        Ok(grant) => grant.list_members().await,
+        Err(error) => Err(error),
+    };
+    web_result(result).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PutMember {
+    account: String,
+    role: crate_projects::projects_members::MemberRole,
+    #[serde(default)]
+    label: Option<String>,
+}
+
+async fn put_member(
+    State(broker): State<Arc<Broker>>,
+    headers: HeaderMap,
+    axum::Json(member): axum::Json<PutMember>,
+) -> Response {
+    if !same_origin(&broker, &headers) {
+        return error(StatusCode::FORBIDDEN, "origin_mismatch");
+    }
+    let account = member.account.trim();
+    if account.is_empty() || account.len() > 253 {
+        return web_result(Err(BoardError::Invalid)).into_response();
+    }
+    let result = match session(&broker, &headers).await {
+        Ok(grant) => match broker
+            .upstream
+            .resolve_projects_invitee(account.to_owned())
+            .await
+        {
+            Ok(did) => {
+                grant
+                    .put_member(&did, member.role, member.label.as_deref())
+                    .await
+            }
+            Err(()) => Err(BoardError::Invalid),
+        },
+        Err(error) => Err(error),
+    };
+    web_result(result).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RemoveMember {
+    did: String,
+}
+
+async fn remove_member(
+    State(broker): State<Arc<Broker>>,
+    headers: HeaderMap,
+    axum::Json(member): axum::Json<RemoveMember>,
+) -> Response {
+    if !same_origin(&broker, &headers) {
+        return error(StatusCode::FORBIDDEN, "origin_mismatch");
+    }
+    let result = match session(&broker, &headers).await {
+        Ok(grant) => grant.remove_member(&member.did).await,
+        Err(error) => Err(error),
+    };
+    web_result(result).into_response()
+}
+
 async fn sign_out(State(broker): State<Arc<Broker>>, headers: HeaderMap) -> Response {
     if !same_origin(&broker, &headers) {
         return error(StatusCode::FORBIDDEN, "origin_mismatch");
@@ -1741,6 +1831,8 @@ pub(super) fn browser_router(broker: Arc<Broker>) -> Router {
         .route("/boards", get(boards))
         .route("/boards/{board}", get(board).post(write))
         .route("/boards/{board}/invitations", post(issue_invitation))
+        .route("/members", get(list_members).post(put_member))
+        .route("/members/remove", post(remove_member))
         .layer(DefaultBodyLimit::max(64 * 1024))
         .with_state(broker)
 }

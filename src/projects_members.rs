@@ -20,6 +20,8 @@ pub enum MemberRole {
     Admin,
     Human,
     Agent,
+    /// Owner-only: the DID is not a member, overriding admin records and the fallback.
+    Removed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -123,8 +125,13 @@ pub fn effective_members(
         })
     };
     let mut members = BTreeMap::new();
+    let mut removed = std::collections::BTreeSet::new();
     for record in records.iter().filter(|record| record.repo == owner) {
         if let Some(value) = usable(&record) {
+            if value.role == MemberRole::Removed {
+                removed.insert(value.member);
+                continue;
+            }
             members.insert(
                 value.member,
                 ResolvedMember {
@@ -147,8 +154,9 @@ pub fn effective_members(
     by_admin.sort_by(|a, b| (&a.repo, &a.rkey).cmp(&(&b.repo, &b.rkey)));
     for record in by_admin {
         if let Some(value) = usable(&record)
-            && value.role != MemberRole::Admin
+            && matches!(value.role, MemberRole::Human | MemberRole::Agent)
             && !members.contains_key(&value.member)
+            && !removed.contains(&value.member)
         {
             members.insert(
                 value.member,
@@ -161,7 +169,7 @@ pub fn effective_members(
         }
     }
     for (did, (role, label)) in fallback {
-        if did != owner && member_did(did) && !members.contains_key(did) {
+        if did != owner && member_did(did) && !members.contains_key(did) && !removed.contains(did) {
             members.insert(
                 did.clone(),
                 ResolvedMember {
@@ -183,7 +191,7 @@ pub fn may_assign(
     role: MemberRole,
 ) -> bool {
     actor == space.space_did.as_str()
-        || (role != MemberRole::Admin
+        || (matches!(role, MemberRole::Human | MemberRole::Agent)
             && members
                 .get(actor)
                 .is_some_and(|member| member.role == MemberRole::Admin))
@@ -287,6 +295,21 @@ mod tests {
         assert_eq!(members[HUMAN].role, MemberRole::Human);
         assert_eq!(members[AGENT].granted_by, None);
         assert!(!members.contains_key(OWNER));
+    }
+
+    #[test]
+    fn owner_removal_overrides_admin_records_and_fallback() {
+        let fallback =
+            BTreeMap::from([(AGENT.to_owned(), (MemberRole::Agent, "Agent".to_owned()))]);
+        let records = vec![
+            member(OWNER, ADMIN, "admin"),
+            member(ADMIN, HUMAN, "human"),
+            member(OWNER, HUMAN, "removed"),
+            member(OWNER, AGENT, "removed"),
+        ];
+        let members = effective_members(&space(), &records, &fallback);
+        assert_eq!(members.keys().collect::<Vec<_>>(), [ADMIN]);
+        assert!(!may_assign(&space(), &members, ADMIN, MemberRole::Removed));
     }
 
     #[test]

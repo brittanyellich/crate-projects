@@ -9,6 +9,9 @@ use axum::http::Method;
 use crate_projects::projects_invitation::{
     ACCEPTANCE_COLLECTION, INVITATION_COLLECTION, owner_invitation, verify_invitation,
 };
+use crate_projects::projects_members::{
+    self as member_records, MAX_MEMBERS, MEMBER_COLLECTION, MemberRole, ResolvedMember,
+};
 use crate_projects::shared_sync::SharedSync;
 use serde::Serialize;
 
@@ -210,7 +213,7 @@ impl ProjectsSpace {
 
     pub(super) fn scope(&self) -> String {
         format!(
-            "space:{SPACE_TYPE}?authority={}&skey={}&action=read&action=read_self&action=create&collection={COLLECTION}",
+            "space:{SPACE_TYPE}?authority={}&skey={}&action=read&action=read_self&action=create&action=delete&collection={COLLECTION}&collection={MEMBER_COLLECTION}",
             self.space.space_did, self.space.space_key
         )
     }
@@ -232,7 +235,7 @@ impl ProjectsSpace {
 
     pub(super) fn members_scope_for(space: &SpaceUri) -> String {
         format!(
-            "space:{SPACE_TYPE}?authority={}&skey={}&action=read&action=read_self&action=create&collection={COLLECTION}&collection={INVITATION_COLLECTION}&manage=update",
+            "space:{SPACE_TYPE}?authority={}&skey={}&action=read&action=read_self&action=create&action=delete&collection={COLLECTION}&collection={INVITATION_COLLECTION}&collection={MEMBER_COLLECTION}&manage=update",
             space.space_did, space.space_key
         )
     }
@@ -279,10 +282,17 @@ impl ProjectsSpace {
         if self.roster.contains_key(&actor) {
             return self.bind_call(actor, setup, call);
         }
-        if !allow_invitee || setup || pds::plc_did(&actor).is_err() {
+        if setup {
             return Err(());
         }
-        let grant = self.grant(actor, Role::Agent, false, call);
+        let mut grant = self.grant(actor, Role::Agent, false, call);
+        if let Ok(Some(role)) = grant.record_role().await {
+            grant.role = role;
+            return Ok(grant);
+        }
+        if !allow_invitee || pds::plc_did(&grant.actor).is_err() {
+            return Err(());
+        }
         grant.check_invitee_login().await.map_err(|_| ())?;
         Ok(grant)
     }
@@ -359,10 +369,54 @@ impl ProjectsSpace {
                 token: did,
             });
         }
-        if members.len() > 16 {
+        for (did, member) in self.effective(rows) {
+            members.entry(did.clone()).or_insert_with(|| Member {
+                label: member.label.unwrap_or_else(|| did.clone()),
+                role: board_role(member.role),
+                token: did.clone(),
+                did,
+            });
+        }
+        if members.len() > MAX_MEMBERS + 1 {
             return Err(BoardError::Storage);
         }
         Ok(members.into_values().collect())
+    }
+
+    /// Members from records, with the configured roster as the migration fallback.
+    pub(super) fn effective(
+        &self,
+        rows: &[crate_projects::shared::SharedRecord],
+    ) -> BTreeMap<String, ResolvedMember> {
+        let fallback = self
+            .roster
+            .iter()
+            .filter_map(|(did, profile)| {
+                let role = match profile.role {
+                    Role::Human => MemberRole::Human,
+                    Role::Agent => MemberRole::Agent,
+                    Role::FutureAgent => return None,
+                };
+                Some((did.clone(), (role, profile.label.clone())))
+            })
+            .collect();
+        member_records::effective_members(&self.space, rows, &fallback)
+    }
+}
+
+fn board_role(role: MemberRole) -> Role {
+    match role {
+        MemberRole::Agent => Role::Agent,
+        MemberRole::Admin | MemberRole::Human | MemberRole::Removed => Role::Human,
+    }
+}
+
+fn role_name(role: MemberRole) -> &'static str {
+    match role {
+        MemberRole::Admin => "admin",
+        MemberRole::Human => "human",
+        MemberRole::Agent => "agent",
+        MemberRole::Removed => "removed",
     }
 }
 
@@ -678,7 +732,9 @@ impl ProjectGrant {
     async fn access_inner(&self, board: &str, change: Option<Change>) -> Result<Value, BoardError> {
         let _transaction = self.space.transaction().lock().await;
         let rows = self.checked_records().await?;
-        if self.space.roster.contains_key(&self.actor) {
+        if self.space.roster.contains_key(&self.actor)
+            || self.space.effective(&rows).contains_key(&self.actor)
+        {
             return self.access_records(board, change, rows).await;
         }
         let accepted: BTreeSet<_> = rows
@@ -1159,6 +1215,170 @@ impl ProjectGrant {
             .map_err(space_error)
     }
 
+    /// The actor's role from member records, if any.
+    async fn record_role(&self) -> Result<Option<Role>, BoardError> {
+        let rows = self.checked_records().await?;
+        Ok(self
+            .space
+            .effective(&rows)
+            .get(&self.actor)
+            .map(|member| board_role(member.role)))
+    }
+
+    pub(super) async fn list_members(&self) -> Result<Value, BoardError> {
+        if self.setup {
+            return Err(BoardError::Forbidden);
+        }
+        let rows = self.checked_records().await?;
+        let members = self.space.effective(&rows);
+        if !self.is_owner() && !members.contains_key(&self.actor) {
+            return Err(BoardError::Forbidden);
+        }
+        let owner = self.space.space.space_did.as_str();
+        let mut list = vec![json!({"did":owner,"role":"owner"})];
+        list.extend(members.iter().map(|(did, member)| {
+            json!({
+                "did": did,
+                "role": role_name(member.role),
+                "label": member.label,
+                "from_legacy_roster": member.granted_by.is_none(),
+            })
+        }));
+        Ok(json!({
+            "members": list,
+            "can_manage": member_records::may_assign(&self.space.space, &members, &self.actor, MemberRole::Human),
+            "can_manage_admins": self.is_owner(),
+        }))
+    }
+
+    /// Add or change a member. The owner also updates Space membership on the
+    /// PDS when this session can manage members; otherwise it waits for the owner.
+    pub(super) async fn put_member(
+        &self,
+        did: &str,
+        role: MemberRole,
+        label: Option<&str>,
+    ) -> Result<Value, BoardError> {
+        if self.setup
+            || role == MemberRole::Removed
+            || did == self.space.space.space_did.as_str()
+            || !member_records::member_did(did)
+            || label.is_some_and(|label| label.trim().is_empty() || label.len() > 120)
+        {
+            return Err(BoardError::Invalid);
+        }
+        tokio::time::timeout(Duration::from_secs(25), async {
+            let _transaction = self.space.transaction().lock().await;
+            let rows = self.checked_records().await?;
+            let members = self.space.effective(&rows);
+            if !member_records::may_assign(&self.space.space, &members, &self.actor, role)
+                || members
+                    .get(did)
+                    .is_some_and(|existing| existing.role == MemberRole::Admin && !self.is_owner())
+            {
+                return Err(BoardError::Forbidden);
+            }
+            if !members.contains_key(did) && members.len() >= MAX_MEMBERS {
+                return Err(BoardError::Conflict);
+            }
+            let uri = self.space.space.to_string();
+            if rows.iter().any(|row| {
+                row.repo == self.actor && row.collection == MEMBER_COLLECTION && row.rkey == did
+            }) {
+                self.delete_record(&uri, MEMBER_COLLECTION, did).await?;
+            }
+            let at =
+                chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now()).to_rfc3339();
+            let mut record = json!({"$type":MEMBER_COLLECTION,"member":did,
+                "role":role_name(role),"createdAt":at});
+            if let Some(label) = label {
+                record["label"] = json!(label);
+            }
+            self.create_record(&uri, MEMBER_COLLECTION, did, record)
+                .await?;
+            let applied = self.is_owner() && self.manage_members;
+            if applied {
+                self.put_space_member(did).await?;
+            }
+            Ok(json!({"did":did,"role":role_name(role),
+                "space_membership": if applied { "applied" } else { "pending_owner" }}))
+        })
+        .await
+        .map_err(|_| BoardError::Storage)?
+    }
+
+    pub(super) async fn remove_member(&self, did: &str) -> Result<Value, BoardError> {
+        if self.setup || did == self.space.space.space_did.as_str() {
+            return Err(BoardError::Forbidden);
+        }
+        tokio::time::timeout(Duration::from_secs(25), async {
+            let _transaction = self.space.transaction().lock().await;
+            let rows = self.checked_records().await?;
+            let members = self.space.effective(&rows);
+            let existing = members.get(did).ok_or(BoardError::Missing)?;
+            if !member_records::may_assign(&self.space.space, &members, &self.actor, existing.role)
+            {
+                return Err(BoardError::Forbidden);
+            }
+            let uri = self.space.space.to_string();
+            let own = rows.iter().any(|row| {
+                row.repo == self.actor && row.collection == MEMBER_COLLECTION && row.rkey == did
+            });
+            if own {
+                self.delete_record(&uri, MEMBER_COLLECTION, did).await?;
+            }
+            if self.is_owner() {
+                let at = chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now())
+                    .to_rfc3339();
+                self.create_record(
+                    &uri,
+                    MEMBER_COLLECTION,
+                    did,
+                    json!({"$type":MEMBER_COLLECTION,"member":did,"role":"removed","createdAt":at}),
+                )
+                .await?;
+            } else if !own || existing.granted_by.as_deref() != Some(self.actor.as_str()) {
+                // Another admin's record or the legacy roster still applies.
+                return Err(BoardError::Conflict);
+            }
+            let applied = self.is_owner() && self.manage_members;
+            if applied {
+                (self.call)(
+                    "com.atproto.memberspace.removeMembers",
+                    Method::POST,
+                    json!({"space": uri, "dids": [did]}),
+                )
+                .await?;
+            }
+            Ok(json!({"did":did,"removed":true,
+                "space_membership": if applied { "applied" } else { "pending_owner" }}))
+        })
+        .await
+        .map_err(|_| BoardError::Storage)?
+    }
+
+    async fn delete_record(
+        &self,
+        uri: &str,
+        collection: &str,
+        key: &str,
+    ) -> Result<(), BoardError> {
+        #[cfg(test)]
+        if let Some(rows) = self.space.fixture_records.lock().unwrap().as_mut() {
+            rows.retain(|row| {
+                !(row.repo == self.actor && row.collection == collection && row.rkey == key)
+            });
+            return Ok(());
+        }
+        (self.call)(
+            "com.atproto.space.deleteRecord",
+            Method::POST,
+            json!({"space":uri,"repo":self.actor,"collection":collection,"rkey":key}),
+        )
+        .await?;
+        Ok(())
+    }
+
     async fn create_event(&self, uri: &str, key: &str, record: Value) -> Result<(), BoardError> {
         self.create_record(uri, COLLECTION, key, record).await
     }
@@ -1184,7 +1404,7 @@ impl ProjectGrant {
                 // Fixture records model an already verified snapshot.
                 verified_cid: matches!(
                     collection,
-                    COLLECTION | INVITATION_COLLECTION | ACCEPTANCE_COLLECTION
+                    COLLECTION | INVITATION_COLLECTION | ACCEPTANCE_COLLECTION | MEMBER_COLLECTION
                 )
                 .then(|| {
                     "QmYwAPJzv5CZsnAzt8auVZRnGi2C7HHtT2pVnqAeAYwvyy"
@@ -1449,6 +1669,103 @@ mod tests {
         assert!(contains_agent(std::slice::from_ref(&addition)));
         addition.verified_cid = None;
         assert!(!contains_agent(&[invitation, addition]));
+    }
+
+    #[tokio::test]
+    async fn owner_and_admin_manage_member_records() {
+        use crate_projects::shared::SharedRecord;
+        let admin = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb";
+        let agent = "did:web:agents.example.com";
+        let space = ProjectsSpace::new(
+            authority(),
+            "projects",
+            "https://pds.example",
+            profile(Role::Human),
+        )
+        .unwrap();
+        let uri = space.space.to_string();
+        *space.fixture_records.lock().unwrap() = Some(vec![SharedRecord {
+            repo: authority().into(),
+            collection: COLLECTION.into(),
+            rkey: "catalog".into(),
+            verified_cid: None,
+            value: catalog_record(authority(), "Test board", None),
+        }]);
+        let owner_policy = policy(json!({"space":uri,
+            "policy":{"$type":"com.atproto.memberspace.policy","publicRead":false,"publicWrite":false,
+            "publishPolicy":false,"publishMembers":false}}));
+        let pds_writes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = pds_writes.clone();
+        let call: Call = Arc::new(move |nsid, method, body| match nsid {
+            "com.atproto.space.getDelegationToken" => {
+                Box::pin(async { Ok(json!({"token":"fixture"})) })
+            }
+            "com.atproto.memberspace.putMembers" | "com.atproto.memberspace.removeMembers" => {
+                seen.lock().unwrap().push((nsid, body));
+                Box::pin(async { Ok(Value::Null) })
+            }
+            _ => owner_policy(nsid, method, body),
+        });
+        let mut owner = space
+            .bind_call(authority().into(), false, call.clone())
+            .unwrap();
+        owner.activate_owner().await.unwrap();
+        owner.manage_members = true;
+        assert_eq!(
+            owner
+                .put_member(admin, MemberRole::Admin, Some("Pieter"))
+                .await
+                .unwrap()["space_membership"],
+            "applied"
+        );
+        assert_eq!(
+            owner.put_member(authority(), MemberRole::Agent, None).await,
+            Err(BoardError::Invalid)
+        );
+
+        let mut admin_grant = space.grant(admin.into(), Role::Agent, false, call.clone());
+        admin_grant.role = admin_grant.record_role().await.unwrap().unwrap();
+        assert_eq!(admin_grant.role, Role::Human);
+        assert_eq!(
+            admin_grant.put_member(agent, MemberRole::Admin, None).await,
+            Err(BoardError::Forbidden)
+        );
+        assert_eq!(
+            admin_grant
+                .put_member(agent, MemberRole::Agent, None)
+                .await
+                .unwrap()["space_membership"],
+            "pending_owner"
+        );
+        let listed = admin_grant.list_members().await.unwrap();
+        assert_eq!(listed["members"].as_array().unwrap().len(), 3, "{listed}");
+        assert_eq!(listed["can_manage_admins"], false);
+        let agent_grant = space.grant(agent.into(), Role::Agent, false, call.clone());
+        assert_eq!(agent_grant.record_role().await.unwrap(), Some(Role::Agent));
+        assert!(agent_grant.access("", None).await.is_ok());
+
+        assert_eq!(
+            owner.remove_member(agent).await.unwrap()["space_membership"],
+            "applied"
+        );
+        assert_eq!(agent_grant.record_role().await.unwrap(), None);
+        assert_eq!(
+            admin_grant.put_member(agent, MemberRole::Agent, None).await,
+            Ok(json!({"did":agent,"role":"agent","space_membership":"pending_owner"}))
+        );
+        assert_eq!(agent_grant.record_role().await.unwrap(), None);
+        assert_eq!(
+            pds_writes
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(nsid, _)| *nsid)
+                .collect::<Vec<_>>(),
+            [
+                "com.atproto.memberspace.putMembers",
+                "com.atproto.memberspace.removeMembers"
+            ]
+        );
     }
 
     #[tokio::test]
@@ -1857,7 +2174,7 @@ mod tests {
         assert_eq!(
             runtime.members_scope(),
             format!(
-                "space:{SPACE_TYPE}?authority={}&skey={key}&action=read&action=read_self&action=create&collection={COLLECTION}&collection={INVITATION_COLLECTION}&manage=update",
+                "space:{SPACE_TYPE}?authority={}&skey={key}&action=read&action=read_self&action=create&action=delete&collection={COLLECTION}&collection={INVITATION_COLLECTION}&collection={MEMBER_COLLECTION}&manage=update",
                 authority(),
             ),
         );

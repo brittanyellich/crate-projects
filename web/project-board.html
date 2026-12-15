@@ -612,6 +612,75 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
     return body;
   }
 
+  async function renderMembers(parent) {
+    const panel = add(parent, 'section');
+    panel.className = 'agent-panel';
+    add(panel, 'h3', 'Members');
+    let body;
+    try {
+      const response = await fetch('/members', {cache: 'no-store'});
+      body = await response.json();
+      if (!response.ok) throw new Error(body.error || 'Could not load members.');
+    } catch (error) {
+      add(panel, 'small', error.message);
+      return;
+    }
+    const list = add(panel, 'ul');
+    list.className = 'agent-roster';
+    for (const member of body.members) {
+      const row = add(list, 'li');
+      const detail = add(row, 'div');
+      const name = add(detail, 'strong', member.label || member.did);
+      publicProfile(member.did).then(profile => {
+        if (profile?.handle && profile.handle !== 'handle.invalid') name.textContent = '@' + profile.handle;
+      });
+      add(detail, 'small', member.role + (member.from_legacy_roster ? ' (from deployment roster)' : ''));
+      if (body.can_manage && member.role !== 'owner' && (member.role !== 'admin' || body.can_manage_admins)) {
+        const remove = add(row, 'button', 'Remove');
+        remove.type = 'button';
+        remove.onclick = async () => {
+          remove.disabled = true;
+          const response = await fetch('/members/remove', {method: 'POST',
+            headers: {'Content-Type': 'application/json'}, body: JSON.stringify({did: member.did})});
+          const result = await response.json();
+          if (!response.ok) { remove.disabled = false; add(detail, 'small', result.error || 'Could not remove.'); return; }
+          row.remove();
+        };
+      }
+    }
+    if (!body.can_manage) return;
+    const form = add(panel, 'form');
+    const account = add(add(form, 'label', 'Handle or DID'), 'input');
+    account.required = true;
+    const role = add(add(form, 'label', 'Role'), 'select');
+    for (const value of body.can_manage_admins ? ['human', 'agent', 'admin'] : ['human', 'agent']) {
+      add(role, 'option', value).value = value;
+    }
+    const label = add(add(form, 'label', 'Display name (optional)'), 'input');
+    label.maxLength = 120;
+    const submit = add(form, 'button', 'Add member');
+    const status = add(form, 'small');
+    status.setAttribute('aria-live', 'polite');
+    form.onsubmit = async event => {
+      event.preventDefault();
+      submit.disabled = true;
+      try {
+        const payload = {account: account.value.trim(), role: role.value};
+        if (label.value.trim()) payload.label = label.value.trim();
+        const response = await fetch('/members', {method: 'POST',
+          headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)});
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || 'Could not add the member.');
+        status.textContent = result.space_membership === 'applied'
+          ? 'Added.' : 'Added. Space access applies the next time the owner manages members.';
+      } catch (error) {
+        status.textContent = error.message;
+      } finally {
+        submit.disabled = false;
+      }
+    };
+  }
+
   const drawer = element('drawer');
   let drawerKey;
   let snapshotForView;
@@ -1817,6 +1886,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
         });
       }
     } else add(roster, 'small', 'No agents are on this board yet.');
+    renderMembers(parent);
     if (Array.isArray(snapshot.agent_invitations)) {
       const history = add(parent, 'section');
       history.className = 'agent-panel';
