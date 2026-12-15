@@ -16,7 +16,8 @@
           },
           "role": {
             "type": "string",
-            "knownValues": ["admin", "human", "agent"]
+            "knownValues": ["admin", "human", "agent", "removed"],
+            "description": "removed may be written only by the owner; it overrides admin records and any legacy roster entry."
           },
           "label": {
             "type": "string",

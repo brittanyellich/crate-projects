@@ -18,7 +18,7 @@ use super::planning::{PendingDecision, Plan, PlanChange, ReadyStep};
 #[derive(Clone)]
 pub(super) struct Store(PathBuf);
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Role {
     Human,
