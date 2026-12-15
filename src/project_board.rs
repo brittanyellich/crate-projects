@@ -130,13 +130,36 @@ pub(crate) async fn projects_icon() -> impl IntoResponse {
 }
 
 pub(crate) fn board_page(oauth: bool) -> impl IntoResponse {
+    board_page_for(oauth, false)
+}
+
+/// With `signed_in`, the page opens on a loading state rather than the
+/// signed-out landing page, so a returning member never sees it flash.
+pub(crate) fn board_page_for(oauth: bool, signed_in: bool) -> impl IntoResponse {
     let template = include_str!("../web/project-board.html");
     let content = if oauth {
         std::borrow::Cow::Owned(
             template
                 .replacen("data-auth=\"demo\"", "data-auth=\"oauth\"", 1)
                 .replacen("<form id=\"signin\">", "<form id=\"signin\" hidden>", 1)
-                .replacen("<section id=\"oauth\" hidden", "<section id=\"oauth\"", 1)
+                .replacen(
+                    "<section id=\"oauth\" hidden",
+                    if signed_in {
+                        "<section id=\"oauth\" hidden"
+                    } else {
+                        "<section id=\"oauth\""
+                    },
+                    1,
+                )
+                .replacen(
+                    "<div id=\"opening\" class=\"opening\" role=\"status\" hidden>",
+                    if signed_in {
+                        "<div id=\"opening\" class=\"opening\" role=\"status\">"
+                    } else {
+                        "<div id=\"opening\" class=\"opening\" role=\"status\" hidden>"
+                    },
+                    1,
+                )
                 .replacen(
                     "<meta name=\"referrer\" content=\"no-referrer\">",
                     "<meta name=\"referrer\" content=\"same-origin\">",

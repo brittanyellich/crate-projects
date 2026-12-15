@@ -738,7 +738,9 @@ async fn start_flow(
         },
     );
     let cookie = cookie(&binding, LOGIN_TTL.as_secs());
-    if browser_goal && !direct_weekly && !direct {
+    if browser_goal && !direct_weekly && !direct && broker.scope == projects::SCOPE {
+        goal_page::continue_to_projects_pds(&flow.authorize, cookie)
+    } else if browser_goal && !direct_weekly && !direct {
         goal_page::continue_to_pds(
             &flow.authorize,
             cookie,

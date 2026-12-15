@@ -825,6 +825,43 @@ async fn owner_can_remove_saved_policy_without_signing_out() {
     server.abort();
 }
 
+#[tokio::test]
+async fn signed_in_visits_open_on_the_loader_instead_of_the_landing_page() {
+    let fixture = Fixture::new();
+    let (base, server) = fixture.start().await;
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let page = |cookie: Option<String>| {
+        let mut request = http.get(format!("{base}/"));
+        if let Some(cookie) = cookie {
+            request = request.header(header::COOKIE, cookie);
+        }
+        async move { request.send().await.unwrap().text().await.unwrap() }
+    };
+    let signed_out = page(None).await;
+    assert!(signed_out.contains(r#"<section id="oauth" aria-label"#));
+    assert!(signed_out.contains(r#"<div id="opening" class="opening" role="status" hidden>"#));
+
+    let hand_off = http
+        .post(format!("{base}/auth/human"))
+        .header(header::ORIGIN, HOST)
+        .form(&[("account", DID)])
+        .send()
+        .await
+        .unwrap();
+    let hand_off_html = hand_off.text().await.unwrap();
+    assert!(hand_off_html.contains("Opening your board…"));
+    assert!(hand_off_html.contains("prefers-reduced-motion: no-preference"));
+
+    let owner = sign_in(&http, &base, &fixture.pds).await;
+    let signed_in = page(Some(owner)).await;
+    assert!(signed_in.contains(r#"<section id="oauth" hidden"#));
+    assert!(signed_in.contains(r#"<div id="opening" class="opening" role="status">"#));
+    server.abort();
+}
+
 fn saved_policies(fixture: &Fixture) -> usize {
     std::fs::read_dir(fixture.directory.path().join("policy"))
         .map(|entries| {

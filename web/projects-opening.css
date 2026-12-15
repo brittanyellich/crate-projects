@@ -1,0 +1,11 @@
+.opening { display: grid; justify-items: center; gap: 14px; padding: 18vh 24px; color: #39248a; text-align: center; }
+.opening p { margin: 0; font-size: 17px; font-weight: 600; }
+.opening svg { width: 56px; height: 56px; }
+.opening rect { fill: #5b4bc4; transform-box: fill-box; transform-origin: bottom; }
+.opening rect.track { fill: #e8e2fa; }
+@media (prefers-reduced-motion: no-preference) {
+  .opening rect.fill { animation: lane-fill 1.4s ease-in-out infinite; }
+  .opening rect.fill:nth-of-type(4) { animation-delay: .18s; }
+  .opening rect.fill:nth-of-type(6) { animation-delay: .36s; }
+}
+@keyframes lane-fill { 0% { transform: scaleY(.2); } 50% { transform: scaleY(1); } 100% { transform: scaleY(.2); } }

@@ -109,6 +109,22 @@ fn titled_page(status: StatusCode, title: &str, body: String) -> Response {
 }
 
 // End the same-origin form navigation before opening the pinned PDS.
+/// The Projects version of the hand-off page, using the board's opening loader.
+pub(super) fn continue_to_projects_pds(location: &str, cookie: String) -> Response {
+    let location = escape(location);
+    let body = format!(
+        r#"<meta http-equiv="refresh" content="0;url={location}"><style>main{{background:none}}{css}</style><div class="opening" role="status">{svg}<p>Opening your board…</p><small>Signing in with your AT Protocol account. If nothing happens, <a href="{location}" rel="noreferrer">continue to sign in</a>.</small></div>"#,
+        css = include_str!("../../web/projects-opening.css"),
+        svg = include_str!("../../web/projects-opening.svg"),
+    );
+    let mut response = titled_page(StatusCode::OK, "Opening your board", body);
+    response.headers_mut().insert(
+        header::SET_COOKIE,
+        header::HeaderValue::from_str(&cookie).expect("generated OAuth cookie"),
+    );
+    response
+}
+
 pub(super) fn continue_to_pds(location: &str, cookie: String, automatic: bool) -> Response {
     let location = escape(location);
     // A new document can navigate independently of the sign-in form's CSP.
