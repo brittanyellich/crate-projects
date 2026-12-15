@@ -2029,6 +2029,8 @@ pub(crate) async fn run() -> Result<(), String> {
             .with_projects_scope(space.agent_scope());
     if let Some(plc) = plc {
         upstream = upstream.with_projects_plc(plc, capability.as_deref())?;
+    } else {
+        upstream = upstream.with_public_members()?;
     }
     let browser_directory = env::var_os("PROJECTS_BROWSER_SESSION_DIR");
     let browser_worker = env::var("PROJECTS_BROWSER_WORKER").as_deref() == Ok("1");

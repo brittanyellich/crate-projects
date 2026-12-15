@@ -5,6 +5,7 @@ mod package_files;
 pub mod personal;
 pub mod planner;
 pub mod projects_invitation;
+pub mod net_guard;
 pub mod projects_members;
 pub mod realign;
 mod schema;

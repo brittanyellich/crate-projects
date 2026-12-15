@@ -98,6 +98,8 @@ pub(crate) struct PdsLogin<T = HttpsClient> {
     rhythms: bool,
     rhythm_agent: bool,
     browser_store: Option<Arc<BrowserStore>>,
+    /// Projects members may sign in from any public PDS named by their DID document.
+    open_members: bool,
 }
 
 pub(super) fn plc_did(did: &str) -> Result<Did, String> {
@@ -128,6 +130,14 @@ impl PdsLogin {
         let key = crate::backup_job::storage::private_file(Path::new(key_path))
             .map_err(|_| "could not open a private signing key owned by the process")?;
         Self::with_signing_key(issuer, did, pds, key)
+    }
+
+    /// Let Projects members sign in from their own PDS. The configured PDS
+    /// and PLC directory stay pinned; other hosts must be public HTTPS origins.
+    pub(super) fn with_public_members(mut self) -> Result<Self, String> {
+        self.transport = HttpsClient::pinned_with_public_members(&self.pds, &self.plc)?;
+        self.open_members = true;
+        Ok(self)
     }
 
     pub(super) fn with_projects_plc(
@@ -200,6 +210,7 @@ impl PdsLogin {
             rhythms: false,
             rhythm_agent: false,
             browser_store: None,
+            open_members: false,
             metadata: AtprotoClientMetadata {
                 client_id,
                 client_uri: Some(issuer.to_owned()),
@@ -645,11 +656,51 @@ pub(super) struct PdsTransaction<
 }
 
 impl<T: HttpClient + Clone + Send + Sync + 'static> PdsLogin<T> {
+    #[cfg(test)]
+    pub(super) fn open_members_for_test(mut self) -> Self {
+        self.open_members = true;
+        self
+    }
+
+    #[cfg(test)]
+    pub(super) fn accepts_member_pds(&self, endpoint: &str) -> bool {
+        self.member_origin(Some(endpoint.to_owned())).is_ok()
+    }
+
+    /// The PDS a member's DID document names, when this login accepts it.
+    fn member_origin(&self, endpoint: Option<String>) -> Result<Url, ()> {
+        let origin = endpoint.and_then(|uri| Url::parse(&uri).ok()).ok_or(())?;
+        if origin == self.pds {
+            return Ok(origin);
+        }
+        if self.open_members && crate_projects::net_guard::public_origin(origin.as_str()).is_ok() {
+            return Ok(origin);
+        }
+        Err(())
+    }
+
+    async fn resolved_member_origin(&self, did: &Did) -> Result<Url, ()> {
+        let resolver = CommonDidResolver::new(CommonDidResolverConfig {
+            plc_directory_url: self.plc.to_string(),
+            http_client: Arc::new(self.transport.clone()),
+        });
+        let doc = resolver.resolve(did).await.map_err(|_| ())?;
+        if doc.id != did.as_str() {
+            return Err(());
+        }
+        self.member_origin(doc.get_pds_endpoint())
+    }
+
     pub(super) async fn restore_projects(
         self,
         slot: super::projects_sessions::Slot,
         did: Did,
     ) -> Result<impl XrpcClient + Sync + use<T>, ()> {
+        let expected = if self.open_members {
+            Some(self.resolved_member_origin(&did).await?)
+        } else {
+            None
+        };
         let transport = RecoveryTransport {
             inner: self.transport,
             did: did.clone(),
@@ -678,9 +729,11 @@ impl<T: HttpClient + Clone + Send + Sync + 'static> PdsLogin<T> {
         })
         .map_err(|_| ())?;
         let session = client.restore(&did).await.map_err(|_| ())?;
-        if session.did().await.as_ref() != Some(&did)
-            || Url::parse(&session.base_uri()).ok().as_ref() != Some(&self.pds)
-        {
+        let base = Url::parse(&session.base_uri()).map_err(|_| ())?;
+        if session.did().await.as_ref() != Some(&did) {
+            return Err(());
+        }
+        if base != self.pds && Some(&base) != expected.as_ref() {
             return Err(());
         }
         Ok(session)
@@ -697,7 +750,7 @@ impl<T: HttpClient + Clone + Send + Sync + 'static> PdsLogin<T> {
     }
 
     async fn begin_session_with_store<S>(
-        self,
+        mut self,
         sessions: S,
         use_handle: bool,
     ) -> Result<PdsTransaction<T, S>, ()>
@@ -711,15 +764,11 @@ impl<T: HttpClient + Clone + Send + Sync + 'static> PdsLogin<T> {
             http_client: http.clone(),
         });
         let doc = resolver.resolve(&self.did).await.map_err(|_| ())?;
-        if doc.id != self.did.as_str()
-            || doc
-                .get_pds_endpoint()
-                .and_then(|uri| Url::parse(&uri).ok())
-                .as_ref()
-                != Some(&self.pds)
-        {
+        if doc.id != self.did.as_str() {
             return Err(());
         }
+        // A member on another PDS is checked against that PDS from here on.
+        self.pds = self.member_origin(doc.get_pds_endpoint())?;
         let mut handle = None;
         if use_handle {
             for alias in doc.also_known_as.iter().flatten() {
@@ -1232,6 +1281,9 @@ impl<T: HttpClient + Clone + Send + Sync + 'static> Upstream for PdsLogin<T> {
 impl<T: HttpClient + Sync> PdsLogin<T> {
     pub(super) async fn resolve_selected_account(&self, account: &str) -> Result<Did, ()> {
         if account.starts_with("did:") {
+            if self.open_members && crate_projects::projects_members::member_did(account) {
+                return Did::new(account.to_owned()).map_err(|_| ());
+            }
             return plc_did(account).map_err(|_| ());
         }
         let normalized = account.trim_start_matches('@').to_ascii_lowercase();
@@ -1446,6 +1498,7 @@ impl PdsLogin {
             rhythms: self.rhythms,
             rhythm_agent: self.rhythm_agent,
             browser_store: self.browser_store,
+            open_members: self.open_members,
         }
     }
 }
