@@ -7,10 +7,10 @@ use std::{
     process::{Child, Command, Stdio},
 };
 
+use crate_projects::shared::SharedRecord;
 use projects::ProjectsUpstream;
 use projects_sessions::{BrowserSessions, MAX_AGE};
 use projects_space::{COLLECTION, Profile, ProjectsSpace};
-use crate_projects::shared::SharedRecord;
 
 use crate::project_board::store::Role;
 
@@ -565,7 +565,15 @@ async fn finish_browser_sign_in(
     start: reqwest::Response,
     max_age: u64,
 ) -> String {
-    let response = finish_projects_consent(http, base, pds, start).await;
+    // Plain sign-in goes straight to the board; member management still
+    // asks for an explicit confirmation.
+    let response = if max_age == MAX_AGE {
+        let (response, _) = pds_callback(http, base, pds, start).await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        response
+    } else {
+        finish_projects_consent(http, base, pds, start).await
+    };
     let cookie = response
         .headers()
         .get_all(header::SET_COOKIE)
@@ -578,12 +586,12 @@ async fn finish_browser_sign_in(
     cookie.split(';').next().unwrap().into()
 }
 
-async fn finish_projects_consent(
+async fn pds_callback(
     http: &reqwest::Client,
     base: &str,
     pds: &SyntheticPds,
     start: reqwest::Response,
-) -> reqwest::Response {
+) -> (reqwest::Response, String) {
     assert_eq!(start.status(), StatusCode::OK);
     let binding = start.headers()[header::SET_COOKIE]
         .to_str()
@@ -603,6 +611,17 @@ async fn finish_projects_consent(
         .send()
         .await
         .unwrap();
+    (callback, binding.into())
+}
+
+async fn finish_projects_consent(
+    http: &reqwest::Client,
+    base: &str,
+    pds: &SyntheticPds,
+    start: reqwest::Response,
+) -> reqwest::Response {
+    let (callback, binding) = pds_callback(http, base, pds, start).await;
+    let binding = binding.as_str();
     assert_eq!(callback.status(), StatusCode::OK);
     let html = callback.text().await.unwrap();
     let csrf = html
