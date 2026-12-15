@@ -29,7 +29,7 @@ about federation across multiple PDS origins.
 tests/vlpds/run-cross-pds.sh /path/to/vlpds --no-default-features
 ```
 
-Runs two vlpds servers on one mock PLC directory: the Space owner on one
+Runs two vlpds servers (pinned to f6c464e, the version pds.crate.social reports at /xrpc/_health as of 2026-12-15) on one mock PLC directory: the Space owner on one
 (standing in for pds.crate.social), a member on the other. It checks that the
 member's PDS gets Space access from the owner's PDS, that the member's record
 lands in its own repo on its own PDS, that the owner reads it through signed

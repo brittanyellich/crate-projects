@@ -5,7 +5,7 @@ set -euo pipefail
 planner="$(cd "$(dirname "$0")/../.." && pwd)"
 vlpds="${1:?usage: run-cross-pds.sh /path/to/vlpds}"
 shift
-revision=ae0b5f8eb736527e7628c91aafc42fb75e7d7549
+revision=f6c464ee71d407a7df0bc64e29587ba89ed44539
 scratch="$(mktemp -d)"
 trap 'rm -rf -- "$scratch"' EXIT
 git -C "$vlpds" archive "$revision" | tar -x -C "$scratch"
