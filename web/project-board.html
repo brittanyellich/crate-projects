@@ -419,6 +419,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
     </div>
   </header>
   <p id="status" role="status"></p>
+  <p id="agents-notice" role="status" hidden>Agents can keep working while you’re away. Turn off in Permissions.</p>
   <section id="oauth" hidden aria-label="Welcome to Projects">
     <div class="welcome-bar">
       <div>
@@ -646,6 +647,13 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
         statusTimer = setTimeout(() => showStatus(''), 200);
       }, 3000);
     }
+  }
+
+  const params = new URLSearchParams(location.search);
+  if (params.get('agents') === 'on') {
+    element('agents-notice').hidden = false;
+    params.delete('agents');
+    history.replaceState(null, '', location.pathname + (params.size ? `?${params}` : ''));
   }
 
   const archiveSwitch = element('show-archived');
