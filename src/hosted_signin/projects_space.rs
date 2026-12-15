@@ -1248,6 +1248,8 @@ impl ProjectGrant {
             "members": list,
             "can_manage": member_records::may_assign(&self.space.space, &members, &self.actor, MemberRole::Human),
             "can_manage_admins": self.is_owner(),
+            "legacy_roster_pending": self.is_owner()
+                && members.values().any(|member| member.granted_by.is_none()),
         }))
     }
 
@@ -1302,6 +1304,57 @@ impl ProjectGrant {
             }
             Ok(json!({"did":did,"role":role_name(role),
                 "space_membership": if applied { "applied" } else { "pending_owner" }}))
+        })
+        .await
+        .map_err(|_| BoardError::Storage)?
+    }
+
+    /// Owner-only: copy the legacy roster into owner member records, so the
+    /// deployment roster secret can be removed later. Space membership on the
+    /// PDS is left as it is. Returns the DIDs written.
+    pub(super) async fn import_roster(&self) -> Result<Value, BoardError> {
+        if self.setup || !self.is_owner() {
+            return Err(BoardError::Forbidden);
+        }
+        tokio::time::timeout(Duration::from_secs(25), async {
+            let _transaction = self.space.transaction().lock().await;
+            let rows = self.checked_records().await?;
+            let owner = self.space.space.space_did.as_str();
+            let decided: std::collections::BTreeSet<&str> = rows
+                .iter()
+                .filter(|row| row.repo == owner && row.collection == MEMBER_COLLECTION)
+                .map(|row| row.rkey.as_str())
+                .collect();
+            let uri = self.space.space.to_string();
+            let at =
+                chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now()).to_rfc3339();
+            let mut imported = Vec::new();
+            for (did, profile) in &self.space.roster {
+                let role = match profile.role {
+                    Role::Human => "human",
+                    Role::Agent => "agent",
+                    Role::FutureAgent => continue,
+                };
+                if did == owner
+                    || decided.contains(did.as_str())
+                    || !member_records::member_did(did)
+                {
+                    continue;
+                }
+                if imported.len() >= MAX_MEMBERS {
+                    return Err(BoardError::Conflict);
+                }
+                self.create_record(
+                    &uri,
+                    MEMBER_COLLECTION,
+                    did,
+                    json!({"$type":MEMBER_COLLECTION,"member":did,"role":role,
+                        "label":profile.label,"createdAt":at}),
+                )
+                .await?;
+                imported.push(did.clone());
+            }
+            Ok(json!({"imported": imported}))
         })
         .await
         .map_err(|_| BoardError::Storage)?
@@ -1765,6 +1818,85 @@ mod tests {
                 "com.atproto.memberspace.putMembers",
                 "com.atproto.memberspace.removeMembers"
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn owner_imports_the_legacy_roster_into_member_records() {
+        use crate_projects::shared::SharedRecord;
+        let human = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb";
+        let agent = "did:plc:cccccccccccccccccccccccc";
+        let mut roster = profile(Role::Human);
+        roster.insert(
+            human.into(),
+            Profile {
+                label: "Pieter".into(),
+                role: Role::Human,
+            },
+        );
+        roster.insert(
+            agent.into(),
+            Profile {
+                label: "Agent".into(),
+                role: Role::Agent,
+            },
+        );
+        let space =
+            ProjectsSpace::new(authority(), "projects", "https://pds.example", roster).unwrap();
+        let uri = space.space.to_string();
+        *space.fixture_records.lock().unwrap() = Some(vec![SharedRecord {
+            repo: authority().into(),
+            collection: COLLECTION.into(),
+            rkey: "catalog".into(),
+            verified_cid: None,
+            value: catalog_record(authority(), "Test board", None),
+        }]);
+        let owner_policy = policy(json!({"space":uri,
+            "policy":{"$type":"com.atproto.memberspace.policy","publicRead":false,"publicWrite":false,
+            "publishPolicy":false,"publishMembers":false}}));
+        let call: Call = Arc::new(move |nsid, method, body| match nsid {
+            "com.atproto.space.getDelegationToken" => {
+                Box::pin(async { Ok(json!({"token":"fixture"})) })
+            }
+            _ => owner_policy(nsid, method, body),
+        });
+        let owner = space
+            .bind_call(authority().into(), false, call.clone())
+            .unwrap();
+        owner.activate_owner().await.unwrap();
+        assert_eq!(
+            owner.list_members().await.unwrap()["legacy_roster_pending"],
+            true
+        );
+        let human_grant = space.grant(human.into(), Role::Human, false, call.clone());
+        assert_eq!(
+            human_grant.import_roster().await,
+            Err(BoardError::Forbidden)
+        );
+        let imported = owner.import_roster().await.unwrap();
+        assert_eq!(
+            imported["imported"].as_array().unwrap().len(),
+            2,
+            "{imported}"
+        );
+        let listed = owner.list_members().await.unwrap();
+        assert_eq!(listed["legacy_roster_pending"], false, "{listed}");
+        assert_eq!(owner.import_roster().await.unwrap()["imported"], json!([]));
+        let records = space.fixture_records.lock().unwrap().clone().unwrap();
+        let members: BTreeMap<_, _> = crate_projects::projects_members::effective_members(
+            &space.space,
+            &records,
+            &BTreeMap::new(),
+        )
+        .into_iter()
+        .map(|(did, member)| (did, member.role))
+        .collect();
+        assert_eq!(
+            members,
+            BTreeMap::from([
+                (human.to_owned(), MemberRole::Human),
+                (agent.to_owned(), MemberRole::Agent),
+            ])
         );
     }
 

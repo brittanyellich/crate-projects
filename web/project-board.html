@@ -625,6 +625,25 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
       add(panel, 'small', error.message);
       return;
     }
+    if (body.legacy_roster_pending) {
+      const banner = add(panel, 'div');
+      banner.setAttribute('role', 'status');
+      add(banner, 'p', 'Some members still come from the deployment roster. Import them as member records so the roster setting can be removed.');
+      const importButton = add(banner, 'button', 'Import roster');
+      importButton.type = 'button';
+      importButton.onclick = async () => {
+        importButton.disabled = true;
+        const response = await fetch('/members/import-roster', {method: 'POST'});
+        const result = await response.json();
+        if (!response.ok) {
+          importButton.disabled = false;
+          add(banner, 'small', result.error || 'Could not import the roster.');
+          return;
+        }
+        panel.remove();
+        renderMembers(parent);
+      };
+    }
     const list = add(panel, 'ul');
     list.className = 'agent-roster';
     for (const member of body.members) {

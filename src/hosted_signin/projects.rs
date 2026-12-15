@@ -1741,6 +1741,35 @@ async fn put_member(
     web_result(result).into_response()
 }
 
+/// `PROJECTS_ROSTER` is a migration fallback. Without it, only the owner is
+/// configured and members come from member records.
+fn roster_setting(
+    operator: &str,
+    value: Option<&str>,
+) -> Result<BTreeMap<String, Profile>, String> {
+    match value {
+        Some(value) => serde_json::from_str(value).map_err(|_| "invalid PROJECTS_ROSTER".into()),
+        None => Ok(BTreeMap::from([(
+            operator.to_owned(),
+            Profile {
+                label: "Owner".into(),
+                role: crate::project_board::store::Role::Human,
+            },
+        )])),
+    }
+}
+
+async fn import_roster(State(broker): State<Arc<Broker>>, headers: HeaderMap) -> Response {
+    if !same_origin(&broker, &headers) {
+        return error(StatusCode::FORBIDDEN, "origin_mismatch");
+    }
+    let result = match session(&broker, &headers).await {
+        Ok(grant) => grant.import_roster().await,
+        Err(error) => Err(error),
+    };
+    web_result(result).into_response()
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RemoveMember {
@@ -1833,6 +1862,7 @@ pub(super) fn browser_router(broker: Arc<Broker>) -> Router {
         .route("/boards/{board}/invitations", post(issue_invitation))
         .route("/members", get(list_members).post(put_member))
         .route("/members/remove", post(remove_member))
+        .route("/members/import-roster", post(import_roster))
         .layer(DefaultBodyLimit::max(64 * 1024))
         .with_state(broker)
 }
@@ -2004,8 +2034,7 @@ pub(crate) async fn run() -> Result<(), String> {
     let operator = setting("PROJECTS_AUTHORITY_DID")?;
     let pds = setting("PROJECTS_PDS")?;
     let key = setting("PROJECTS_SPACE_KEY")?;
-    let roster: BTreeMap<String, Profile> = serde_json::from_str(&setting("PROJECTS_ROSTER")?)
-        .map_err(|_| "invalid PROJECTS_ROSTER")?;
+    let roster = roster_setting(&operator, env::var("PROJECTS_ROSTER").ok().as_deref())?;
     let plc = env::var("PROJECTS_REHEARSAL_PLC")
         .ok()
         .map(|directory| rehearsal_plc(&resource, &pds, &directory))
@@ -2139,6 +2168,15 @@ pub(crate) async fn run() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_roster_setting_configures_only_the_owner() {
+        let owner = "did:plc:abcdefghijklmnopqrstuvwx";
+        let roster = roster_setting(owner, None).unwrap();
+        assert_eq!(roster.keys().collect::<Vec<_>>(), [owner]);
+        assert!(ProjectsSpace::new(owner, "projects", "https://pds.example", roster).is_ok());
+        assert!(roster_setting(owner, Some("not json")).is_err());
+    }
 
     #[test]
     fn rehearsal_plc_is_limited_to_preview_pds_and_worker() {

@@ -43,11 +43,23 @@ crate-projects project-board catalog /path/to/private-snapshot.json "$AUTHORITY_
 
 The output is the `record` value for `com.atproto.space.createRecord`; set `space` to the exact URI, `repo` to the authority DID, `collection` to `social.crate.projects.event`, and `rkey` to `catalog`. Keep the snapshot and catalog output private. Never replace a catalog after events have been written. The deployed app carries no board snapshots, accounts or event data.
 
+## Moving off the roster setting
+
+Membership now comes from `social.crate.projects.member` records in the Space; the Space owner (from the Space URI) decides. `PROJECTS_ROSTER` and `PROJECTS_AUTHORITY_DID` are read only as a fallback for DIDs without a record. To retire them:
+
+1. Deploy a release that includes member records and **Import roster**.
+2. As the Space owner, open the board, then **Members**. If any member is marked "from deployment roster", choose **Import roster**. Owner records are written for each human and agent; `future_agent` entries are skipped. Space membership on the PDS is not changed.
+3. Check that no member is still marked "from deployment roster", and that each agent can still reach the board.
+4. Delete the `PROJECTS_ROSTER` Worker secret (`npx wrangler secret delete PROJECTS_ROSTER` from a stage) and redeploy. Without it, only the owner is configured and everyone else comes from records, so members stay the same.
+5. `PROJECTS_AUTHORITY_DID` still selects which Space the deployment opens by default. Keep it until the Space can be selected without it. Its removal is tracked separately and the code still requires it.
+
+To undo step 4, put the secret back; records always win over the fallback, so this only restores entries without records.
+
 ## Ship the container
 
 After merging the reviewed release to `main`, run **Deploy Projects** from GitHub Actions on `main`. The workflow reuses the `planner-production` GitHub environment for the `CLOUDFLARE_ACCOUNT_ID` variable and `CLOUDFLARE_API_TOKEN` secret. The token must cover the existing Projects Worker, container, and route in that account. Projects stages its own Wrangler configuration and deploys only `crate-projects`. The workflow builds and smoke-tests the selected revision before deploying, then checks the public host. Keep the runtime signing JWK, authority DID and roster in the existing Worker configuration.
 
-Use an authenticated Cloudflare account with existing container access and the reviewed Wrangler version used by Planner. Stage the reviewed commit with `deploy/projects/stage.sh <sha>`. Supply a new, app-specific P-256 signing JWK secret with a `kid`, plus `PROJECTS_AUTHORITY_DID` and `PROJECTS_ROSTER`, using a private Wrangler secrets file outside the stage. The entry point writes its signing key with owner-only permissions in the container. Keep the dedicated custom domain untouched if Cloudflare reports a conflicting origin until that conflict is resolved.
+Use an authenticated Cloudflare account with existing container access and the reviewed Wrangler version used by Planner. Stage the reviewed commit with `deploy/projects/stage.sh <sha>`. Supply a new, app-specific P-256 signing JWK secret with a `kid`, plus `PROJECTS_AUTHORITY_DID` and (until migrated, see above) `PROJECTS_ROSTER`, using a private Wrangler secrets file outside the stage. The entry point writes its signing key with owner-only permissions in the container. Keep the dedicated custom domain untouched if Cloudflare reports a conflicting origin until that conflict is resolved.
 
 Run `deploy/projects/smoke.sh` for the public acceptance checks. For the private receipt, start a fresh Claude connection from the published URL, authorize the exact Projects Space as the agent, create a linked decision, answer it in the browser as its human addressee, and read it back. Restart the container and reauthorize, then check identical durable state and retry behavior. Revoke the agent independently and check browser access. Capture the release SHA, client version, route/metadata status codes and result of each step. Exclude private records, tokens, live DIDs, and grant material.
 
