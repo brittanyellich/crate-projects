@@ -124,6 +124,31 @@ test('container installs internal storage for any configured grant key', async (
   }
 });
 
+test('a new image stops the old process before starting, instead of draining', async () => {
+  const calls = [];
+  let running = true;
+  const ctx = {
+    storage: { get: async () => 'old-image', put: async (key, value) => calls.push(['put', key, value]) },
+    container: {
+      get running() { return running; },
+      images: { base: 'new-image' },
+      monitor: () => new Promise(resolve => { ctx.exit = resolve; }),
+      destroy: async () => { calls.push('destroy'); running = false; ctx.exit(); },
+      interceptOutboundHttp: async () => {},
+      start: () => { assert.equal(running, false, 'old process must exit first'); calls.push('start'); running = true; },
+      setInactivityTimeout: async () => {},
+      getTcpPort: () => ({ fetch: async () => new Response(null, { status: 204 }) }),
+    },
+    blockConcurrencyWhile: async callback => callback(),
+  };
+  const env = {
+    PROJECTS_SIGNING_JWK: 'jwk', PROJECTS_AUTHORITY_DID: 'did:plc:a', PROJECTS_ROSTER: 'r',
+    PROJECTS_PDS: 'https://pds.example', PROJECTS_SPACE_KEY: 'projects', PROJECTS_BIND: '0.0.0.0:8084',
+  };
+  await new ProjectsContainer(ctx, env).ready();
+  assert.deepEqual(calls, ['destroy', 'start', ['put', 'active-image', 'new-image']]);
+});
+
 test('a rehearsal origin accepts its own routes and rejects the production host', async () => {
   const rehearsalOrigin = 'https://projects-rehearsal.example';
   const env = {
