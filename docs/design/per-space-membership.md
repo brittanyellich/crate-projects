@@ -1,6 +1,6 @@
 # Design: per-Space owners, roles and members on any PDS
 
-Status: draft for review. Nothing in this document is implemented yet.
+Status: accepted (decisions on #10 answered). Implementation follows in PRs 1–5.
 
 ## Goals
 
@@ -66,7 +66,7 @@ The roster for a Space is computed from its records on every read:
    - Admin chains resolve to depth 1: admins cannot create other admins, only the owner can.
 3. Migration fallback: only for the Space whose authority equals `PROJECTS_AUTHORITY_DID`, entries in `PROJECTS_ROSTER` fill in DIDs that have no `member` record yet. Records win when both exist.
 
-There is a cap of 64 members per Space. The current cap is 16, set by the roster limit and board size.
+There is a cap of 64 members per Space (raised from 16).
 
 ## Permission rules
 
@@ -79,7 +79,7 @@ There is a cap of 64 members per Space. The current cap is 16, set by the roster
 | Answer asks, assign items | yes | yes | yes | no |
 | Add, claim and update items; progress and timeline; ask | yes | yes | yes | as today |
 
-- Space membership (`put_space_member`) is still a PDS write by the owner. Admins can create role records, but membership on the PDS needs the owner's member-management grant. When an admin invites someone, the invite is queued until the owner's next session, or applied right away if the owner's saved policy grant allows member management. Open question: is that acceptable, or should admins be dropped from v1?
+- Space membership (`put_space_member`) is still a PDS write by the owner. Admins (included in v1) can create role records; the PDS membership write is applied right away if the owner's saved policy grant allows member management, otherwise it is queued until the owner's next session.
 - Removing a member does three things: deletes the `member` record, calls `removeSpaceMember`, and appends a board event that removes them from boards.
 
 ## Members on any PDS
@@ -132,9 +132,10 @@ Session persistence relates to this work but ships separately. Findings so far:
 4. Session persistence fixes, with a test that simulates a restart.
 5. Migration UI, docs, and the secret-removal steps.
 
-## Decisions needed
+## Decisions (answered on #10)
 
-- Keep `admin` in v1, or limit it to owner-only management?
-- Acceptable member cap: is 64 enough?
-- Allow `did:web` members, or keep `did:plc` only?
-- Who runs the two-PDS rehearsal, and against which second PDS?
+- `admin` is in v1, with the rules above.
+- Member cap: 64 per Space.
+- Both `did:plc` and `did:web` members are allowed. `did:web` is resolved with the same guarded client: HTTPS only, no private/loopback/link-local addresses (checked before and after DNS), size and time limits, and no redirects.
+- Every member's PDS is assumed to support Spaces; the invite-time probe becomes a soft warning, not a block.
+- A local two-server test (vlpds next to a pds.crate.social-like server) confirms cross-PDS membership. If it shows pds.crate.social needs a change, that is flagged separately; no change to it is made from this repo.
