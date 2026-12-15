@@ -609,8 +609,12 @@ async fn start_authorization(broker: &Broker, request: Authorize) -> Response {
 
 /// Starts a browser flow that the person is already in the middle of, so it
 /// goes straight to the PDS without the "Continue" page.
-async fn start_authorization_direct(broker: &Broker, request: Authorize) -> Response {
-    start_flow(broker, request, None, None, true).await
+async fn start_authorization_direct(
+    broker: &Broker,
+    request: Authorize,
+    member_space: Option<Arc<projects_space::ProjectsSpace>>,
+) -> Response {
+    start_flow(broker, request, None, member_space, true).await
 }
 
 async fn start_authorization_with_space(
