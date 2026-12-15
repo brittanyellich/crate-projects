@@ -42,11 +42,13 @@ jobs:
           npx --yes wrangler@4.169.0 deploy --keep-vars
       - name: Verify public Projects routes
         run: |
-          for delay in 5 10; do
+          # The container can cold-start for a while after a deploy, so keep
+          # retrying for about two minutes before reporting a failure.
+          for attempt in $(seq 1 12); do
             if sh deploy/projects/smoke.sh; then
               exit 0
             fi
-            printf 'Public Projects smoke check failed. Retrying in %s seconds.\n' "$delay"
-            sleep "$delay"
+            printf 'Public Projects smoke check failed (attempt %s of 12). Retrying in 10 seconds.\n' "$attempt"
+            sleep 10
           done
           sh -x deploy/projects/smoke.sh
