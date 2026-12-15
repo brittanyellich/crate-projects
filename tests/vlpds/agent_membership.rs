@@ -145,6 +145,7 @@ async fn planner_real_vlpds_agent_membership() {
             .timeout(Duration::from_secs(5))
             .build()
             .unwrap(),
+        projects_snapshot_http: None,
         plc_directory: Url::parse(&plc.url).unwrap(),
         origins: BTreeSet::from([origin.clone()]),
         authority_origin: origin,
