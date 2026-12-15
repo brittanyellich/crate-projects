@@ -8,7 +8,12 @@
       "key": "tid",
       "record": {
         "type": "object",
-        "required": ["board", "recipient", "role", "createdAt"],
+        "required": [
+          "board",
+          "recipient",
+          "role",
+          "createdAt"
+        ],
         "properties": {
           "board": {
             "type": "string",
@@ -21,11 +26,20 @@
           },
           "role": {
             "type": "string",
-            "enum": ["agent"]
+            "enum": [
+              "agent",
+              "human",
+              "admin"
+            ]
           },
           "createdAt": {
             "type": "string",
             "format": "datetime"
+          },
+          "label": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120
           }
         }
       }
