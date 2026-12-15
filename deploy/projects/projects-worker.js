@@ -4,7 +4,6 @@ const productionOrigin = "https://project.crate.social";
 const port = 8084;
 const idle = 10 * 60 * 1000;
 const imageKey = "active-image";
-const drainIdleMs = 1_000;
 const browserFormPaths = new Set(["/auth/human", "/auth/setup", "/auth/bootstrap"]);
 const paths = new Set([
   "/", "/healthz", "/mcp", "/projects-agent-prompt.txt", "/projects-icon.png", "/auth/human", "/auth/agent", "/auth/signout", "/auth/setup", "/auth/bootstrap",
@@ -112,10 +111,14 @@ export class ProjectsContainer extends DurableObject {
     const image = container.images.base;
     const lastImage = await this.ctx.storage.get(imageKey);
     if (container.running && lastImage !== image) {
-      // Stop accepting new requests while Cloudflare idles out the old
-      // process. Do not start another writer while it is still running.
-      await container.setInactivityTimeout(drainIdleMs);
-      throw new Error("Previous Projects image is draining");
+      // Stop the old image's process now rather than waiting for Cloudflare to
+      // idle it out, which took minutes and served 503s meanwhile. Sessions and
+      // policy grants are in Durable Object storage, so nothing durable is lost,
+      // and a new writer still only starts once the old one has exited.
+      const exited = container.monitor().catch(() => {});
+      await container.destroy();
+      await exited;
+      if (container.running) throw new Error("Previous Projects image is still stopping");
     }
     if (!container.running) {
       const keys = [
