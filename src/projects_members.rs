@@ -153,8 +153,10 @@ pub fn effective_members(
         .collect();
     by_admin.sort_by(|a, b| (&a.repo, &a.rkey).cmp(&(&b.repo, &b.rkey)));
     for record in by_admin {
-        if let Some(value) = usable(&record)
-            && matches!(value.role, MemberRole::Human | MemberRole::Agent)
+        let Some(value) = usable(&record) else {
+            continue;
+        };
+        if matches!(value.role, MemberRole::Human | MemberRole::Agent)
             && !members.contains_key(&value.member)
             && !removed.contains(&value.member)
         {
