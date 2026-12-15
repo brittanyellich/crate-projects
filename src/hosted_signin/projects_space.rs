@@ -100,7 +100,7 @@ impl ProjectsSpace {
         plc: Option<Url>,
         capability: Option<&str>,
     ) -> Result<Arc<Self>, String> {
-        let mut sync = SharedSync::new(pds, pds, &[])?;
+        let mut sync = SharedSync::new(pds, pds, &[])?.with_open_members()?;
         if let Some(directory) = &plc {
             sync = sync.with_plc_directory(directory.as_str())?;
         }
@@ -290,7 +290,7 @@ impl ProjectsSpace {
             grant.role = role;
             return Ok(grant);
         }
-        if !allow_invitee || pds::plc_did(&grant.actor).is_err() {
+        if !allow_invitee || !member_records::member_did(&grant.actor) {
             return Err(());
         }
         grant.check_invitee_login().await.map_err(|_| ())?;
@@ -359,7 +359,7 @@ impl ProjectsSpace {
                 event.change.agent_to_add().map(str::to_owned)
             });
         for did in owner_additions {
-            if pds::plc_did(&did).is_err() {
+            if !member_records::member_did(&did) {
                 continue;
             }
             members.entry(did.clone()).or_insert_with(|| Member {
@@ -914,7 +914,7 @@ impl ProjectGrant {
             || !self.manage_members
             || !key_is_safe(board)
             || recipient == self.actor
-            || pds::plc_did(recipient).is_err()
+            || !member_records::member_did(recipient)
             || self
                 .space
                 .roster

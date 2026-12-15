@@ -29,11 +29,11 @@ use atrium_xrpc::{
     HttpClient, XrpcClient,
     http::{Request, Response},
 };
-use serde_json::Value;
 use crate_projects::{
     TemplatePackage,
     personal::{BatchWrite, PersonalSpace, RecordWrite, WriteAction},
 };
+use serde_json::Value;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::TcpListener,
@@ -63,12 +63,34 @@ type HttpError = Box<dyn Error + Send + Sync>;
 pub(crate) struct HttpsClient {
     http: reqwest::Client,
     allowed: Option<[url::Origin; 2]>,
+    /// With `allowed`, also permit any public HTTPS origin (member PDSes and
+    /// `did:web` hosts), reached through a resolver that refuses non-public IPs.
+    public_members: bool,
     projects_ingress: Option<reqwest::header::HeaderValue>,
 }
 
 impl HttpsClient {
     pub(crate) fn pinned(pds: &Url, plc: &Url) -> Result<Self, String> {
         Self::new(Some([pds.origin(), plc.origin()]), false)
+    }
+
+    pub(crate) fn pinned_with_public_members(pds: &Url, plc: &Url) -> Result<Self, String> {
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(20))
+            .no_proxy()
+            .https_only(true)
+            .dns_resolver(std::sync::Arc::new(
+                crate_projects::net_guard::PublicResolver,
+            ))
+            .build()
+            .map_err(|_| "could not initialize HTTPS transport")?;
+        Ok(Self {
+            http,
+            allowed: Some([pds.origin(), plc.origin()]),
+            public_members: true,
+            projects_ingress: None,
+        })
     }
 
     pub(crate) fn with_projects_ingress(mut self, capability: &str) -> Result<Self, String> {
@@ -101,6 +123,7 @@ impl HttpsClient {
         Ok(Self {
             http,
             allowed,
+            public_members: false,
             projects_ingress: None,
         })
     }
@@ -150,7 +173,13 @@ impl HttpClient for HttpsClient {
                 && request.method() == reqwest::Method::GET
                 && url.path().starts_with("/did:plc:")
                 && url.query().is_none();
-            if &origin != pds && !is_did_resolution {
+            let public_member = self.public_members
+                && crate_projects::net_guard::public_origin(&format!(
+                    "{}/",
+                    origin.ascii_serialization()
+                ))
+                .is_ok();
+            if &origin != pds && !is_did_resolution && !public_member {
                 return Err("OAuth endpoint is outside the pinned origins".into());
             }
         }

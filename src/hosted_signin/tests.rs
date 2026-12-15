@@ -712,6 +712,27 @@ fn fixture_key() -> tempfile::NamedTempFile {
     key
 }
 
+#[test]
+fn projects_members_may_use_only_public_https_pdses() {
+    let key = fixture_key();
+    let pinned = pds::PdsLogin::new(ISSUER, DID, PDS, key.path().to_str().unwrap())
+        .unwrap()
+        .with_transport(SyntheticPds::default());
+    assert!(pinned.accepts_member_pds(&format!("{PDS}/")));
+    assert!(!pinned.accepts_member_pds("https://other-pds.example.com/"));
+    let open = pinned.open_members_for_test();
+    assert!(open.accepts_member_pds("https://other-pds.example.com/"));
+    for bad in [
+        "http://other-pds.example.com/",
+        "https://127.0.0.1/",
+        "https://10.0.0.8/",
+        "https://pds.internal/",
+        "https://other-pds.example.com/xrpc",
+    ] {
+        assert!(!open.accepts_member_pds(bad), "{bad}");
+    }
+}
+
 #[tokio::test]
 async fn projects_pds_prefills_only_a_handle_that_resolves_to_the_selected_did() {
     let key = fixture_key();

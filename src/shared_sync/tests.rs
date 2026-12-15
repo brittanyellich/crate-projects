@@ -328,6 +328,7 @@ async fn second_member_write_is_verified_and_removal_revokes_fresh_access() {
         tokio::spawn(async move { axum::serve(writer_listener, writer_router).await.unwrap() });
     let mut sync = SharedSync {
         projects_snapshot_http: None,
+        open_members: None,
         http: reqwest::Client::builder().no_proxy().build().unwrap(),
         origins: BTreeSet::from([origin.clone()]),
         plc_directory: origin.join("./plc/").unwrap(),

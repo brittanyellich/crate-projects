@@ -152,6 +152,25 @@ test('the Worker forwards the browser OAuth client metadata route', async () => 
   assert.deepEqual(requests, [path]);
 });
 
+test('the Worker forwards member management routes', async () => {
+  const requests = [];
+  const env = {
+    PROJECTS: { getByName: () => ({
+      fetch: async request => {
+        requests.push(new URL(request.url).pathname);
+        return Response.json({ members: [] });
+      },
+    }) },
+  };
+  for (const path of ['/members', '/members/remove']) {
+    const response = await worker.fetch(new Request(`https://${name}${path}`), env);
+    assert.equal(response.status, 200);
+  }
+  const outside = await worker.fetch(new Request(`https://${name}/members/other`), env);
+  assert.equal(outside.status, 404);
+  assert.deepEqual(requests, ['/members', '/members/remove']);
+});
+
 test('workspace policy grants survive reconstruction and removal is scoped', async () => {
   const ctx = context();
   let object = new ProjectsContainer(ctx, {});

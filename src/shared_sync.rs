@@ -29,6 +29,9 @@ pub struct SharedSync {
     http: reqwest::Client,
     projects_snapshot_http: Option<reqwest::Client>,
     origins: BTreeSet<Url>,
+    /// When set, member PDSes and `did:web` documents outside `origins` are
+    /// reached through this public-only client.
+    open_members: Option<reqwest::Client>,
     authority_origin: Url,
     plc_directory: Url,
 }
@@ -59,6 +62,7 @@ impl SharedSync {
                 .map_err(|_| "could not initialize shared Spaces transport")?,
             projects_snapshot_http: None,
             origins,
+            open_members: None,
             authority_origin,
             plc_directory: Url::parse("https://plc.directory/").expect("valid PLC directory"),
         })
@@ -67,6 +71,15 @@ impl SharedSync {
     /// Pin DID lookups to a separately provisioned read-only HTTPS directory.
     pub fn with_plc_directory(mut self, directory: &str) -> Result<Self, String> {
         self.plc_directory = https_origin(directory)?;
+        Ok(self)
+    }
+
+    /// Allow members whose PDS is any public HTTPS origin, and `did:web`
+    /// members. The Space authority stays pinned to `authority_origin`.
+    pub fn with_open_members(mut self) -> Result<Self, String> {
+        self.open_members = Some(crate::net_guard::public_space_client(Duration::from_secs(
+            20,
+        ))?);
         Ok(self)
     }
 
@@ -102,6 +115,22 @@ impl SharedSync {
 
     async fn document(&self, did: &str) -> Result<Document, String> {
         check_did(did)?;
+        if let (Some(http), Some(host)) = (&self.open_members, did.strip_prefix("did:web:")) {
+            if !crate::projects_members::member_did(did) {
+                return Err("unsupported did:web identity".into());
+            }
+            let origin = crate::net_guard::public_origin(&format!("https://{host}/"))?;
+            let response = http
+                .get(origin.join("/.well-known/did.json").expect("bare origin"))
+                .send()
+                .await
+                .map_err(|_| "could not resolve shared Spaces identity")?;
+            let doc: Document = bounded_json(response).await?;
+            if doc.id != did {
+                return Err("DID document does not match its requested identity".into());
+            }
+            return Ok(doc);
+        }
         // Limit M5 resolution to PLC. The operator supplies the only allowed
         // PDS origins, and a DID document must agree before it receives a grant.
         if !did.strip_prefix("did:plc:").is_some_and(|id| {
@@ -136,7 +165,10 @@ impl SharedSync {
             .ok_or("DID document does not name its PDS")?;
         let origin =
             Url::parse(endpoint).map_err(|_| "DID document contains an invalid PDS URL")?;
-        if !self.origins.contains(&origin) {
+        if !self.origins.contains(&origin)
+            && (self.open_members.is_none()
+                || crate::net_guard::public_origin(origin.as_str()).is_err())
+        {
             return Err("resolved writer or authority PDS is outside the approved origins".into());
         }
         Ok(origin)
@@ -304,7 +336,8 @@ impl SharedSync {
     }
 
     pub async fn check_projects_account(&self, did: &str) -> Result<(), String> {
-        if self.host(did).await? != self.authority_origin {
+        let host = self.host(did).await?;
+        if self.open_members.is_none() && host != self.authority_origin {
             return Err("Projects invitee is outside the configured PDS".into());
         }
         Ok(())
@@ -353,7 +386,14 @@ impl SharedSync {
     ) -> Result<(), String> {
         for repo in writers {
             let host = self.host(&repo).await?;
-            let http = self.projects_snapshot_http.as_ref().unwrap_or(&self.http);
+            // The preview ingress capability is only for the authority host.
+            let http = if host == self.authority_origin {
+                self.projects_snapshot_http.as_ref().unwrap_or(&self.http)
+            } else if self.origins.contains(&host) {
+                &self.http
+            } else {
+                self.open_members.as_ref().ok_or("unapproved writer host")?
+            };
             let mut access =
                 SpaceAccess::credential(http, host.as_str(), grant).with_kem_keys(self);
             access.limits.timeout = Duration::from_secs(20);
