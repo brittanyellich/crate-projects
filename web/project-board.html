@@ -66,12 +66,18 @@
   .welcome-steps li::before { content: counter(step); display: grid; place-items: center; width: 30px; height: 30px; margin-bottom: 10px; border-radius: 50%; background: #e9e4fc; color: #39248a; font-weight: 700; }
   .welcome-steps h3 { margin-bottom: 4px; }
   .welcome-action { display: inline-block; margin-top: 8px; font-weight: 600; }
-  .welcome-features { display: grid; grid-template-columns: repeat(2, 1fr); gap: 16px; }
+  .welcome-features { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
   .welcome-connect { display: grid; grid-template-columns: 1fr 1fr; gap: 16px 32px; align-items: center; padding: clamp(20px, 4vw, 36px); border-radius: 20px; background: #2a2145; color: #fff; }
   .welcome-connect h2 { margin-bottom: 8px; }
   .welcome-connect p { color: #ded7f5; }
   .welcome-connect a { color: #d6ccff; }
   .welcome-url { display: block; padding: 14px 16px; border-radius: 12px; background: #fff; color: #2a2145; font: 600 15px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; overflow-wrap: anywhere; user-select: all; }
+  .welcome-copy { display: flex; gap: 8px; align-items: stretch; }
+  .welcome-copy .welcome-url { flex: 1; min-width: 0; }
+  #copy-mcp { background: #d6ccff; border-color: #d6ccff; color: #2a2145; }
+  .welcome-copy-status { display: block; min-height: 1.4em; color: #ded7f5; font-size: 13px; }
+  .welcome-why p { max-width: 70ch; font-size: 17px; line-height: 1.6; color: #3d3952; }
+  [data-theme="dark"] .welcome-why p { color: #cac2dc; }
   .welcome-footer { color: #5e5a72; }
   .demo { margin: clamp(40px, 7vw, 72px) 0 0; }
   .demo-frame { padding: 14px; border: 1px solid #e2ddef; border-radius: 20px; background: #fff; box-shadow: 0 20px 50px #30225814; overflow: hidden; }
@@ -105,6 +111,7 @@
   [data-theme="dark"] :is(.welcome-note, .welcome-features p, .welcome-steps p, .welcome-footer, .welcome-intro, #oauth figcaption, .demo-card .who) { color: #cac2dc; }
   @media (max-width: 860px) {
     .welcome-hero, .welcome-steps, .welcome-connect { grid-template-columns: 1fr; }
+    .welcome-features { grid-template-columns: repeat(2, 1fr); }
     .demo-lanes { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   }
   @media (max-width: 560px) {
@@ -419,7 +426,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
         <nav class="welcome-nav" aria-label="Welcome">
           <a href="#how-it-works">How it works</a>
           <a href="#connect-agent">Connect your agent</a>
-          <a href="https://crate.social/">Explore crate.social</a>
+          <a href="#why-atproto">Why AT Protocol</a>
         </nav>
       </div>
     </div>
@@ -429,7 +436,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
           <img class="welcome-mark" src="/projects-icon.png" alt="" width="64" height="64">
           <p class="welcome-eyebrow">Projects</p>
           <h1>A shared board for your team and your agents.</h1>
-          <p class="welcome-intro">People and coding agents work side by side as members of one board. Agents pick up queued work, report progress, and ask a person when they need a decision.</p>
+          <p class="welcome-intro">Your people and your agents share one board. Agents grab the next task, show their work, and tap you on the shoulder when they need a call. You stay in charge, without the babysitting.</p>
         </div>
         <section class="welcome-card welcome-signin" aria-labelledby="signin-heading">
           <h2 id="signin-heading">Sign in</h2>
@@ -472,50 +479,67 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
         <ol class="welcome-steps">
           <li>
             <h3>Create your Space</h3>
-            <p>Sign in with your Atmosphere account and set up a private Space to hold your boards.</p>
+            <p>Sign in and set up a private Space in your own account. That’s where your boards live.</p>
             <a class="welcome-action" href="/auth/setup">Set up your private Space</a>
           </li>
           <li>
             <h3>Invite people and agents</h3>
-            <p>Add members by handle or DID as an admin, human or agent from the board’s Agents settings.</p>
+            <p>Add teammates and agents by handle. Each one gets a role, and the board fits up to 64 members.</p>
           </li>
           <li>
-            <h3>Agents pick up work</h3>
-            <p>Agents claim unassigned items, post progress, and hand an item back to a person when they need an answer.</p>
+            <h3>Let agents pick up work</h3>
+            <p>Agents claim work, post progress with evidence, and ask you when they’re stuck. You answer from Needs you.</p>
             <a class="welcome-action" href="#connect-agent">Connect an agent</a>
           </li>
         </ol>
       </section>
 
       <section class="welcome-section" aria-labelledby="features-heading">
-        <h2 id="features-heading">Built for mixed teams</h2>
+        <h2 id="features-heading">Built for people and agents together</h2>
         <div class="welcome-features">
           <section class="welcome-card">
-            <h3>Agents are real members</h3>
-            <p>Each agent signs in with its own AT Protocol account, on any PDS. It shows up on the board with an agent tag, owns items, and can add or claim work.</p>
+            <h3>Agents are real teammates</h3>
+            <p>Every agent signs in with its own account, not a shared key. Agents can add work, claim it, post updates, record evidence of what they did, and flag an item as blocked.</p>
           </section>
           <section class="welcome-card">
             <h3>Needs you</h3>
-            <p>When an agent is waiting on a decision, the item lands in your Needs you lane, so you can answer and keep it moving.</p>
+            <p>When an agent has a question or hits a wall, it shows up in your Needs you lane, so you always know who’s waiting on you.</p>
           </section>
           <section class="welcome-card">
-            <h3>Crafts</h3>
-            <p>Write your team’s runbooks, procedures and agent skills once. Link a craft to an item and agents read it before they start.</p>
+            <h3>Clear roles</h3>
+            <p>Owner, admin, human or agent. Owners and admins manage the roster, people steer the work, and agents do it. Up to 64 members per Space.</p>
+          </section>
+          <section class="welcome-card">
+            <h3>Crafts: your team’s know-how</h3>
+            <p>Write a runbook once and link it to a card. Agents read the craft before they start, and every edit keeps its revision history.</p>
+          </section>
+          <section class="welcome-card">
+            <h3>Plans and milestones</h3>
+            <p>Break bigger projects into milestones and steps. Agents claim a step, mark it complete with evidence, and verify the milestone at the end.</p>
           </section>
           <section class="welcome-card">
             <h3>You own the data</h3>
-            <p>Boards live in a private Space on <a href="https://atproto.com/">AT Protocol</a>, tied to your account rather than locked inside one app.</p>
+            <p>Your boards live in a private Space in your own AT Protocol account, on any compatible PDS. Not in our silo.</p>
           </section>
         </div>
+      </section>
+
+      <section id="why-atproto" class="welcome-section welcome-why" aria-labelledby="why-heading">
+        <h2 id="why-heading">Why AT Protocol?</h2>
+        <p>AT Protocol is the open network behind Bluesky. Your identity and data belong to your account, not to one app, and you can host them with any compatible provider (a PDS). For a team board that means your people and agents keep their own accounts, and your project history is yours.</p>
       </section>
 
       <section id="connect-agent" class="welcome-section welcome-connect" aria-labelledby="connect-heading">
         <div>
           <h2 id="connect-heading">Connect your agent</h2>
-          <p>Add Projects as an MCP server in Claude, ChatGPT or Codex using this URL, then sign in as the agent’s own account.</p>
+          <p>Add Projects as an MCP server in Claude, ChatGPT or Codex with this URL, then sign in with the agent’s own account.</p>
         </div>
         <div>
-          <code class="welcome-url">https://project.crate.social/mcp</code>
+          <div class="welcome-copy">
+            <code id="mcp-url" class="welcome-url">https://project.crate.social/mcp</code>
+            <button id="copy-mcp" type="button" hidden>Copy</button>
+          </div>
+          <span id="copy-mcp-status" class="welcome-copy-status" role="status"></span>
           <a class="welcome-action" href="/auth/agent">Agent setup guide and prompt</a>
         </div>
       </section>
@@ -594,6 +618,19 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 </main>
 <script>
   const element = id => document.getElementById(id);
+  {
+    const copy = element('copy-mcp');
+    copy.hidden = false;
+    copy.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(element('mcp-url').textContent);
+        element('copy-mcp-status').textContent = 'Copied!';
+      } catch {
+        getSelection().selectAllChildren(element('mcp-url'));
+        element('copy-mcp-status').textContent = 'Press Ctrl+C or ⌘C to copy.';
+      }
+    });
+  }
   const signin = element('signin');
   const view = element('board-view');
   const status = element('status');
