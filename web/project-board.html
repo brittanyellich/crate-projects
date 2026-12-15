@@ -57,7 +57,7 @@
   .welcome-card form { margin: 16px 0 8px; }
   .welcome-card label { font-weight: 600; }
   .welcome-card input { margin-top: 6px; }
-  .welcome-signin form { position: relative; }
+  :is(.welcome-signin, .agent-panel) form { position: relative; }
   .handle-typeahead { position: absolute; grid-row: 2; z-index: 5; top: 0; left: 0; right: 0; margin: 0; padding: 4px; list-style: none; background: #fff; border: 1px solid #d9d5e6; border-radius: 12px; box-shadow: 0 12px 30px #1c1a2926; max-height: 320px; overflow-y: auto; }
   .handle-typeahead li { display: flex; align-items: center; gap: 10px; padding: 8px; border-radius: 8px; cursor: pointer; }
   .handle-typeahead li:hover, .handle-typeahead li[aria-selected="true"] { background: #eceaf4; }
@@ -938,11 +938,29 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
     list.className = 'agent-roster';
     for (const member of body.members) {
       const row = add(list, 'li');
+      const avatar = add(row, 'span');
+      avatar.className = 'owner-avatar';
+      avatar.setAttribute('aria-hidden', 'true');
       const detail = add(row, 'div');
-      const name = add(detail, 'strong', member.label || member.did);
-      publicProfile(member.did).then(profile => {
-        if (profile?.handle && profile.handle !== 'handle.invalid') name.textContent = '@' + profile.handle;
-      });
+      const name = add(detail, 'strong');
+      const handle = add(detail, 'small');
+      const showMember = profile => {
+        const handleText = profile?.handle && profile.handle !== 'handle.invalid' ? profile.handle : '';
+        const stored = member.label && !member.label.startsWith('did:') ? member.label.trim() : '';
+        name.textContent = profile?.displayName?.trim() || stored || handleText || 'Unknown account';
+        handle.textContent = handleText ? '@' + handleText : '';
+        handle.hidden = !handleText || name.textContent === handleText;
+        avatar.textContent = (handleText || name.textContent).slice(0, 1).toUpperCase();
+        if (URL.canParse(profile?.avatar ?? '') && new URL(profile.avatar).origin === 'https://cdn.bsky.app') {
+          const image = new Image();
+          image.alt = '';
+          image.referrerPolicy = 'no-referrer';
+          image.onload = () => avatar.replaceChildren(image);
+          image.src = profile.avatar;
+        }
+      };
+      showMember(null);
+      publicProfile(member.did).then(profile => profile && showMember(profile));
       add(detail, 'small', member.role + (member.from_legacy_roster ? ' (from deployment roster)' : ''));
       if (body.can_manage && member.role !== 'owner' && (member.role !== 'admin' || body.can_manage_admins)) {
         const remove = add(row, 'button', 'Remove');
@@ -959,14 +977,16 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
     }
     if (!body.can_manage) return;
     const form = add(panel, 'form');
+    form.className = 'member-add';
     const account = add(add(form, 'label', 'Handle or DID'), 'input');
+    account.id = 'member-handle';
     account.required = true;
+    account.autocomplete = 'off';
+    handleTypeahead(account);
     const role = add(add(form, 'label', 'Role'), 'select');
     for (const value of body.can_manage_admins ? ['human', 'agent', 'admin'] : ['human', 'agent']) {
       add(role, 'option', value).value = value;
     }
-    const label = add(add(form, 'label', 'Display name (optional)'), 'input');
-    label.maxLength = 120;
     const submit = add(form, 'button', 'Add member');
     const status = add(form, 'small');
     status.setAttribute('aria-live', 'polite');
@@ -975,7 +995,6 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
       submit.disabled = true;
       try {
         const payload = {account: account.value.trim(), role: role.value};
-        if (label.value.trim()) payload.label = label.value.trim();
         const response = await fetch('/members', {method: 'POST',
           headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)});
         const result = await response.json();
