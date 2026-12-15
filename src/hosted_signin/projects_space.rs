@@ -620,7 +620,7 @@ impl ProjectGrant {
             verify_policy(&self.call, space).await
         })
         .await
-        .map_err(|_| BoardError::Storage)?
+        .map_err(crate::storage_error!())?
     }
 
     pub(super) async fn bootstrap_catalog(&self, title: &str) -> Result<(), BoardError> {
@@ -646,7 +646,7 @@ impl ProjectGrant {
             Ok(())
         })
         .await
-        .map_err(|_| BoardError::Storage)?
+        .map_err(crate::storage_error!())?
     }
 
     pub(super) async fn check_login(&self) -> Result<(), BoardError> {
@@ -663,7 +663,7 @@ impl ProjectGrant {
                 .map_err(space_error)
         })
         .await
-        .map_err(|_| BoardError::Storage)?
+        .map_err(crate::storage_error!())?
     }
 
     async fn delegation(&self) -> Result<String, BoardError> {
@@ -726,7 +726,7 @@ impl ProjectGrant {
         }
         tokio::time::timeout(Duration::from_secs(25), self.access_inner(board, change))
             .await
-            .map_err(|_| BoardError::Storage)?
+            .map_err(crate::storage_error!())?
     }
 
     async fn access_inner(&self, board: &str, change: Option<Change>) -> Result<Value, BoardError> {
@@ -783,7 +783,7 @@ impl ProjectGrant {
             Ok(())
         })
         .await
-        .map_err(|_| BoardError::Storage)?
+        .map_err(crate::storage_error!())?
     }
 
     async fn checked_records(
@@ -832,7 +832,7 @@ impl ProjectGrant {
             Ok(())
         })
         .await
-        .map_err(|_| BoardError::Storage)?
+        .map_err(crate::storage_error!())?
     }
 
     pub(super) async fn accept_invitation(&self, locator: &str) -> Result<Value, BoardError> {
@@ -885,7 +885,7 @@ impl ProjectGrant {
             Ok(json!({"board": invitation.board, "accepted": true}))
         })
         .await
-        .map_err(|_| BoardError::Storage)?
+        .map_err(crate::storage_error!())?
     }
 
     /// Resolve a browser board selector against the Space covered by this grant.
@@ -955,7 +955,7 @@ impl ProjectGrant {
                 .any(|person| person["did"] == recipient && person["role"] == "agent");
             let key = if let Some(locator) = existing.as_deref() {
                 RecordUri::parse(locator)
-                    .map_err(|_| BoardError::Storage)?
+                    .map_err(crate::storage_error!())?
                     .rkey
             } else {
                 atrium_api::types::string::Tid::from_datetime(
@@ -1041,7 +1041,7 @@ impl ProjectGrant {
             Ok(json!({"invitation":locator}))
         })
         .await
-        .map_err(|_| BoardError::Storage)?
+        .map_err(crate::storage_error!())?
     }
 
     fn replay_records(
@@ -1062,12 +1062,12 @@ impl ProjectGrant {
                 }
                 catalog = Some(
                     serde_json::from_value(row.value["catalog"].clone())
-                        .map_err(|_| BoardError::Storage)?,
+                        .map_err(crate::storage_error!())?,
                 );
                 continue;
             }
             let event: Event = serde_json::from_value(row.value["event"].clone())
-                .map_err(|_| BoardError::Storage)?;
+                .map_err(crate::storage_error!())?;
             if row.rkey != format!("{}-{}", event.board, event.change.revision) {
                 return Err(BoardError::Storage);
             }
@@ -1100,7 +1100,7 @@ impl ProjectGrant {
                     event.at,
                     Some(&space.space_did),
                 )
-                .map_err(|_| BoardError::Storage)?;
+                .map_err(crate::storage_error!())?;
         }
         Ok(state)
     }
@@ -1306,7 +1306,7 @@ impl ProjectGrant {
                 "space_membership": if applied { "applied" } else { "pending_owner" }}))
         })
         .await
-        .map_err(|_| BoardError::Storage)?
+        .map_err(crate::storage_error!())?
     }
 
     /// Owner-only: copy the legacy roster into owner member records, so the
@@ -1357,7 +1357,7 @@ impl ProjectGrant {
             Ok(json!({"imported": imported}))
         })
         .await
-        .map_err(|_| BoardError::Storage)?
+        .map_err(crate::storage_error!())?
     }
 
     pub(super) async fn remove_member(&self, did: &str) -> Result<Value, BoardError> {
@@ -1407,7 +1407,7 @@ impl ProjectGrant {
                 "space_membership": if applied { "applied" } else { "pending_owner" }}))
         })
         .await
-        .map_err(|_| BoardError::Storage)?
+        .map_err(crate::storage_error!())?
     }
 
     async fn delete_record(
@@ -1491,6 +1491,7 @@ fn space_error(error: String) -> BoardError {
     if error == "Space authority denied fresh access" {
         BoardError::Forbidden
     } else {
+        eprintln!("projects: Space sync failed: {error}");
         BoardError::Storage
     }
 }
@@ -1563,16 +1564,30 @@ pub(super) async fn xrpc(
             };
             Err(match (error.status.as_u16(), code.as_deref()) {
                 (401, _) => BoardError::Unauthorized,
+                (403, Some("ScopeMissingError" | "InsufficientScope")) => {
+                    eprintln!("projects: {nsid} refused for missing OAuth scope");
+                    BoardError::Reauthorize
+                }
                 (403, _) => BoardError::Forbidden,
                 (400 | 404, Some("SpaceNotFound")) => BoardError::SpaceAbsent,
                 (400 | 409, Some("SpaceAlreadyExists" | "RecordAlreadyExists")) | (409, _) => {
                     BoardError::Conflict
                 }
                 (404, _) => BoardError::Missing,
-                _ => BoardError::Storage,
+                (status, code) => {
+                    eprintln!("projects: {nsid} failed with HTTP {status} {code:?}");
+                    BoardError::Storage
+                }
             })
         }
-        _ => Err(BoardError::Storage),
+        Ok(OutputDataOrBytes::Bytes(body)) => {
+            eprintln!("projects: {nsid} returned {} unexpected bytes", body.len());
+            Err(BoardError::Storage)
+        }
+        Err(error) => {
+            eprintln!("projects: {nsid} transport error: {error:?}");
+            Err(BoardError::Storage)
+        }
     }
 }
 

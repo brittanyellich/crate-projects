@@ -286,6 +286,12 @@ impl Slot {
             })
     }
 
+    /// A saved session exists but cannot be used with this release's client
+    /// and scopes, so the person must approve access again.
+    pub(super) async fn has_outdated_scopes(&self) -> bool {
+        matches!(self.read().await, Err(error) if error.kind() == ErrorKind::InvalidData)
+    }
+
     pub(super) async fn browser_identity(&self) -> io::Result<Option<(Did, bool)>> {
         Ok(self.read().await?.map(|record| {
             let owned = self.is_owned_browser_session(&record.session);
@@ -409,10 +415,15 @@ impl Slot {
                 bytes
             }
         };
+        // A grant sealed or scoped for another configuration (for example a
+        // release that requests new scopes) is unusable rather than unavailable.
+        let unusable = |error: io::Error| io::Error::new(ErrorKind::InvalidData, error);
+        let plaintext =
+            unseal(&self.storage.key, &self.aad(), &mut ciphertext).map_err(unusable)?;
         let record: Record =
-            serde_json::from_slice(unseal(&self.storage.key, &self.aad(), &mut ciphertext)?)
-                .map_err(io::Error::other)?;
-        self.validate(&record.session, &record.session.token_set.sub)?;
+            serde_json::from_slice(plaintext).map_err(|error| unusable(io::Error::other(error)))?;
+        self.validate(&record.session, &record.session.token_set.sub)
+            .map_err(unusable)?;
         if record.expires <= now() {
             self.remove().await?;
             return Ok(None);

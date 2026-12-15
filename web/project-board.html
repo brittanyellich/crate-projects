@@ -1613,7 +1613,9 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
         }
       }
     } catch (error) {
-      if (active === session && (!oauth || error.status !== 401)) {
+      if (active === session && oauth && error.status === 401 && error.message.startsWith('Projects needs updated permissions')) {
+        showStatus(error.message);
+      } else if (active === session && (!oauth || error.status !== 401)) {
         showStatus(error.message);
         if (oauth && error.status === 503 && error.message.includes('catalog record')) {
           const link = add(status, 'a', ' Initialize the board');
