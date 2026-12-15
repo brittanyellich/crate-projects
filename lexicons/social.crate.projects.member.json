@@ -1,0 +1,39 @@
+{
+  "lexicon": 1,
+  "id": "social.crate.projects.member",
+  "description": "A member's role in a private Projects Space. Written by the Space owner, or by an admin for human and agent roles, in their own repo. The record key is the member's DID.",
+  "defs": {
+    "main": {
+      "type": "record",
+      "key": "any",
+      "record": {
+        "type": "object",
+        "required": ["member", "role", "createdAt"],
+        "properties": {
+          "member": {
+            "type": "string",
+            "format": "did"
+          },
+          "role": {
+            "type": "string",
+            "knownValues": ["admin", "human", "agent"]
+          },
+          "label": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120
+          },
+          "invitation": {
+            "type": "ref",
+            "ref": "com.atproto.repo.strongRef",
+            "description": "When set, the role takes effect once the member has accepted this invitation."
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "datetime"
+          }
+        }
+      }
+    }
+  }
+}

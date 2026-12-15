@@ -118,7 +118,7 @@ impl ProjectsSpace {
     ) -> Result<Arc<Self>, String> {
         let space = SpaceUri::parse(&format!("at:space/{authority}/{SPACE_TYPE}/{key}"))
             .map_err(|_| "invalid Projects Space URI")?;
-        if !(1..=16).contains(&roster.len())
+        if !(1..=crate_projects::projects_members::MAX_MEMBERS + 1).contains(&roster.len())
             || roster
                 .get(authority)
                 .is_none_or(|profile| profile.role != Role::Human)
