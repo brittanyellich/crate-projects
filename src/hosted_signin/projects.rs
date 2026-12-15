@@ -60,6 +60,76 @@ pub(super) struct SpaceDraft {
 }
 
 const COOKIE: &str = "__Host-projects-browser";
+/// Remembers in this browser that the owner turned off the saved agent policy,
+/// so signing in again does not turn it back on.
+const POLICY_OFF_COOKIE: &str = "__Host-projects-agents-off";
+
+fn policy_off_cookie(seconds: u64) -> String {
+    format!("{POLICY_OFF_COOKIE}=1; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age={seconds}")
+}
+
+fn policy_turned_off(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|line| line.split(';'))
+        .any(|part| part.trim() == format!("{POLICY_OFF_COOKIE}=1"))
+}
+
+/// An owner's first sign-in (or the first since the policy was lost) also saves
+/// the read-only policy grant, unless they turned it off in this browser.
+pub(super) fn should_enable_policy(
+    broker: &Broker,
+    headers: &HeaderMap,
+    login: &VerifiedLogin,
+) -> bool {
+    let eligible = login.project.as_ref().is_some_and(|project| {
+        project.is_owner()
+            && project.actor == broker.operator
+            && project.managed_workspace_key().is_none()
+    });
+    if !eligible || policy_turned_off(headers) {
+        return false;
+    }
+    true
+}
+
+pub(super) async fn policy_slot_empty(broker: &Broker) -> bool {
+    let Some(slot) = broker.upstream.projects_policy_slot() else {
+        return false;
+    };
+    let _lock = slot.lock().await;
+    matches!(slot.subject().await, Ok(None))
+}
+
+/// Continues a finished sign-in straight into the policy grant, keeping the
+/// session cookie the sign-in just set.
+pub(super) async fn chain_policy(
+    broker: &Broker,
+    account: String,
+    signed_in: Response,
+) -> Response {
+    let mut response = start_authorization_direct(
+        broker,
+        browser_request(account, POLICY_TARGET, broker.resource.as_str()),
+    )
+    .await;
+    if response.status() != StatusCode::SEE_OTHER {
+        return signed_in;
+    }
+    for value in signed_in.headers().get_all(header::SET_COOKIE) {
+        if value
+            .to_str()
+            .is_ok_and(|cookie| cookie.starts_with(COOKIE))
+        {
+            response
+                .headers_mut()
+                .append(header::SET_COOKIE, value.clone());
+        }
+    }
+    response
+}
 
 pub(super) struct ProjectsUpstream<T = crate::dev_cli::HttpsClient> {
     pub(super) upstream: pds::PdsLogin<T>,
@@ -1131,7 +1201,12 @@ async fn authorize_policy(State(broker): State<Arc<Broker>>, headers: HeaderMap)
     if !project.is_owner() || project.actor != broker.operator {
         return error(StatusCode::FORBIDDEN, "access_denied");
     }
-    start_browser(&broker, project.actor, POLICY_TARGET).await
+    let mut response = start_browser(&broker, project.actor, POLICY_TARGET).await;
+    response.headers_mut().append(
+        header::SET_COOKIE,
+        header::HeaderValue::from_str(&policy_off_cookie(0)).expect("static cookie"),
+    );
+    response
 }
 
 async fn remove_owned_policy(
@@ -1186,7 +1261,13 @@ async fn remove_policy(State(broker): State<Arc<Broker>>, headers: HeaderMap) ->
     if slot.prepare_policy_mutation().await.is_err() || slot.remove().await.is_err() {
         return web_result(Err(BoardError::Storage)).into_response();
     }
-    redirect(&format!("{}/", broker.issuer), cookie("", 0))
+    let mut response = redirect(&format!("{}/", broker.issuer), cookie("", 0));
+    response.headers_mut().append(
+        header::SET_COOKIE,
+        header::HeaderValue::from_str(&policy_off_cookie(400 * 24 * 60 * 60))
+            .expect("static cookie"),
+    );
+    response
 }
 
 pub(super) async fn complete_policy(
@@ -1232,7 +1313,7 @@ pub(super) async fn complete_policy(
             project.workspace_key().expect("scoped workspace policy")
         )
     } else {
-        format!("{}/", broker.issuer)
+        format!("{}/?agents=on", broker.issuer)
     };
     redirect(&location, cookie("", 0))
 }

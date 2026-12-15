@@ -630,7 +630,20 @@ async fn pds_callback(
     pds: &SyntheticPds,
     start: reqwest::Response,
 ) -> (reqwest::Response, String) {
-    assert_eq!(start.status(), StatusCode::OK);
+    pds_callback_with(http, base, pds, start, None).await
+}
+
+async fn pds_callback_with(
+    http: &reqwest::Client,
+    base: &str,
+    pds: &SyntheticPds,
+    start: reqwest::Response,
+    extra_cookie: Option<&str>,
+) -> (reqwest::Response, String) {
+    assert!(matches!(
+        start.status(),
+        StatusCode::OK | StatusCode::SEE_OTHER
+    ));
     let binding = start.headers()[header::SET_COOKIE]
         .to_str()
         .unwrap()
@@ -640,7 +653,10 @@ async fn pds_callback(
     let state = pds.0.lock().unwrap().state.clone();
     let callback = http
         .get(format!("{base}{CALLBACK}"))
-        .header(header::COOKIE, binding)
+        .header(
+            header::COOKIE,
+            extra_cookie.map_or(binding.to_owned(), |extra| format!("{binding}; {extra}")),
+        )
         .query(&[
             ("code", "synthetic-pds-code"),
             ("state", &state),
@@ -696,7 +712,13 @@ async fn owner_policy_consent_persists_separately_from_browser_sign_in() {
         .send()
         .await
         .unwrap();
-    let response = finish_projects_consent(&http, &base, &fixture.pds, start).await;
+    // The board's own toggle needs no second confirmation either.
+    let (response, _) = pds_callback(&http, &base, &fixture.pds, start).await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        response.headers()[header::LOCATION],
+        format!("{HOST}/?agents=on")
+    );
     assert!(
         !response
             .headers()
@@ -773,7 +795,8 @@ async fn owner_can_remove_saved_policy_without_signing_out() {
         .send()
         .await
         .unwrap();
-    finish_projects_consent(&http, &base, &fixture.pds, start).await;
+    let (response, _) = pds_callback(&http, &base, &fixture.pds, start).await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
     let remove_url = format!("{base}/auth/policy/remove");
     let remove = |origin: &str| {
         http.post(&remove_url)
@@ -799,6 +822,109 @@ async fn owner_can_remove_saved_policy_without_signing_out() {
             .any(|entry| entry.path().extension().is_some_and(|ext| ext == "enc"))
     );
     check_board(&http, &base, &owner).await;
+    server.abort();
+}
+
+fn saved_policies(fixture: &Fixture) -> usize {
+    std::fs::read_dir(fixture.directory.path().join("policy"))
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "enc"))
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+fn set_cookies(response: &reqwest::Response) -> Vec<String> {
+    response
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .map(|cookie| cookie.to_str().unwrap().to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn owner_sign_in_saves_agent_policy_by_default_until_turned_off() {
+    let fixture = Fixture::new();
+    let (base, server) = fixture.start().await;
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let start_sign_in = || async {
+        http.post(format!("{base}/auth/human"))
+            .header(header::ORIGIN, HOST)
+            .form(&[("account", DID)])
+            .send()
+            .await
+            .unwrap()
+    };
+    // First sign-in: the board session is set and the flow continues straight
+    // to the PDS for the read-only policy grant.
+    let (signed_in, _) = pds_callback(&http, &base, &fixture.pds, start_sign_in().await).await;
+    assert_eq!(signed_in.status(), StatusCode::SEE_OTHER);
+    assert!(
+        !signed_in.headers()[header::LOCATION]
+            .to_str()
+            .unwrap()
+            .starts_with(HOST)
+    );
+    let owner = set_cookies(&signed_in)
+        .into_iter()
+        .find(|cookie| cookie.starts_with("__Host-projects-browser="))
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let (policy, _) = pds_callback(&http, &base, &fixture.pds, signed_in).await;
+    assert_eq!(policy.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        policy.headers()[header::LOCATION],
+        format!("{HOST}/?agents=on")
+    );
+    assert_eq!(saved_policies(&fixture), 1);
+    check_board(&http, &base, &owner).await;
+
+    // With a policy saved, signing in again does not ask for it again.
+    let (again, _) = pds_callback(&http, &base, &fixture.pds, start_sign_in().await).await;
+    assert_eq!(again.headers()[header::LOCATION], format!("{HOST}/"));
+
+    // Turning it off revokes the saved grant and is remembered.
+    let removed = http
+        .post(format!("{base}/auth/policy/remove"))
+        .header(header::ORIGIN, HOST)
+        .header(header::COOKIE, &owner)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(removed.status(), StatusCode::SEE_OTHER);
+    assert_eq!(saved_policies(&fixture), 0);
+    let off = set_cookies(&removed)
+        .into_iter()
+        .find(|cookie| cookie.starts_with("__Host-projects-agents-off=1"))
+        .expect("turning agents off is remembered");
+    let off = off.split(';').next().unwrap();
+    let (after_off, _) =
+        pds_callback_with(&http, &base, &fixture.pds, start_sign_in().await, Some(off)).await;
+    assert_eq!(after_off.headers()[header::LOCATION], format!("{HOST}/"));
+    assert_eq!(saved_policies(&fixture), 0);
+
+    // Turning it back on clears the reminder.
+    let enable = http
+        .post(format!("{base}/auth/policy"))
+        .header(header::ORIGIN, HOST)
+        .header(header::COOKIE, format!("{owner}; {off}"))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        set_cookies(&enable).iter().any(|cookie| cookie
+            .starts_with("__Host-projects-agents-off=;")
+            || cookie.starts_with("__Host-projects-agents-off=1") && cookie.contains("Max-Age=0"))
+    );
     server.abort();
 }
 

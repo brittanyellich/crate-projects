@@ -607,11 +607,27 @@ async fn start_authorization(broker: &Broker, request: Authorize) -> Response {
     start_authorization_with_space(broker, request, None, None).await
 }
 
+/// Starts a browser flow that the person is already in the middle of, so it
+/// goes straight to the PDS without the "Continue" page.
+async fn start_authorization_direct(broker: &Broker, request: Authorize) -> Response {
+    start_flow(broker, request, None, None, true).await
+}
+
 async fn start_authorization_with_space(
     broker: &Broker,
     request: Authorize,
     draft: Option<projects::SpaceDraft>,
     member_space: Option<Arc<projects_space::ProjectsSpace>>,
+) -> Response {
+    start_flow(broker, request, draft, member_space, false).await
+}
+
+async fn start_flow(
+    broker: &Broker,
+    request: Authorize,
+    draft: Option<projects::SpaceDraft>,
+    member_space: Option<Arc<projects_space::ProjectsSpace>>,
+    direct: bool,
 ) -> Response {
     let Ok(_permit) = broker.starts.try_acquire() else {
         return sign_in_busy();
@@ -722,7 +738,7 @@ async fn start_authorization_with_space(
         },
     );
     let cookie = cookie(&binding, LOGIN_TTL.as_secs());
-    if browser_goal && !direct_weekly {
+    if browser_goal && !direct_weekly && !direct {
         goal_page::continue_to_pds(
             &flow.authorize,
             cookie,
@@ -889,7 +905,20 @@ async fn callback(
         && pending.request.browser_goal.is_some()
     {
         let first_board = projects_owner.then_some("Projects");
-        return projects::complete(&broker, login, true, first_board).await;
+        let enable_policy = projects::should_enable_policy(&broker, &headers, &login)
+            && projects::policy_slot_empty(&broker).await;
+        let account = login.did.clone();
+        let response = projects::complete(&broker, login, true, first_board).await;
+        return if enable_policy && response.status() == StatusCode::SEE_OTHER {
+            projects::chain_policy(&broker, account, response).await
+        } else {
+            response
+        };
+    }
+    // The saved agent policy is on by default for owners (and the owner chose
+    // it from the board otherwise); the board says so and offers to turn it off.
+    if broker.scope == projects::SCOPE && projects_policy {
+        return projects::complete_policy(&broker, login, true).await;
     }
     let mut store = broker.store.lock().await;
     store.prune();
