@@ -1,3 +1,24 @@
+/// Maps any error to `BoardError::Storage`, logging the underlying error and
+/// where it happened instead of discarding it.
+#[macro_export]
+macro_rules! storage_error {
+    () => {
+        $crate::storage_error!("")
+    };
+    ($context:expr) => {
+        |error| {
+            eprintln!(
+                "projects storage error at {}:{} {}: {:?}",
+                file!(),
+                line!(),
+                $context,
+                error
+            );
+            $crate::project_board::store::Error::Storage
+        }
+    };
+}
+
 use std::{
     collections::{HashMap, VecDeque},
     env,

@@ -12,7 +12,7 @@ use projects_sessions::{BrowserSessions, MAX_AGE};
 use projects_space::{COLLECTION, Profile, ProjectsSpace};
 use crate_projects::shared::SharedRecord;
 
-use crate::project_board::store::Role;
+use crate::project_board::store::{Error as BoardError, Role};
 
 const HOST: &str = "https://project.crate.social";
 const RESOURCE: &str = "https://project.crate.social/mcp";
@@ -104,8 +104,46 @@ async fn hosted_personal_picker_saves_a_refreshable_grant_without_setup_scope() 
         assert_eq!(slot.max_age(), 7 * 24 * 60 * 60);
         slot.create(seed.clone(), &subject).await.unwrap();
         let expiring = store.slot(&expiring_cookie).unwrap();
-        expiring.create(seed, &subject).await.unwrap();
+        expiring.create(seed.clone(), &subject).await.unwrap();
         expiring.expire_for_test().await;
+    }
+    // A release that requests new scopes cannot use a session saved under the
+    // old ones; the person is asked to sign in again, not shown a storage error.
+    {
+        let outdated_cookie = nonce();
+        open()
+            .slot(&outdated_cookie)
+            .unwrap()
+            .create(seed, &subject)
+            .await
+            .unwrap();
+        let upgraded = BrowserSessions::open(
+            fixture.directory.path().into(),
+            fixture.encryption.path().into(),
+            Url::parse(PDS).unwrap(),
+            &format!("{HOST}{}", projects::BROWSER_METADATA),
+            vec![
+                "atproto".into(),
+                format!("{}&action=delete", projects.space.scope()),
+            ],
+        )
+        .unwrap()
+        .with_test_owned_browser_scopes(vec![
+            "atproto".into(),
+            format!("{}&action=delete", projects::spaces_scope(false)),
+        ]);
+        let outdated = upgraded.slot(&outdated_cookie).unwrap();
+        assert_eq!(
+            projects
+                .restore_projects_browser(outdated.clone())
+                .await
+                .err(),
+            Some(BoardError::Reauthorize)
+        );
+        assert_eq!(
+            projects.restore_projects_browser(outdated).await.err(),
+            Some(BoardError::Unauthorized)
+        );
     }
     let reopened = open();
     let expired = reopened.slot(&expiring_cookie).unwrap();

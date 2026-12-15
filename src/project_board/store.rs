@@ -462,6 +462,8 @@ pub(crate) enum Error {
     CatalogRequired,
     InvitationIncomplete,
     SpaceAbsent,
+    /// A saved grant predates the scopes this release needs.
+    Reauthorize,
 }
 
 impl Store {

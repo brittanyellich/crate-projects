@@ -175,11 +175,11 @@ impl<T: atrium_xrpc::HttpClient + Clone + Send + Sync + 'static> Upstream for Pr
             let space = invited_workspace(&upstream, &configured, &locator)
                 .map_err(|_| BoardError::Unauthorized)?;
             let client =
-                owned_agent_client(upstream, &space.space).map_err(|_| BoardError::Storage)?;
+                owned_agent_client(upstream, &space.space).map_err(crate::storage_error!())?;
             let did = slot
                 .subject()
                 .await
-                .map_err(|_| BoardError::Storage)?
+                .map_err(crate::storage_error!())?
                 .ok_or(BoardError::Unauthorized)?;
             if did.as_str() == space.space.space_did.as_str() {
                 return Err(BoardError::Unauthorized);
@@ -201,7 +201,7 @@ impl<T: atrium_xrpc::HttpClient + Clone + Send + Sync + 'static> Upstream for Pr
                     if slot
                         .subject()
                         .await
-                        .map_err(|_| BoardError::Storage)?
+                        .map_err(crate::storage_error!())?
                         .as_ref()
                         != Some(&did)
                     {
@@ -348,9 +348,16 @@ impl<T: atrium_xrpc::HttpClient + Clone + Send + Sync + 'static> Upstream for Pr
         Box::pin(async move {
             let (did, owned_spaces) = {
                 let _lock = slot.lock().await;
+                if slot.has_outdated_scopes().await {
+                    eprintln!(
+                        "projects: saved browser session has outdated scopes; asking to sign in again"
+                    );
+                    let _ = slot.remove().await;
+                    return Err(BoardError::Reauthorize);
+                }
                 slot.browser_identity()
                     .await
-                    .map_err(|_| BoardError::Storage)?
+                    .map_err(crate::storage_error!("read browser session"))?
                     .ok_or(BoardError::Unauthorized)?
             };
             let actor = did.as_str().to_owned();
@@ -359,7 +366,7 @@ impl<T: atrium_xrpc::HttpClient + Clone + Send + Sync + 'static> Upstream for Pr
             } else {
                 upstream
             }
-            .map_err(|_| BoardError::Storage)?;
+            .map_err(crate::storage_error!())?;
             let space = match space.roster.get(&actor) {
                 Some(profile)
                     if profile.role == Role::Human
@@ -382,7 +389,7 @@ impl<T: atrium_xrpc::HttpClient + Clone + Send + Sync + 'static> Upstream for Pr
                     if slot
                         .subject()
                         .await
-                        .map_err(|_| BoardError::Storage)?
+                        .map_err(crate::storage_error!())?
                         .as_ref()
                         != Some(&did)
                     {
@@ -391,15 +398,18 @@ impl<T: atrium_xrpc::HttpClient + Clone + Send + Sync + 'static> Upstream for Pr
                     let session = upstream
                         .restore_projects(slot.clone(), did)
                         .await
-                        .map_err(|_| BoardError::Storage)?;
+                        .map_err(crate::storage_error!())?;
                     let result = xrpc(&session, nsid, method, value).await;
-                    if matches!(result, Err(BoardError::Unauthorized)) {
-                        slot.remove().await.map_err(|_| BoardError::Storage)?;
+                    if matches!(
+                        result,
+                        Err(BoardError::Unauthorized | BoardError::Reauthorize)
+                    ) {
+                        slot.remove().await.map_err(crate::storage_error!())?;
                     }
                     if slot
                         .subject()
                         .await
-                        .map_err(|_| BoardError::Storage)?
+                        .map_err(crate::storage_error!())?
                         .is_none()
                     {
                         return Err(BoardError::Unauthorized);
@@ -1979,7 +1989,7 @@ pub(super) fn install_policy_restore<T: atrium_xrpc::HttpClient + Clone + Send +
             if slot
                 .subject()
                 .await
-                .map_err(|_| BoardError::Storage)?
+                .map_err(crate::storage_error!())?
                 .as_ref()
                 != Some(&subject)
             {

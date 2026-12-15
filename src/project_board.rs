@@ -195,7 +195,7 @@ pub(crate) fn web_result(result: Result<Value, Error>) -> impl IntoResponse {
         Ok(value) => (StatusCode::OK, value),
         Err(error) => {
             let status = match error {
-                Error::Unauthorized => StatusCode::UNAUTHORIZED,
+                Error::Unauthorized | Error::Reauthorize => StatusCode::UNAUTHORIZED,
                 Error::Missing | Error::SpaceAbsent => StatusCode::NOT_FOUND,
                 Error::Forbidden => StatusCode::FORBIDDEN,
                 Error::Conflict => StatusCode::CONFLICT,
@@ -212,6 +212,7 @@ pub(crate) fn web_result(result: Result<Value, Error>) -> impl IntoResponse {
 pub(crate) fn message(error: Error) -> &'static str {
     match error {
         Error::Unauthorized => "Sign in to use Project Board.",
+        Error::Reauthorize => "Projects needs updated permissions. Sign in again to continue.",
         Error::Missing => "Board or workstream unavailable.",
         Error::SpaceAbsent => "The private Projects Space does not exist yet.",
         Error::Forbidden => "This identity cannot perform that action.",
