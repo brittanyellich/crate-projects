@@ -1,0 +1,55 @@
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import test from 'node:test';
+
+const page = readFileSync(new URL('../web/project-board.html', import.meta.url), 'utf8');
+const source = page.slice(page.indexOf('// people-merge:start'), page.indexOf('// people-merge:end'));
+const mergePeople = new Function(`${source}; return mergePeople;`)();
+
+test('merges members, board agents and invitations into one entry per account', () => {
+  const people = mergePeople(
+    [
+      {did: 'did:plc:owner', role: 'owner', label: 'Brittany'},
+      {did: 'did:plc:agent', role: 'agent', label: 'Attie'},
+      {did: 'did:plc:pieter', role: 'human', label: 'Pieter', from_legacy_roster: true},
+      {did: 'did:plc:admin', role: 'admin', label: 'Paul'},
+    ],
+    [
+      {did: 'did:plc:owner', role: 'owner', label: 'Brittany'},
+      {did: 'did:plc:agent', role: 'agent', label: 'Attie'},
+      {did: 'did:plc:future', role: 'future_agent', label: 'Scout'},
+    ],
+    [
+      {recipient: 'did:plc:future', accepted: false, invitation: 'at://invite/1'},
+      {recipient: 'did:plc:agent', accepted: true, invitation: 'at://invite/0'},
+    ],
+  );
+  assert.deepEqual(people.map(person => person.did), [
+    'did:plc:owner', 'did:plc:admin', 'did:plc:pieter', 'did:plc:agent', 'did:plc:future',
+  ]);
+  const byDid = Object.fromEntries(people.map(person => [person.did, person]));
+  assert.equal(byDid['did:plc:agent'].onBoard, true);
+  assert.equal(byDid['did:plc:agent'].invited, false);
+  assert.equal(byDid['did:plc:future'].invited, true);
+  assert.equal(byDid['did:plc:future'].member, false);
+  assert.equal(byDid['did:plc:future'].invitation.invitation, 'at://invite/1');
+  assert.equal(byDid['did:plc:pieter'].fromRoster, true);
+  assert.equal(byDid['did:plc:owner'].onBoard, false);
+});
+
+test('one People panel with Add someone, no invitation history and a separate Permissions section', () => {
+  for (const removed of ["'Invite an agent'", "'On this board');", "'Invitations');", "'Add member'"]) {
+    assert.ok(!page.includes(removed), removed);
+  }
+  assert.ok(page.includes("add(panel, 'h3', 'People');"));
+  assert.ok(page.includes("add(form, 'h4', 'Add someone');"));
+  assert.ok(!page.includes('Invitation history'));
+  assert.ok(page.includes("'Could not revoke the invitation.'"));
+  assert.ok(page.includes("add(permissions, 'h3', 'Permissions');"));
+  // Keeps the typeahead from the members form and every existing action.
+  assert.ok(page.includes('handleTypeahead(account);'));
+  assert.ok(!page.includes('Display name (optional)'));
+  for (const action of ["'/members/remove'", "'/members/import-roster'", "action: 'add_agent'", "'/invitations'", "'Copy invite'", "'Could not change the role.'"]) {
+    assert.ok(page.includes(action), action);
+  }
+});

@@ -174,6 +174,23 @@
   .agent-roster { list-style: none; margin: 0; padding: 0; }
   .agent-roster li { display: flex; align-items: center; gap: 10px; padding: 10px 0 0; border-top: 1px solid #e2deef; overflow-wrap: anywhere; }
   .agent-roster li + li { margin-top: 10px; }
+  .people-panel h4 { margin: 0 0 4px; font-size: 15px; }
+  .people-list li { align-items: flex-start; }
+  .person-detail { display: grid; gap: 2px; flex: 1 1 auto; min-width: 0; }
+  .person-badges { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
+  .person-badge { font-size: 12px; font-weight: 600; padding: 2px 8px; border-radius: 999px; background: #eeeaf8; color: #39248a; }
+  .person-badge.role-admin { background: #39248a; color: #fff; }
+  .person-badge.role-agent { background: #e3f1ea; color: #1f5a40; }
+  .person-badge.pending { background: #fdf1dc; color: #7b401d; }
+  .person-badge.status { background: transparent; border: 1px solid #d8d2ea; color: #5e5a72; }
+  .person-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .people-suggestions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 8px; }
+  .person-chip { font-size: 13px; padding: 4px 10px; border-radius: 999px; }
+  [data-theme="dark"] .person-badge { background: #332d4a; color: #d9cffb; }
+  [data-theme="dark"] .person-badge.role-admin { background: #d9cffb; color: #262335; }
+  [data-theme="dark"] .person-badge.role-agent { background: #1f3b2f; color: #bfe6d1; }
+  [data-theme="dark"] .person-badge.pending { background: #4a3520; color: #f3d3a6; }
+  [data-theme="dark"] .person-badge.status { border-color: #403b54; color: #cac2dc; }
   .agent-roster .owner-avatar { flex: none; }
   .agent-roster .copy-invite { margin-inline-start: auto; flex: none; }
   .agent-permission { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; }
@@ -918,111 +935,79 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
     return body;
   }
 
-  async function renderMembers(parent) {
-    const panel = add(parent, 'section');
-    panel.className = 'agent-panel';
-    add(panel, 'h3', 'Members');
-    let body;
-    try {
-      const response = await fetch('/members', {cache: 'no-store'});
-      body = await response.json();
-      if (!response.ok) throw new Error(body.error || 'Could not load members.');
-    } catch (error) {
-      add(panel, 'small', error.message);
-      return;
+  // people-merge:start
+  // One entry per account: Space members, agents on this board and invited
+  // agents, so the People list never shows the same account twice.
+  function mergePeople(members, participants, invitations) {
+    const people = new Map();
+    const entry = did => {
+      if (!people.has(did)) people.set(did, {did, role: null, label: '', onBoard: false, invited: false, accepted: false, fromRoster: false, member: false, invitation: null});
+      return people.get(did);
+    };
+    for (const member of members ?? []) {
+      Object.assign(entry(member.did), {role: member.role, label: member.label ?? '', member: true, fromRoster: Boolean(member.from_legacy_roster)});
     }
-    if (body.legacy_roster_pending) {
-      const banner = add(panel, 'div');
-      banner.setAttribute('role', 'status');
-      add(banner, 'p', 'Some members still come from the deployment roster. Import them as member records so the roster setting can be removed.');
-      const importButton = add(banner, 'button', 'Import roster');
-      importButton.type = 'button';
-      importButton.onclick = async () => {
-        importButton.disabled = true;
-        const response = await fetch('/members/import-roster', {method: 'POST'});
-        const result = await response.json();
-        if (!response.ok) {
-          importButton.disabled = false;
-          add(banner, 'small', result.error || 'Could not import the roster.');
-          return;
-        }
-        panel.remove();
-        renderMembers(parent);
-      };
+    for (const person of participants ?? []) {
+      if (!['agent', 'future_agent'].includes(person.role)) continue;
+      const found = entry(person.did);
+      found.onBoard = person.role === 'agent';
+      found.invited ||= person.role === 'future_agent';
+      found.role ??= 'agent';
+      found.label ||= person.label ?? '';
     }
-    const list = add(panel, 'ul');
-    list.className = 'agent-roster';
-    for (const member of body.members) {
-      const row = add(list, 'li');
-      const avatar = add(row, 'span');
-      avatar.className = 'owner-avatar';
-      avatar.setAttribute('aria-hidden', 'true');
-      const detail = add(row, 'div');
-      const name = add(detail, 'strong');
-      const handle = add(detail, 'small');
-      const showMember = profile => {
-        const handleText = profile?.handle && profile.handle !== 'handle.invalid' ? profile.handle : '';
-        const stored = member.label && !member.label.startsWith('did:') ? member.label.trim() : '';
-        name.textContent = profile?.displayName?.trim() || stored || handleText || 'Unknown account';
-        handle.textContent = handleText ? '@' + handleText : '';
-        handle.hidden = !handleText || name.textContent === handleText;
-        avatar.textContent = (handleText || name.textContent).slice(0, 1).toUpperCase();
-        if (URL.canParse(profile?.avatar ?? '') && new URL(profile.avatar).origin === 'https://cdn.bsky.app') {
-          const image = new Image();
-          image.alt = '';
-          image.referrerPolicy = 'no-referrer';
-          image.onload = () => avatar.replaceChildren(image);
-          image.src = profile.avatar;
-        }
-      };
-      showMember(null);
-      publicProfile(member.did).then(profile => profile && showMember(profile));
-      add(detail, 'small', member.role + (member.from_legacy_roster ? ' (from deployment roster)' : ''));
-      if (body.can_manage && member.role !== 'owner' && (member.role !== 'admin' || body.can_manage_admins)) {
-        const remove = add(row, 'button', 'Remove');
-        remove.type = 'button';
-        remove.onclick = async () => {
-          remove.disabled = true;
-          const response = await fetch('/members/remove', {method: 'POST',
-            headers: {'Content-Type': 'application/json'}, body: JSON.stringify({did: member.did})});
-          const result = await response.json();
-          if (!response.ok) { remove.disabled = false; add(detail, 'small', result.error || 'Could not remove.'); return; }
-          row.remove();
-        };
-      }
+    for (const invitation of invitations ?? []) {
+      const found = entry(invitation.recipient);
+      found.role ??= 'agent';
+      found.invitation = invitation;
+      found.accepted ||= Boolean(invitation.accepted);
+      found.invited = !found.accepted;
     }
-    if (!body.can_manage) return;
-    const form = add(panel, 'form');
-    form.className = 'member-add';
-    const account = add(add(form, 'label', 'Handle or DID'), 'input');
-    account.id = 'member-handle';
-    account.required = true;
-    account.autocomplete = 'off';
-    handleTypeahead(account);
-    const role = add(add(form, 'label', 'Role'), 'select');
-    for (const value of body.can_manage_admins ? ['human', 'agent', 'admin'] : ['human', 'agent']) {
-      add(role, 'option', value).value = value;
-    }
-    const submit = add(form, 'button', 'Add member');
-    const status = add(form, 'small');
-    status.setAttribute('aria-live', 'polite');
-    form.onsubmit = async event => {
-      event.preventDefault();
-      submit.disabled = true;
-      try {
-        const payload = {account: account.value.trim(), role: role.value};
-        const response = await fetch('/members', {method: 'POST',
-          headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)});
-        const result = await response.json();
-        if (!response.ok) throw new Error(result.error || 'Could not add the member.');
-        status.textContent = result.space_membership === 'applied'
-          ? 'Added.' : 'Added. Space access applies the next time the owner manages members.';
-      } catch (error) {
-        status.textContent = error.message;
-      } finally {
-        submit.disabled = false;
+    const order = {owner: 0, admin: 1, human: 2, agent: 3};
+    return [...people.values()].sort((left, right) => (order[left.role] ?? 4) - (order[right.role] ?? 4));
+  }
+  // people-merge:end
+
+  function personIdentity(row, did, label) {
+    const avatar = add(row, 'span');
+    avatar.className = 'owner-avatar';
+    avatar.setAttribute('aria-hidden', 'true');
+    const detail = add(row, 'div');
+    detail.className = 'person-detail';
+    const name = add(detail, 'strong');
+    const handle = add(detail, 'small');
+    const show = profile => {
+      const handleText = profile?.handle && profile.handle !== 'handle.invalid' ? profile.handle : '';
+      const stored = label && !label.startsWith('did:') ? label.trim() : '';
+      name.textContent = profile?.displayName?.trim() || stored || handleText || 'Unknown account';
+      handle.textContent = handleText ? '@' + handleText : '';
+      handle.hidden = !handleText || name.textContent === handleText;
+      avatar.textContent = (handleText || name.textContent).slice(0, 1).toUpperCase();
+      if (URL.canParse(profile?.avatar ?? '') && new URL(profile.avatar).origin === 'https://cdn.bsky.app') {
+        const image = new Image();
+        image.alt = '';
+        image.referrerPolicy = 'no-referrer';
+        image.onload = () => avatar.replaceChildren(image);
+        image.src = profile.avatar;
       }
     };
+    show(null);
+    publicProfile(did).then(profile => profile && show(profile));
+    return detail;
+  }
+
+  function badge(parent, text, kind = '') {
+    const element = add(parent, 'span', text);
+    element.className = 'person-badge' + (kind ? ' ' + kind : '');
+    return element;
+  }
+
+  const roleNames = {owner: 'Owner', admin: 'Admin', human: 'Human', agent: 'Agent'};
+
+  async function postJson(url, payload, fallback) {
+    const response = await fetch(url, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)});
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(result.error || fallback);
+    return result;
   }
 
   const drawer = element('drawer');
@@ -2233,70 +2218,252 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
     openDetails('space-setup');
   };
 
-  function mountAgentAccess(parent, snapshot) {
+  async function mountAgentAccess(parent, snapshot) {
     parent.replaceChildren();
     const candidates = snapshot.eligible_agents;
     if (!Array.isArray(candidates)) return;
     parent.className = 'agents-settings';
-    add(parent, 'p', 'Agents on this board can read and update cards according to their Space access.');
-    const invites = add(parent, 'section');
-    invites.className = 'agent-panel';
-    add(invites, 'h3', 'Invite an agent');
-    const roster = add(parent, 'section');
-    roster.className = 'agent-panel';
-    add(roster, 'h3', 'On this board');
-    const agents = snapshot.participants.filter(person => ['agent', 'future_agent'].includes(person.role));
-    if (agents.length) {
-      const list = add(roster, 'ul');
-      list.className = 'agent-roster';
-      for (const agent of agents) {
-        const row = add(list, 'li');
-        const avatar = add(row, 'span', Array.from(agent.label)[0]?.toUpperCase() ?? '?');
-        avatar.className = 'owner-avatar';
-        avatar.setAttribute('aria-hidden', 'true');
-        const name = add(row, 'strong', agent.label);
-        publicProfile(agent.did).then(profile => {
-          if (profile?.handle && profile.handle !== 'handle.invalid') name.textContent = '@' + profile.handle;
-        });
+    add(parent, 'p', 'Everyone with access to this Space. Agents also need to be on this board to work on cards.');
+    const panel = add(parent, 'section');
+    panel.className = 'agent-panel people-panel';
+    panel.id = 'people';
+    add(panel, 'h3', 'People');
+    const addArea = add(panel, 'div');
+    const listArea = add(panel, 'div');
+    const permissionsArea = add(parent, 'div');
+    renderPermissions(permissionsArea, snapshot);
+
+    let body = {members: [], can_manage: false, can_manage_admins: false};
+    try {
+      const response = await fetch('/members', {cache: 'no-store'});
+      const loaded = await response.json();
+      if (!response.ok) throw new Error(loaded.error || 'Could not load members.');
+      body = loaded;
+    } catch (error) {
+      add(listArea, 'small', error.message);
+    }
+    const reload = () => refresh().then(() => {});
+
+    if (body.legacy_roster_pending) {
+      const banner = add(addArea, 'div');
+      banner.className = 'people-banner';
+      banner.setAttribute('role', 'status');
+      add(banner, 'p', 'Some members still come from the deployment roster. Import them as member records so the roster setting can be removed.');
+      const importButton = add(banner, 'button', 'Import roster');
+      importButton.type = 'button';
+      importButton.onclick = async () => {
+        importButton.disabled = true;
+        try {
+          await postJson('/members/import-roster', {}, 'Could not import the roster.');
+          mountAgentAccess(parent, snapshot);
+        } catch (error) {
+          importButton.disabled = false;
+          add(banner, 'small', error.message);
+        }
+      };
+    }
+    if (snapshot.can_authorize_member_management && !snapshot.can_manage_space_members) {
+      const authorization = add(addArea, 'form');
+      authorization.className = 'people-authorize';
+      authorization.method = 'post';
+      authorization.action = snapshot.workspace_members_path ?? '/auth/members';
+      add(authorization, 'button', 'Authorize Space member management');
+      add(authorization, 'small', 'Approve once for this session to invite agents by handle and give them Space access.');
+    }
+
+    const canAddAgents = candidates.length > 0 || snapshot.can_manage_space_members;
+    if (body.can_manage || canAddAgents) {
+      const form = add(addArea, 'form');
+      form.className = 'member-add';
+      form.id = 'add-someone';
+      add(form, 'h4', 'Add someone');
+      const fields = add(form, 'div');
+      fields.className = 'agent-inline';
+      const account = add(add(fields, 'label', 'Handle or DID'), 'input');
+      account.id = 'member-handle';
+      account.required = true;
+      account.maxLength = 253;
+      account.autocomplete = 'off';
+      handleTypeahead(account);
+      const role = add(add(fields, 'label', 'Role'), 'select');
+      role.id = 'member-role';
+      const roles = [];
+      if (body.can_manage) roles.push('human');
+      if (canAddAgents || body.can_manage) roles.push('agent');
+      if (body.can_manage_admins) roles.push('admin');
+      for (const value of roles) add(role, 'option', roleNames[value]).value = value;
+      const submit = add(fields, 'button', 'Add');
+      if (candidates.length) {
+        const quick = add(form, 'div');
+        quick.className = 'people-suggestions';
+        add(quick, 'small', 'Agents ready to add:');
+        for (const agent of candidates) {
+          const pick = add(quick, 'button', agent.label);
+          pick.type = 'button';
+          pick.className = 'person-chip';
+          pick.onclick = () => { account.value = agent.did; role.value = 'agent'; account.focus(); };
+        }
       }
-    } else add(roster, 'small', 'No agents are on this board yet.');
-    renderMembers(parent);
-    if (Array.isArray(snapshot.agent_invitations)) {
-      const history = add(parent, 'section');
-      history.className = 'agent-panel';
-      add(history, 'h3', 'Invitations');
-      if (!snapshot.agent_invitations.length) {
-        add(history, 'small', 'No agents have been invited yet.');
-      } else {
-        const list = add(history, 'ul');
-        list.className = 'agent-roster';
-        for (const entry of snapshot.agent_invitations) {
-          const row = add(list, 'li');
-          const detail = add(row, 'div');
-          const name = add(detail, 'strong', labelFor(snapshot, entry.recipient));
-          publicProfile(entry.recipient).then(profile => {
-            if (profile?.handle && profile.handle !== 'handle.invalid') name.textContent = '@' + profile.handle;
-          });
-          add(detail, 'small', entry.accepted ? 'Accepted' : 'Awaiting acceptance');
-          const copy = add(row, 'button', 'Copy invite');
-          copy.className = 'copy-invite';
+      const hint = add(form, 'small');
+      const describe = () => {
+        hint.textContent = role.value !== 'agent'
+          ? 'Gives this person access to the Space and its boards.'
+          : snapshot.can_manage_space_members
+            ? 'Adds the agent to the Space and this board. An agent that isn’t set up yet gets an invitation link to accept in MCP.'
+            : 'Adds the agent to this board. Authorize Space member management to invite agents that aren’t set up yet.';
+      };
+      role.onchange = describe;
+      describe();
+      const result = add(form, 'div');
+      result.className = 'agent-invite-result';
+      result.setAttribute('aria-live', 'polite');
+      form.onsubmit = async event => {
+        event.preventDefault();
+        const value = account.value.trim();
+        if (!value) return;
+        submit.disabled = true;
+        result.replaceChildren();
+        result.removeAttribute('data-error');
+        try {
+          if (role.value !== 'agent') {
+            const added = await postJson('/members', {account: value, role: role.value}, 'Could not add this person.');
+            add(result, 'small', added.space_membership === 'pending_owner'
+              ? 'Added. Pending until the owner next manages members.' : 'Added.');
+            account.value = '';
+            await reload();
+            return;
+          }
+          const ready = candidates.find(agent => agent.did === value || agent.label === value);
+          if (ready) {
+            account.value = '';
+            await refresh({revision: snapshot.revision, request_id: crypto.randomUUID(), operation: {action: 'add_agent', did: ready.did}},
+              snapshot.can_manage_space_members ? 'Agent added to the Space and board.' : 'Agent added to this board.');
+            return;
+          }
+          if (!snapshot.can_manage_space_members) {
+            throw new Error('This agent isn’t set up for this Space yet. Authorize Space member management to invite it.');
+          }
+          const invitation = await postJson('/boards/' + encodeURIComponent(session.board) + '/invitations', {recipient: value}, 'Could not create the invitation.');
+          add(result, 'strong', 'Invite ready for ' + value);
+          const link = add(result, 'div');
+          link.className = 'agent-inline';
+          const locator = add(add(link, 'label', 'Invitation link'), 'input');
+          locator.readOnly = true;
+          locator.value = invitation.invitation;
+          const copy = add(link, 'button', 'Copy link');
           copy.type = 'button';
-          let fallback;
           copy.onclick = async () => {
+            try { await navigator.clipboard.writeText(locator.value); copy.textContent = 'Copied'; }
+            catch { locator.focus(); locator.select(); }
+          };
+          add(result, 'small', 'Send this link to the agent so it can open the board. It already has Space access.');
+          account.value = '';
+        } catch (error) {
+          result.setAttribute('data-error', '');
+          result.textContent = error.message;
+        } finally {
+          submit.disabled = false;
+        }
+      };
+    } else if (!snapshot.can_authorize_member_management) {
+      add(addArea, 'small', 'Only the Space owner or an admin can add people.');
+    }
+
+    const people = mergePeople(body.members, snapshot.participants, snapshot.agent_invitations);
+    if (!people.length) add(listArea, 'small', 'No one else is in this Space yet.');
+    const list = add(listArea, 'ul');
+    list.className = 'agent-roster people-list';
+    for (const person of people) {
+      const row = add(list, 'li');
+      row.dataset.did = person.did;
+      const detail = personIdentity(row, person.did, person.label);
+      const badges = add(detail, 'div');
+      badges.className = 'person-badges';
+      badge(badges, roleNames[person.role] ?? person.role, 'role-' + person.role);
+      if (person.role === 'agent' && person.onBoard) badge(badges, 'On this board', 'status');
+      if (person.invited) badge(badges, 'Invited', 'pending');
+      if (person.fromRoster) badge(badges, 'From deployment roster', 'status');
+      const actions = add(row, 'div');
+      actions.className = 'person-actions';
+      const manageable = body.can_manage && person.member && person.role !== 'owner'
+        && (person.role !== 'admin' || body.can_manage_admins);
+      if (manageable) {
+        const change = add(actions, 'select');
+        change.setAttribute('aria-label', 'Role for ' + (person.label || person.did));
+        for (const value of body.can_manage_admins ? ['human', 'agent', 'admin'] : ['human', 'agent']) {
+          add(change, 'option', roleNames[value]).value = value;
+        }
+        change.value = person.role;
+        change.onchange = async () => {
+          change.disabled = true;
+          try {
+            const changed = await postJson('/members', {account: person.did, role: change.value}, 'Could not change the role.');
+            if (changed.space_membership === 'pending_owner') badge(badges, 'Pending', 'pending');
+            await reload();
+          } catch (error) {
+            change.value = person.role;
+            add(detail, 'small', error.message);
+          } finally {
+            change.disabled = false;
+          }
+        };
+        if (!person.invited) {
+          const remove = add(actions, 'button', 'Remove');
+          remove.type = 'button';
+          remove.className = 'secondary';
+          remove.onclick = async () => {
+            remove.disabled = true;
             try {
-              await navigator.clipboard.writeText(entry.invitation);
-              copy.textContent = 'Copied';
-            } catch {
-              fallback ??= add(add(detail, 'label', 'Invitation code'), 'input');
-              fallback.readOnly = true;
-              fallback.value = entry.invitation;
-              fallback.focus();
-              fallback.select();
+              await postJson('/members/remove', {did: person.did}, 'Could not remove.');
+              row.remove();
+              await reload();
+            } catch (error) {
+              remove.disabled = false;
+              add(detail, 'small', error.message);
+            }
+          };
+        }
+      }
+      if (person.invitation && !person.accepted) {
+        const copy = add(actions, 'button', 'Copy invite');
+        copy.className = 'copy-invite';
+        copy.type = 'button';
+        let fallback;
+        copy.onclick = async () => {
+          try {
+            await navigator.clipboard.writeText(person.invitation.invitation);
+            copy.textContent = 'Copied';
+          } catch {
+            fallback ??= add(add(detail, 'label', 'Invitation code'), 'input');
+            fallback.readOnly = true;
+            fallback.value = person.invitation.invitation;
+            fallback.focus();
+            fallback.select();
+          }
+        };
+        if (body.can_manage) {
+          // An invitation only opens while the agent has Space access, so
+          // revoking removes that access.
+          const revoke = add(actions, 'button', 'Revoke');
+          revoke.type = 'button';
+          revoke.className = 'secondary';
+          revoke.onclick = async () => {
+            revoke.disabled = true;
+            try {
+              await postJson('/members/remove', {did: person.did}, 'Could not revoke the invitation.');
+              row.remove();
+              await reload();
+            } catch (error) {
+              revoke.disabled = false;
+              add(detail, 'small', error.message);
             }
           };
         }
       }
     }
+  }
+
+  function renderPermissions(parent, snapshot) {
     const enablePolicy = snapshot.workspace_policy_path ?? (snapshot.can_authorize_policy ? '/auth/policy' : null);
     const removePolicy = snapshot.workspace_policy_remove_path ?? (snapshot.has_saved_policy ? '/auth/policy/remove' : null);
     // Owners whose policy was already on before it became the default see the
@@ -2305,122 +2472,24 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
       element('agents-notice').hidden = false;
       preference('projects-agents-notice', 'seen');
     }
-    if (enablePolicy || removePolicy) {
-      const permissions = add(parent, 'section');
-      permissions.className = 'agent-panel';
-      add(permissions, 'h3', 'Permissions');
-      const row = add(permissions, 'div');
-      row.className = 'agent-permission';
-      const description = add(row, 'div');
-      const label = 'Let agents reconnect after a restart';
-      add(description, 'strong', label);
-      add(description, 'small', 'Runs read-only policy checks for this Space. Turning it off removes the saved authorization.');
-      const policy = add(row, 'form');
-      policy.method = 'post';
-      policy.action = removePolicy ?? enablePolicy;
-      const toggle = add(policy, 'button');
-      toggle.className = 'agent-switch';
-      toggle.setAttribute('role', 'switch');
-      toggle.setAttribute('aria-label', label);
-      toggle.setAttribute('aria-checked', String(Boolean(removePolicy)));
-    }
-    if (snapshot.can_authorize_member_management && !snapshot.can_manage_space_members) {
-      const authorization = add(invites, 'form');
-      authorization.method = 'post';
-      authorization.action = snapshot.workspace_members_path ?? '/auth/members';
-      add(authorization, 'button', 'Authorize Space member management');
-      add(authorization, 'small', 'Approve once for this session to invite an agent to the Space and board.');
-    }
-    const form = add(invites, 'form');
-    form.hidden = candidates.length === 0;
-    const options = add(add(form, 'label', 'Agent'), 'select');
-    options.required = true;
-    add(options, 'option', candidates.length ? 'Choose an agent' : 'No eligible agents').value = '';
-    for (const agent of candidates) add(options, 'option', agent.label).value = agent.did;
-    const submit = add(form, 'button', snapshot.can_manage_space_members ? 'Add to Space and board' : 'Add agent to board only');
-    submit.disabled = true;
-    options.disabled = !candidates.length;
-    options.onchange = () => { submit.disabled = !options.value; };
-    add(form, 'small', candidates.length
-      ? (snapshot.can_manage_space_members
-        ? 'This grants the agent read and write access to the private Space and access to this board.'
-        : 'Use board-only access for an agent that already has private Space membership.')
-      : (snapshot.can_authorize_member_management || snapshot.can_manage_space_members)
-        ? 'No agents are available to add from the roster. Authorize member management to invite an agent by handle or DID.'
-        : 'Invitations are currently available on the configured shared Projects board.');
-    form.onsubmit = async event => {
-      event.preventDefault();
-      if (!options.value) return;
-      submit.disabled = true;
-      await refresh({
-        revision: snapshot.revision,
-        request_id: crypto.randomUUID(),
-        operation: {action: 'add_agent', did: options.value},
-      }, snapshot.can_manage_space_members ? 'Agent added to the Space and board.' : 'Agent added to this board.');
-      submit.disabled = false;
-    };
-    if (!snapshot.can_manage_space_members) {
-      if (!snapshot.can_authorize_member_management && !candidates.length) {
-        add(invites, 'small', 'Invitations are unavailable for this board.');
-      }
-      return;
-    }
-    const invite = add(invites, 'form');
-    const fields = add(invite, 'div');
-    fields.className = 'agent-inline';
-    const recipient = add(add(fields, 'label', 'Handle or DID'), 'input');
-    recipient.required = true;
-    recipient.maxLength = 253;
-    const suggestions = add(invite, 'datalist');
-    suggestions.id = 'invitation-agents-' + crypto.randomUUID();
-    recipient.setAttribute('list', suggestions.id);
-    for (const agent of agents) add(suggestions, 'option', agent.label).value = agent.did;
-    add(invite, 'small', 'Inviting grants Space read and write access immediately. The agent accepts in MCP to open the board. If the board update fails, Space access may already be active. Retry with the same agent.');
-    const issue = add(fields, 'button', 'Send invite');
-    const result = add(invites, 'div');
-    result.className = 'agent-invite-result';
-    result.setAttribute('aria-live', 'polite');
-    invite.onsubmit = async event => {
-      event.preventDefault();
-      const active = session;
-      const invitedAccount = recipient.value.trim();
-      issue.disabled = true;
-      result.replaceChildren();
-      result.removeAttribute('data-error');
-      try {
-        const response = await fetch('/boards/' + encodeURIComponent(active.board) + '/invitations', {
-          method: 'POST', headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({recipient: invitedAccount}),
-        });
-        const body = await response.json();
-        if (!response.ok) throw new Error(body.error || 'Could not create the invitation.');
-        add(result, 'strong', 'Invite ready for ' + invitedAccount);
-        const link = add(result, 'div');
-        link.className = 'agent-inline';
-        const locator = add(add(link, 'label', 'Invitation link'), 'input');
-        locator.readOnly = true;
-        locator.value = body.invitation;
-        const copy = add(link, 'button', 'Copy link');
-        add(result, 'small', 'Send this link to the agent so it can open the board.');
-        copy.type = 'button';
-        copy.onclick = async () => {
-          try {
-            await navigator.clipboard.writeText(locator.value);
-            copy.textContent = 'Copied';
-          } catch {
-            locator.focus();
-            locator.select();
-          }
-        };
-        locator.focus();
-        locator.select();
-      } catch (error) {
-        result.setAttribute('data-error', '');
-        result.textContent = error.message;
-      } finally {
-        issue.disabled = false;
-      }
-    };
+    if (!enablePolicy && !removePolicy) return;
+    const permissions = add(parent, 'section');
+    permissions.className = 'agent-panel';
+    add(permissions, 'h3', 'Permissions');
+    const row = add(permissions, 'div');
+    row.className = 'agent-permission';
+    const description = add(row, 'div');
+    const label = 'Let agents reconnect after a restart';
+    add(description, 'strong', label);
+    add(description, 'small', 'Runs read-only policy checks for this Space. Turning it off removes the saved authorization.');
+    const policy = add(row, 'form');
+    policy.method = 'post';
+    policy.action = removePolicy ?? enablePolicy;
+    const toggle = add(policy, 'button');
+    toggle.className = 'agent-switch';
+    toggle.setAttribute('role', 'switch');
+    toggle.setAttribute('aria-label', label);
+    toggle.setAttribute('aria-checked', String(Boolean(removePolicy)));
   }
 
   function settingsUrl(section) {
