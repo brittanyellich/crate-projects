@@ -669,5 +669,7 @@ async fn signed_out_page_wires_profile_and_handle_typeahead() {
     assert!(page.contains("query.length < 2"));
     assert!(page.contains("event.key === 'Escape'"));
     assert!(page.contains(r#"<span id="account-avatar""#));
+    assert!(page.contains("handleTypeahead(account);"));
+    assert!(!page.contains("Display name (optional)"));
     assert!(!page.contains("element('viewer').textContent = snapshot.viewer_label"));
 }
