@@ -2108,8 +2108,12 @@ fn roster_setting(
     operator: &str,
     value: Option<&str>,
 ) -> Result<BTreeMap<String, Profile>, String> {
-    match value {
-        Some(value) => serde_json::from_str(value).map_err(|_| "invalid PROJECTS_ROSTER".into()),
+    let parsed: Option<BTreeMap<String, Profile>> = value
+        .map(|value| serde_json::from_str(value).map_err(|_| "invalid PROJECTS_ROSTER"))
+        .transpose()?;
+    // An empty roster (`{}`) means the same as no roster: owner only.
+    match parsed.filter(|roster| !roster.is_empty()) {
+        Some(roster) => Ok(roster),
         None => Ok(BTreeMap::from([(
             operator.to_owned(),
             Profile {
@@ -2558,6 +2562,17 @@ mod tests {
         );
         assert!(failure_message(Some(SignInFailure::ScopeMismatch)).contains("unticked"));
         assert!(failure_message(None).contains("couldn’t confirm"));
+    }
+
+    #[test]
+    fn empty_roster_setting_configures_only_the_owner() {
+        let owner = "did:plc:abcdefghijklmnopqrstuvwx";
+        for value in [Some("{}"), Some(" {} "), None] {
+            let roster = roster_setting(owner, value).unwrap();
+            assert_eq!(roster.keys().collect::<Vec<_>>(), vec![owner]);
+            assert!(ProjectsSpace::new(owner, "projects", "https://pds.example", roster).is_ok());
+        }
+        assert!(roster_setting(owner, Some("not json")).is_err());
     }
 
     #[test]
