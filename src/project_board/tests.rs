@@ -22,7 +22,10 @@ async fn request(
     let bytes = axum::body::to_bytes(response.into_body(), 1_000_000)
         .await
         .unwrap();
-    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
 }
 
 #[tokio::test]
@@ -38,6 +41,7 @@ async fn local_board_keeps_the_same_attributed_history_across_interfaces() {
         store: Store::open(&path).unwrap(),
         token: token(1).into(),
         role: None,
+        board: None,
     };
     let (status, human) = request(&app, "crate", token(0), None).await;
     assert_eq!(status, StatusCode::OK);
@@ -477,11 +481,13 @@ async fn crafts_are_revised_idempotently_and_linked_from_board_cards() {
         store: Store::open(&path).unwrap(),
         token: token(1).into(),
         role: None,
+        board: None,
     };
     let outsider = Mcp {
         store: Store::open(&path).unwrap(),
         token: token(2).into(),
         role: None,
+        board: None,
     };
     let save = |revision: u64, request: &str, version: &str, body: &str| {
         json!({
@@ -640,11 +646,13 @@ async fn crafts_are_space_wide_repo_scoped_and_soft_archived_by_any_member() {
         store: Store::open(&path).unwrap(),
         token: token(0).into(),
         role: None,
+        board: None,
     };
     let agent = Mcp {
         store: Store::open(&path).unwrap(),
         token: token(1).into(),
         role: None,
+        board: None,
     };
     let revision = |mcp: &Mcp<Store>, board: &str| {
         mcp.store.access(&mcp.token, board, None).unwrap()["revision"]
@@ -981,8 +989,10 @@ async fn agent_guide_crafts_are_pinned_human_edited_and_served_by_role() {
         store: Store::open(&path).unwrap(),
         token: token(index).into(),
         role: role.map(str::to_owned),
+        board: None,
     };
-    let (human, agent) = (mcp(0, None), mcp(1, Some("triage")));
+    let (human, mut agent) = (mcp(0, None), mcp(1, Some("triage")));
+    agent.board = Some("crate".into());
     let revision = |mcp: &Mcp<Store>| {
         mcp.store.access(&mcp.token, "crate", None).unwrap()["revision"]
             .as_u64()
@@ -1124,7 +1134,39 @@ async fn agent_guide_crafts_are_pinned_human_edited_and_served_by_role() {
     assert!(instructions.starts_with(GUIDE_INSTRUCTIONS));
     assert!(instructions.contains("## This Space's agent guide (agent-guide v1)"));
     assert!(instructions.contains("## Your role: triage (agent-role-triage v2)\nTriage v2."));
-    assert!(!mcp(1, None).instructions().await.contains("## Your role"));
+    assert!(!instructions.contains("## Chat"));
+    let no_board = mcp(1, None).instructions().await;
+    assert!(!no_board.contains("## Your role"));
+    assert!(!no_board.contains("did:"));
+    assert!(no_board.contains("call get_agent_guide with board"));
+    let mut unknown_board = mcp(1, None);
+    unknown_board.board = Some("elsewhere".into());
+    assert_eq!(unknown_board.instructions().await, no_board);
+
+    // A linked chat room shows in the guide and the instructions.
+    let guide = call(&agent, "get_agent_guide", json!({"board":"crate"}))
+        .await
+        .unwrap();
+    assert_eq!(guide["chat"], Value::Null);
+    call(
+        &human,
+        "update_board",
+        json!({"board": "crate", "change": {"revision": revision(&human), "operation": {
+            "action": "set_chat",
+            "chat": {"url": "https://atagents.chat/#room=abc", "room": "at://did:plc:room/chat.room/abc"}
+        }}}),
+    )
+    .await
+    .unwrap();
+    let guide = call(&agent, "get_agent_guide", json!({"board":"crate"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        guide["chat"],
+        json!({"url": "https://atagents.chat/#room=abc", "room": "at://did:plc:room/chat.room/abc", "mcp": "https://atagents.chat/mcp"})
+    );
+    let instructions = agent.instructions().await;
+    assert!(instructions.contains("## Chat\nThis Space has an atagents.chat room: https://atagents.chat/#room=abc. Reach it through the atagents.chat MCP server at https://atagents.chat/mcp, passing room at://did:plc:room/chat.room/abc."));
     call(
         &human,
         "save_craft",

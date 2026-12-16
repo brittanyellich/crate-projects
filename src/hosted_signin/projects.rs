@@ -765,14 +765,19 @@ struct Tools;
 
 impl Tools {
     fn handler(grant: Option<ProjectGrant>) -> Mcp<Access> {
-        Self::handler_for(grant, None)
+        Self::handler_for(grant, None, None)
     }
 
-    fn handler_for(grant: Option<ProjectGrant>, role: Option<String>) -> Mcp<Access> {
+    fn handler_for(
+        grant: Option<ProjectGrant>,
+        role: Option<String>,
+        board: Option<String>,
+    ) -> Mcp<Access> {
         Mcp {
             store: Access(grant),
             token: String::new(),
             role,
+            board,
         }
     }
 
@@ -791,6 +796,23 @@ pub(super) fn connector_role(query: &str) -> Option<String> {
         .filter(|role| crate::project_board::store::valid_agent_role(role))
 }
 
+/// Reads the `board` picked on a connector URL query. The board is only used
+/// once it is checked against the boards the agent can access.
+pub(super) fn connector_board(query: &str) -> Option<String> {
+    url::form_urlencoded::parse(query.as_bytes())
+        .find(|(key, _)| key == "board")
+        .map(|(_, board)| board.into_owned())
+        .filter(|board| !board.is_empty() && board.len() <= 512)
+}
+
+/// The instructions an agent gets when it connects with this query string.
+#[cfg(test)]
+pub(super) async fn connect_instructions(grant: ProjectGrant, query: &str) -> String {
+    Tools::handler_for(Some(grant), connector_role(query), connector_board(query))
+        .instructions()
+        .await
+}
+
 impl ServerHandler for Tools {
     fn get_info(&self) -> ServerConfig {
         Self::handler(None).get_info()
@@ -806,9 +828,12 @@ impl ServerHandler for Tools {
             .and_then(|parts| parts.extensions.get::<ProjectGrant>())
             .cloned();
         let role = Self::connector_role(parts);
+        let board = parts
+            .and_then(|parts| parts.uri.query())
+            .and_then(connector_board);
         context.peer.set_peer_info(request.clone());
         let mut result = self.negotiate_initialize(&request)?;
-        result.instructions = Some(Self::handler_for(grant, role).instructions().await);
+        result.instructions = Some(Self::handler_for(grant, role, board).instructions().await);
         Ok(result)
     }
 
@@ -900,7 +925,7 @@ impl ServerHandler for Tools {
             .into());
         }
         let role = Self::connector_role(context.extensions.get::<Parts>());
-        Self::handler_for(grant, role)
+        Self::handler_for(grant, role, None)
             .call_tool(params, context)
             .await
     }

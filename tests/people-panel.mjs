@@ -80,15 +80,18 @@ test('agent roles come from live agent-role crafts, sorted, ignoring invalid nam
 });
 
 test('Connect an agent fills the role into hosted and local setup commands', () => {
-  const hosted = guide.connectCommands({hosted: true, url: 'https://project.crate.social/mcp', role: 'triage'});
-  assert.equal(hosted.command, "claude mcp add --transport http projects 'https://project.crate.social/mcp?role=triage'");
-  assert.equal(JSON.parse(hosted.json).mcpServers.projects.url, 'https://project.crate.social/mcp?role=triage');
+  const hosted = guide.connectCommands({hosted: true, url: 'https://project.crate.social/mcp', role: 'triage', board: 'shared:did:plc:x:ops'});
+  assert.equal(hosted.command, "claude mcp add --transport http projects 'https://project.crate.social/mcp?board=shared%3Adid%3Aplc%3Ax%3Aops&role=triage'");
+  assert.equal(JSON.parse(hosted.json).mcpServers.projects.url, 'https://project.crate.social/mcp?board=shared%3Adid%3Aplc%3Ax%3Aops&role=triage');
+  const quoted = guide.connectCommands({hosted: true, url: 'https://project.crate.social/mcp', board: "x' && rm -rf ~"});
+  assert.ok(!quoted.command.includes("' &&"));
   const none = guide.connectCommands({hosted: true, url: 'https://project.crate.social/mcp', role: ''});
   assert.ok(!none.command.includes('role='));
   const injected = guide.connectCommands({hosted: true, url: 'https://project.crate.social/mcp', role: "x' && rm -rf ~"});
   assert.ok(!injected.command.includes('rm'));
-  const local = guide.connectCommands({hosted: false, role: 'implementation'});
-  assert.ok(local.command.includes("--env CRATE_BOARD_ROLE='implementation'"));
+  const local = guide.connectCommands({hosted: false, role: 'implementation', board: 'crate'});
+  assert.ok(local.command.includes("--env CRATE_BOARD_BOARD='crate' --env CRATE_BOARD_ROLE='implementation'"));
+  assert.ok(!guide.connectCommands({hosted: false, board: "a' b"}).command.includes('CRATE_BOARD_BOARD'));
   assert.ok(local.command.endsWith('-- crate-projects project-board mcp <data-dir>'));
   assert.equal(JSON.parse(local.json).mcpServers.projects.env.CRATE_BOARD_ROLE, 'implementation');
   assert.ok(page.includes("connect.id = 'people-connect-agent';"));

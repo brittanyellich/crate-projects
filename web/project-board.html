@@ -1916,10 +1916,11 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
       .sort((a, b) => a.role.localeCompare(b.role));
   }
 
-  function connectCommands({hosted, url, role}) {
+  function connectCommands({hosted, url, role, board}) {
     const chosen = validRole(role) ? role : '';
     if (hosted) {
       const connector = new URL(url);
+      if (board) connector.searchParams.set('board', board);
       if (chosen) connector.searchParams.set('role', chosen);
       return {
         command: `claude mcp add --transport http projects '${connector}'`,
@@ -1927,6 +1928,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
       };
     }
     const env = {CRATE_BOARD_TOKEN: '<agent token>'};
+    if (board && /^[A-Za-z0-9._:-]{1,128}$/.test(board)) env.CRATE_BOARD_BOARD = board;
     if (chosen) env.CRATE_BOARD_ROLE = chosen;
     const flags = Object.entries(env).map(([key, value]) => `--env ${key}='${value}'`).join(' ');
     return {
@@ -3305,7 +3307,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
       const parts = [guide && !guide.archived ? 'Space guide v' + guide.version : 'Tool guide only (no Space guide yet)'];
       if (found) parts.push(found.role + ' v' + found.version);
       preview.textContent = 'Your agent will read: ' + parts.join(' + ');
-      const commands = connectCommands({hosted: oauth, url: new URL('/mcp', location.origin), role});
+      const commands = connectCommands({hosted: oauth, url: new URL('/mcp', location.origin), role, board: session?.board});
       command.textContent = commands.command;
       config.textContent = commands.json;
     };

@@ -2440,6 +2440,9 @@ mod tests {
         let uri = space.space.to_string();
         let mut catalog = catalog_record(authority(), "Test board", None);
         catalog["catalog"]["crate"]["members"] = json!([authority(), admin, human]);
+        catalog["catalog"]["ops"] = json!({
+            "title": "Ops board", "members": [authority(), admin], "revision": 1, "streams": {}
+        });
         *space.fixture_records.lock().unwrap() = Some(vec![SharedRecord {
             repo: authority().into(),
             collection: COLLECTION.into(),

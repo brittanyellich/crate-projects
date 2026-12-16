@@ -98,6 +98,9 @@ pub(crate) async fn run(args: &[OsString]) -> anyhow::Result<()> {
                 store: Store::open(Path::new(path))?,
                 token: std::env::var("CRATE_BOARD_TOKEN")?,
                 role,
+                board: std::env::var("CRATE_BOARD_BOARD")
+                    .ok()
+                    .filter(|board| !board.is_empty()),
             };
             server
                 .serve(rmcp::transport::stdio())
@@ -317,6 +320,8 @@ pub(crate) struct Mcp<B> {
     pub(crate) token: String,
     /// The agent role chosen when the connection was set up, if any.
     pub(crate) role: Option<String>,
+    /// The board picked when the connection was set up, if any.
+    pub(crate) board: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -467,6 +472,9 @@ struct GuideKey {
 const GUIDE_INSTRUCTIONS_CRAFT_CAP: usize = 8 * 1024;
 const GUIDE_INSTRUCTIONS_TOTAL_CAP: usize = 16 * 1024;
 
+/// The atagents.chat MCP server agents use to reach a board's chat room.
+const CHAT_MCP: &str = "https://atagents.chat/mcp";
+
 const GUIDE_INSTRUCTIONS: &str = "Call get_agent_guide with a board at the start of each task to read this Space's agent guide and your role instructions. Re-read it at the start of every task: the guide can change after you connect.";
 
 fn live_craft<'a>(board: &'a Value, name: &str, repo: Option<&str>) -> Option<&'a Value> {
@@ -508,7 +516,11 @@ fn agent_guide(board: &Value, role: Option<&str>, repo: Option<&str>) -> Value {
                 .then(|| json!({"role": role, "description": craft["description"]}))
         })
         .collect();
-    let mut result = json!({"guide": guide, "role": null, "roles": roles, "related_crafts": []});
+    let chat = board["chat"].as_object().map(|chat| {
+        json!({"url": chat.get("url"), "room": chat.get("room").unwrap_or(&Value::Null), "mcp": CHAT_MCP})
+    });
+    let mut result =
+        json!({"guide": guide, "role": null, "roles": roles, "related_crafts": [], "chat": chat});
     let Some(role) = role else {
         return result;
     };
@@ -561,6 +573,21 @@ fn craft_tagged(craft: &Value, tag: &str) -> bool {
 /// Server instructions: the base guidance plus the Space guide and role
 /// sections, unless they are too long to inline.
 fn guide_instructions(guide: Option<&Value>, role: Option<&str>) -> String {
+    let mut text = guide_sections(guide, role);
+    if let Some(chat) = guide.and_then(|guide| guide["chat"].as_object()) {
+        text.push_str(&format!(
+            "\n\n## Chat\nThis Space has an atagents.chat room: {}. Reach it through the atagents.chat MCP server at {CHAT_MCP}",
+            chat["url"].as_str().unwrap_or_default()
+        ));
+        match chat["room"].as_str() {
+            Some(room) => text.push_str(&format!(", passing room {room}.")),
+            None => text.push('.'),
+        }
+    }
+    text
+}
+
+fn guide_sections(guide: Option<&Value>, role: Option<&str>) -> String {
     let mut text = String::from(GUIDE_INSTRUCTIONS);
     if let Some(role) = role {
         text.push_str(&format!(" Pass role \"{role}\"."));
@@ -1015,19 +1042,44 @@ impl<B: BoardAccess> Mcp<B> {
     /// Server instructions with this Space's guide inlined. Crafts are
     /// Space-wide, so any board the connection can read will do.
     pub(crate) async fn instructions(&self) -> String {
-        let board = match self.store.access(&self.token, "", None).await {
-            Ok(listing) => listing["boards"][0]["id"].as_str().map(str::to_owned),
-            Err(_) => None,
+        let boards = match self.store.access(&self.token, "", None).await {
+            Ok(listing) => listing["boards"].as_array().cloned().unwrap_or_default(),
+            Err(_) => Vec::new(),
         };
-        let guide = match board {
-            Some(board) => self
-                .store
-                .access(&self.token, &board, None)
-                .await
-                .ok()
-                .map(|board| agent_guide(&board, self.role.as_deref(), None)),
-            None => None,
+        let picked = self
+            .board
+            .as_deref()
+            .filter(|board| boards.iter().any(|entry| entry["id"] == *board))
+            .map(str::to_owned)
+            .or_else(|| match boards.as_slice() {
+                [only] => only["id"].as_str().map(str::to_owned),
+                _ => None,
+            });
+        let Some(board) = picked else {
+            let mut text = guide_instructions(None, self.role.as_deref());
+            if boards.len() > 1 {
+                let titles: Vec<_> = boards
+                    .iter()
+                    .map(|entry| {
+                        entry["title"]
+                            .as_str()
+                            .or(entry["id"].as_str().filter(|id| !id.starts_with("shared:")))
+                            .unwrap_or("Shared Space")
+                    })
+                    .collect();
+                text.push_str(&format!(
+                    "\n\nYou can see several boards: {}. Each Space has its own guide, so call get_agent_guide with board before working on one.",
+                    titles.join(", ")
+                ));
+            }
+            return text;
         };
+        let guide = self
+            .store
+            .access(&self.token, &board, None)
+            .await
+            .ok()
+            .map(|board| agent_guide(&board, self.role.as_deref(), None));
         guide_instructions(guide.as_ref(), self.role.as_deref())
     }
 
