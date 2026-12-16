@@ -100,7 +100,8 @@ async function daily([human, otto, muse]) {
     let ottoClient = await connect(otto);
     let page = await open(base);
     assert.equal(await page.locator('#streams article').count(), Object.keys(seed.streams).length);
-    await page.getByRole('button', {name: '+ Add workstream'}).click();
+    await page.getByText('Add', {exact: true}).click();
+    await page.getByRole('button', {name: 'Add workstream'}).click();
     await page.getByLabel('Workstream title').fill('Disposable workstream');
     await page.getByRole('button', {name: 'Create workstream'}).click();
     await page.getByText('Workstream created.', {exact: true}).waitFor();
@@ -177,6 +178,7 @@ async function daily([human, otto, muse]) {
     assert.equal(await page.locator('#future').isVisible(), false);
     await page.getByRole('button', { name: 'Expand Ideas' }).click();
     assert.equal(await page.locator('#future').isVisible(), true);
+    await page.getByText('Add', {exact: true}).click();
     await page.getByRole('button', { name: 'Add idea' }).click();
     await page.getByLabel('Future item title').fill(title);
     await page.getByLabel('Note').fill(handoff);
@@ -184,6 +186,7 @@ async function daily([human, otto, muse]) {
     await page.getByText('Future item saved.').waitFor();
     const personalTitle = 'Disposable owner response';
     const response = 'Reviewed and ready for implementation.';
+    await page.getByText('Add', {exact: true}).click();
     await page.getByRole('button', { name: 'Add idea' }).click();
     await page.getByLabel('Future item title').fill(personalTitle);
     await page.getByLabel('Owner').selectOption({label: 'Me'});
@@ -216,6 +219,7 @@ async function daily([human, otto, muse]) {
       }},
     });
     assert.ok(!handBack.isError);
+    await page.getByLabel('More options').click();
     await page.getByRole('button', {name: 'Refresh board'}).click();
     await personal.getByRole('button', {name: 'Respond'}).click();
     assert.equal(await personal.getByLabel('Send to agent').inputValue(), ottoBoard.viewer);
@@ -262,7 +266,8 @@ async function daily([human, otto, muse]) {
     assert.equal(implementation.workstreams['book-club'].milestones.at(-1).author, implementation.viewer);
     const existingDecision = page.locator('#queue article').filter({ has: page.getByText('Record answer', {exact: true}) }).first();
     if (await existingDecision.count()) {
-      await page.getByRole('button', { name: 'Refresh' }).click();
+      await page.getByLabel('More options').click();
+      await page.getByRole('button', { name: 'Refresh board' }).click();
       await page.getByText(ottoNote, { exact: true }).first().waitFor();
       await existingDecision.getByRole('button', { name: 'Respond', exact: true }).click();
       await existingDecision.getByLabel('Your answer').fill('Keep this as a synthetic browser receipt.');
