@@ -862,6 +862,10 @@ pub(crate) enum Error {
     SpaceAbsent,
     /// A saved grant predates the scopes this release needs.
     Reauthorize,
+    /// The first-seen store can't time this round; retry shortly.
+    TimingUnavailable,
+    /// The Space's timing history is gone until an operator restores or resets it.
+    TimingLost,
 }
 
 impl Store {

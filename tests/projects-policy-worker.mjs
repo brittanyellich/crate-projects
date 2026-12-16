@@ -381,3 +381,138 @@ test('the container starts without PROJECTS_ROSTER and passes it only when set',
     if (roster !== undefined) assert.equal(started[0].PROJECTS_ROSTER, roster);
   }
 });
+
+async function firstSeenHarness() {
+  const { DatabaseSync } = await import('node:sqlite');
+  const db = new DatabaseSync(':memory:');
+  const records = new Map();
+  const ctx = {
+    storage: {
+      get: async key => records.get(key),
+      put: async (key, value) => records.set(key, value),
+      sql: {
+        exec(query, ...bindings) {
+          if (!bindings.length && query.includes(';')) { db.exec(query); return { toArray: () => [], one: () => undefined }; }
+          const rows = db.prepare(query).all(...bindings);
+          return { toArray: () => rows, one: () => rows[0] };
+        },
+      },
+      transactionSync(run) {
+        db.exec('BEGIN');
+        try { const value = run(); db.exec('COMMIT'); return value; } catch (error) { db.exec('ROLLBACK'); throw error; }
+      },
+    },
+  };
+  const object = new ProjectsContainer(ctx, {});
+  const internal = new ProjectsPolicyStore({ PROJECTS: { getByName: () => object } });
+  const space = 'S'.repeat(43);
+  const post = async (body, id = space) => {
+    const response = await internal.fetch(new Request(`http://projects-policy-store.internal/first-seen/${id}`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+    }));
+    return response.status === 200 ? await response.json() : response.status;
+  };
+  return { db, records, post, space };
+}
+
+const fsKey = (rkey, cid = 'c1') => ({ repo: 'did:plc:a', collection: 'social.crate.projects.board', rkey, cid });
+const fsRound = (keys, extra = {}) => ({ op: 'round', keys, complete: true, known: false, known_in_index: false, ...extra });
+
+async function fsHash(keys) {
+  const sorted = [...keys].sort((a, b) => [a.repo, a.collection, a.rkey, a.cid].join('\0') < [b.repo, b.collection, b.rkey, b.cid].join('\0') ? -1 : 1);
+  const text = sorted.map(key => [key.repo, key.collection, key.rkey, key.cid, key.role ?? ''].map(field => `${field}\n`).join('')).join('');
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+  return [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
+async function fsSnapshot(post, keys, chunks = [keys]) {
+  const hash = await fsHash(keys);
+  assert.equal((await post({ op: 'manifest', snapshot: hash, chunks: chunks.length, hash })).status, 'staged');
+  for (const [chunk, part] of chunks.entries()) {
+    assert.equal((await post({ op: 'stage', snapshot: hash, chunk, keys: part })).status, 'staged');
+  }
+  return hash;
+}
+
+test('first-seen slot stages, publishes once, and batches later keys', async () => {
+  const { post } = await firstSeenHarness();
+  assert.equal(await post(fsRound([fsKey('x')]), 'short'), 404);
+  assert.equal(await post({ op: 'restore', snapshot: 'a'.repeat(64) }), 400);
+  assert.equal((await post(fsRound([fsKey('p')], { complete: false }))).status, 'pending');
+  assert.equal((await post(fsRound([fsKey('a')]))).status, 'needs_snapshot');
+
+  const keys = [fsKey('a'), fsKey('b'), fsKey('c')];
+  const snapshot = await fsSnapshot(post, keys, [[keys[0]], [keys[1], keys[2]]]);
+  // A retried chunk changes nothing.
+  assert.equal((await post({ op: 'stage', snapshot, chunk: 1, keys: [keys[1], keys[2]] })).status, 'staged');
+  // Nothing is visible before publish.
+  assert.equal((await post(fsRound(keys))).status, 'needs_snapshot');
+  assert.equal((await post({ op: 'publish', snapshot })).status, 'published');
+  const [first] = [await post(fsRound(keys, { known: true }))];
+  assert.deepEqual(first.rows.map(row => [row.rkey, row.batch, row.legacy]), [['a', 0, true], ['b', 0, true], ['c', 0, true]]);
+  // A publish retry after success is idempotent.
+  assert.equal((await post({ op: 'publish', snapshot })).status, 'published');
+  assert.equal((await post(fsRound(keys, { known: true }))).cutover_ms, first.cutover_ms);
+
+  const [, next] = [null, await post(fsRound([fsKey('a'), fsKey('d'), fsKey('e')], { known: true }))];
+  assert.deepEqual(next.rows.map(row => [row.rkey, row.batch, row.legacy]), [['a', 0, true], ['d', 1, false], ['e', 1, false]]);
+  assert.equal(next.rows[1].seen_ms, next.rows[2].seen_ms);
+});
+
+test('first-seen publish rejects incomplete and mismatched snapshots without exposing them', async () => {
+  const { db, post } = await firstSeenHarness();
+  const keys = [fsKey('a'), fsKey('b')];
+  const hash = await fsHash(keys);
+  assert.equal((await post({ op: 'manifest', snapshot: hash, chunks: 2, hash })).status, 'staged');
+  assert.equal((await post({ op: 'stage', snapshot: hash, chunk: 0, keys: [keys[0]] })).status, 'staged');
+  // The final chunk never arrived.
+  assert.equal((await post({ op: 'publish', snapshot: hash })).status, 'incomplete');
+  assert.equal((await post(fsRound(keys))).status, 'needs_snapshot');
+  // A chunk with keys the manifest doesn't cover.
+  assert.equal((await post({ op: 'stage', snapshot: hash, chunk: 1, keys: [fsKey('zzz')] })).status, 'staged');
+  assert.equal((await post({ op: 'publish', snapshot: hash })).status, 'mismatch');
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM first_seen_staging').get().n, 0);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM first_seen').get().n, 0);
+  assert.equal((await post(fsRound(keys))).status, 'needs_snapshot');
+});
+
+test('first-seen loss fails closed from the cut-over marker, and an operator reset recovers', async () => {
+  const { db, records, post, space } = await firstSeenHarness();
+  const keys = [fsKey('a')];
+  await post({ op: 'publish', snapshot: await fsSnapshot(post, keys) });
+  assert.equal(records.get(`first-seen-cutover-v1:${space}`), true);
+  db.exec('DROP TABLE first_seen; DROP TABLE space_cutover; DROP TABLE meta');
+  // Not known to the process, not in the index: still lost.
+  const lost = await post(fsRound(keys));
+  assert.equal(lost.status, 'lost');
+  assert.equal((await post(fsRound(keys))).status, 'lost', 'never reinitialized by itself');
+  // Operator reset through Data Studio: a pending cutover row.
+  db.prepare('INSERT INTO space_cutover (space_id, cutover_ms, reset_ms) VALUES (?, NULL, ?)').run(space, 1765000000000);
+  assert.equal((await post(fsRound(keys))).status, 'needs_snapshot');
+  assert.equal((await post({ op: 'publish', snapshot: await fsSnapshot(post, keys) })).status, 'published');
+  const reset = await post(fsRound(keys, { known: true }));
+  assert.equal(reset.reset_ms, 1765000000000);
+  assert.equal(reset.rows[0].legacy, true);
+});
+
+test('abandoned first-seen staging expires', async () => {
+  const { db, post } = await firstSeenHarness();
+  const keys = [fsKey('a')];
+  await fsSnapshot(post, keys);
+  db.exec('UPDATE first_seen_staging SET created_ms = 0; UPDATE first_seen_manifest SET created_ms = 0; UPDATE first_seen_chunk SET created_ms = 0');
+  await post(fsRound(keys, { complete: false }));
+  for (const table of ['first_seen_staging', 'first_seen_manifest', 'first_seen_chunk']) {
+    assert.equal(db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get().n, 0);
+  }
+});
+
+test('first-seen manifest hash matches the Rust client', async () => {
+  // The same keys and value as manifest_hash_matches_the_worker in first_seen tests.
+  const keys = [
+    { repo: 'did:plc:b', collection: 'social.crate.projects.member', rkey: 'did:plc:z', cid: 'c2', role: 'admin' },
+    { repo: 'did:plc:a', collection: 'social.crate.projects.event', rkey: 'crate-1', cid: 'c1' },
+  ];
+  assert.equal(await fsHash(keys), 'c0b7a646ce7fc7581c7962d61e1081737b34587fb50d5a585f538efdcd55cdc6');
+  const { post } = await firstSeenHarness();
+  assert.equal((await post({ op: 'publish', snapshot: await fsSnapshot(post, keys) })).status, 'published');
+});

@@ -48,6 +48,8 @@ pub(super) struct ProjectsSpace {
     pub(super) durable_policy: std::sync::OnceLock<PolicyCheck>,
     saved_policy: Arc<std::sync::OnceLock<SavedPolicy>>,
     index: Arc<std::sync::OnceLock<Arc<super::space_index::SpaceIndex>>>,
+    /// First-seen times, shared with every sibling Space built from this one.
+    pub(super) timing: Arc<super::first_seen::Timing>,
 }
 
 /// Reattaches an owner's saved policy grant to a personal Space rebuilt after a restart.
@@ -117,6 +119,7 @@ impl ProjectsSpace {
             sync,
             Default::default(),
             Default::default(),
+            super::first_seen::Timing::from_env(),
         )
     }
 
@@ -129,6 +132,7 @@ impl ProjectsSpace {
         sync: SharedSync,
         saved_policy: Arc<std::sync::OnceLock<SavedPolicy>>,
         index: Arc<std::sync::OnceLock<Arc<super::space_index::SpaceIndex>>>,
+        timing: Arc<super::first_seen::Timing>,
     ) -> Result<Arc<Self>, String> {
         let space = SpaceUri::parse(&format!("at:space/{authority}/{SPACE_TYPE}/{key}"))
             .map_err(|_| "invalid Projects Space URI")?;
@@ -160,6 +164,7 @@ impl ProjectsSpace {
             durable_policy: Default::default(),
             saved_policy,
             index,
+            timing,
         }))
     }
 
@@ -316,6 +321,7 @@ impl ProjectsSpace {
             self.sync.clone().without_projects_snapshot_ingress(),
             self.saved_policy.clone(),
             self.index.clone(),
+            self.timing.clone(),
         )
         .inspect(|space| {
             if key.starts_with(ProjectGrant::OWNED_PREFIX)
@@ -1037,11 +1043,12 @@ impl ProjectGrant {
 
     async fn access_inner(&self, board: &str, change: Option<Change>) -> Result<Value, BoardError> {
         let _transaction = self.space.transaction().lock().await;
-        let rows = self.checked_records().await?;
+        let timed = self.timed_records().await?;
+        let rows = &timed.rows;
         if self.space.roster.contains_key(&self.actor)
-            || self.space.effective(&rows).contains_key(&self.actor)
+            || self.space.effective(rows).contains_key(&self.actor)
         {
-            return self.access_records(board, change, rows).await;
+            return self.access_records(board, change, timed).await;
         }
         let accepted: BTreeSet<_> = rows
             .iter()
@@ -1055,7 +1062,7 @@ impl ProjectGrant {
         if !board.is_empty() && !accepted.contains(board) {
             return Err(BoardError::Forbidden);
         }
-        let mut result = self.access_records(board, change, rows).await?;
+        let mut result = self.access_records(board, change, timed).await?;
         if board.is_empty() {
             result["boards"]
                 .as_array_mut()
@@ -1068,7 +1075,8 @@ impl ProjectGrant {
     async fn check_invitee_login(&self) -> Result<(), BoardError> {
         tokio::time::timeout(Duration::from_secs(25), async {
             let _lock = self.space.transaction().lock().await;
-            let rows = self.checked_records().await?;
+            let timed = self.timed_records().await?;
+            let rows = &timed.rows;
             let invited: BTreeSet<_> = rows
                 .iter()
                 .filter_map(|row| owner_invitation(&self.space.space, row))
@@ -1078,7 +1086,7 @@ impl ProjectGrant {
             if invited.is_empty() {
                 return Err(BoardError::Forbidden);
             }
-            let board_access = self.access_records("", None, rows).await?;
+            let board_access = self.access_records("", None, timed).await?;
             if !board_access["boards"].as_array().is_some_and(|boards| {
                 boards
                     .iter()
@@ -1110,6 +1118,26 @@ impl ProjectGrant {
         self.records(&token).await
     }
 
+    /// A verified round of records with their first-seen times. When the
+    /// store can't time the round, this is the last good round, read-only.
+    async fn timed_records(&self) -> Result<super::first_seen::Timed, BoardError> {
+        let rows = self.checked_records().await?;
+        let space = self.space.space.to_string();
+        let timing = &self.space.timing;
+        let known_in_index = match self.space.index() {
+            Some(index) if !timing.knows(&space) => match index.knows_space(&space).await {
+                Ok(known) => known,
+                Err(error) => {
+                    eprintln!("projects: space index unavailable while timing {space}: {error}");
+                    return timing.stale(&space, super::first_seen::Refusal::Unavailable);
+                }
+            },
+            _ => false,
+        };
+        // A pull returns every member repo, verified, or fails.
+        timing.round(&space, rows, true, known_in_index).await
+    }
+
     pub(super) fn invitation_address(locator: &str) -> Result<RecordUri, BoardError> {
         if locator.len() > 512 {
             return Err(BoardError::Forbidden);
@@ -1129,12 +1157,13 @@ impl ProjectGrant {
             return Err(BoardError::Forbidden);
         }
         tokio::time::timeout(Duration::from_secs(25), async {
-            let rows = self.checked_records().await?;
-            let invitation = rows
+            let timed = self.timed_records().await?;
+            let invitation = timed
+                .rows
                 .iter()
                 .find_map(|row| verify_invitation(&self.space.space, locator, &self.actor, row))
                 .ok_or(BoardError::Forbidden)?;
-            self.access_records(&invitation.board, None, rows).await?;
+            self.access_records(&invitation.board, None, timed).await?;
             Ok(())
         })
         .await
@@ -1200,15 +1229,21 @@ impl ProjectGrant {
         }
         let result = tokio::time::timeout(Duration::from_secs(25), async {
             let _transaction = self.space.transaction().lock().await;
-            let rows = self.checked_records().await?;
+            let timed = self.timed_records().await?;
             let find_invitation = |rows: &[crate_projects::shared::SharedRecord]| {
                 rows.iter()
                     .find_map(|row| verify_invitation(&self.space.space, locator, &self.actor, row))
                     .ok_or(BoardError::Forbidden)
             };
-            let invitation = find_invitation(&rows)?;
-            let already_accepted = rows.iter().any(|row| invitation.matches_acceptance(row));
-            self.access_records(&invitation.board, None, rows).await?;
+            let invitation = find_invitation(&timed.rows)?;
+            let already_accepted = timed
+                .rows
+                .iter()
+                .any(|row| invitation.matches_acceptance(row));
+            if !already_accepted {
+                timed.writable()?;
+            }
+            self.access_records(&invitation.board, None, timed).await?;
             if !already_accepted {
                 let at = chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now())
                     .to_rfc3339();
@@ -1225,14 +1260,14 @@ impl ProjectGrant {
                     Err(BoardError::Conflict) => {
                         // Another writer may have committed while our snapshot was stale.
                         // Recheck access and the signed receipt before accepting the conflict.
-                        let rows = self.checked_records().await?;
-                        let current = find_invitation(&rows)?;
+                        let timed = self.timed_records().await?;
+                        let current = find_invitation(&timed.rows)?;
                         if current.board != invitation.board
-                            || !rows.iter().any(|row| current.matches_acceptance(row))
+                            || !timed.rows.iter().any(|row| current.matches_acceptance(row))
                         {
                             return Err(BoardError::Conflict);
                         }
-                        self.access_records(&current.board, None, rows).await?;
+                        self.access_records(&current.board, None, timed).await?;
                     }
                     Err(error) => return Err(error),
                 }
@@ -1290,7 +1325,9 @@ impl ProjectGrant {
                     .ok_or(BoardError::OwnerRequired)?;
                 policy().await?;
             }
-            let rows = self.checked_records().await?;
+            let timed = self.timed_records().await?;
+            timed.writable()?;
+            let super::first_seen::Timed { rows, times, .. } = timed;
             let uri = self.space.space.to_string();
             let existing = rows.iter().find_map(|row| {
                 if row.collection != INVITATION_COLLECTION {
@@ -1301,7 +1338,7 @@ impl ProjectGrant {
                     .filter(|invite| invite.board == board)
                     .map(|_| locator)
             });
-            let (mut state, _) = self.replay_records(rows)?;
+            let (mut state, _) = self.replay_records(rows, &times)?;
             let now = chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now());
             let at = now.to_rfc3339();
             let snapshot = state.access(&self.actor, board, None, at.clone())?;
@@ -1413,9 +1450,12 @@ impl ProjectGrant {
     fn replay_records(
         &self,
         rows: Vec<crate_projects::shared::SharedRecord>,
+        times: &super::first_seen::Times,
     ) -> Result<(BoardState, usize), BoardError> {
         let space = &self.space.space;
+        let owner = space.space_did.as_str();
         let members = self.space.members(&rows)?;
+        let roles = RoleHistory::new(owner, &rows, times);
         let mut catalog: Option<BTreeMap<String, Board>> = None;
         let mut events = Vec::new();
         let mut ignored = 0;
@@ -1434,6 +1474,10 @@ impl ProjectGrant {
                 );
                 continue;
             }
+            // Never applied untimed: it waits for a round that times it.
+            let Some(seen) = times.of(&row).cloned() else {
+                continue;
+            };
             if row.value["$type"] != COLLECTION {
                 ignore(&row.repo, &row.rkey, "unexpected record type");
                 continue;
@@ -1446,7 +1490,16 @@ impl ProjectGrant {
                 ignore(&row.repo, &row.rkey, "record key does not match the event");
                 continue;
             }
-            events.push((event, row.repo));
+            events.push(Candidate {
+                event,
+                cid: row
+                    .verified_cid
+                    .as_ref()
+                    .map(|cid| cid.as_ref().to_string())
+                    .unwrap_or_default(),
+                author: row.repo,
+                seen,
+            });
         }
         let boards = catalog.ok_or(BoardError::CatalogRequired)?;
         if boards.is_empty()
@@ -1468,19 +1521,39 @@ impl ProjectGrant {
             crafts: Default::default(),
             space_uri: Some(space.to_string()),
         };
-        for (mut event, author) in interleave_by_time(events) {
+        let mut clocks: BTreeMap<String, chrono::DateTime<chrono::Utc>> = BTreeMap::new();
+        for Candidate {
+            mut event,
+            author,
+            seen,
+            ..
+        } in interleave_by_time(events)
+        {
             event
                 .change
                 .drop_foreign_chat_room(state.space_uri.as_deref());
             let rkey = format!("{}-{}", event.board, event.change.revision);
-            if let Err(error) = state.replay_change(
-                &author,
-                &event.board,
-                event.change,
-                event.at,
-                Some(&space.space_did),
-            ) {
-                ignore(&author, &rkey, &format!("rejected by the board: {error:?}"));
+            // Legacy rows keep main's rules; new rows are judged by the
+            // roles in force when Projects first saw them.
+            if !seen.legacy && author != owner {
+                if roles.removed(&author, seen.batch) {
+                    ignore(&author, &rkey, "author was removed before it was seen");
+                    continue;
+                }
+                if event.change.edits_agent_guide() && !roles.admin(&author, seen.batch) {
+                    ignore(&author, &rkey, "agent guide edit by a non-admin when seen");
+                    continue;
+                }
+            }
+            let (at, effective) = effective_at(&event.at, &seen, clocks.get(&event.board));
+            let board = event.board.clone();
+            match state.replay_change(&author, &board, event.change, at, Some(&space.space_did)) {
+                Ok(()) => {
+                    if let Some(effective) = effective {
+                        clocks.insert(board, effective);
+                    }
+                }
+                Err(error) => ignore(&author, &rkey, &format!("rejected by the board: {error:?}")),
             }
         }
         Ok((state, ignored))
@@ -1490,8 +1563,13 @@ impl ProjectGrant {
         &self,
         board: &str,
         change: Option<Change>,
-        rows: Vec<crate_projects::shared::SharedRecord>,
+        timed: super::first_seen::Timed,
     ) -> Result<Value, BoardError> {
+        if change.is_some() {
+            timed.writable()?;
+        }
+        let notice = timed.notice();
+        let super::first_seen::Timed { rows, times, .. } = timed;
         // Every read backfills the index, so people added before it existed,
         // or outside Projects, show up once anyone opens the Space.
         self.space.reindex_on_read(&rows).await;
@@ -1525,7 +1603,20 @@ impl ProjectGrant {
         if change.as_ref().is_some_and(Change::edits_agent_guide) && !can_edit_agent_guide {
             return Err(BoardError::Forbidden);
         }
-        let (mut state, ignored) = self.replay_records(rows)?;
+        // A retry of a write whose record already landed (its reply was
+        // lost): answer with the board as it is, without writing again.
+        let change = change.filter(|change| {
+            let rkey = format!("{board}-{}", change.revision);
+            let sent = serde_json::to_value(change).ok();
+            !rows.iter().any(|row| {
+                row.repo == self.actor
+                    && row.collection == COLLECTION
+                    && row.rkey == rkey
+                    && times.of(row).is_some()
+                    && Some(&row.value["event"]["change"]) == sent.as_ref()
+            })
+        });
+        let (mut state, ignored) = self.replay_records(rows, &times)?;
         let at = chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now()).to_rfc3339();
         let before = state.access(&self.actor, board, None, at.clone())?["revision"].as_u64();
         let mut view = state.access_with_owner(
@@ -1550,6 +1641,9 @@ impl ProjectGrant {
             if can_edit_agent_guide && ignored > 0 {
                 view["ignored_events"] = json!(ignored);
             }
+        }
+        if let Some(notice) = notice.filter(|_| self.is_owner()) {
+            view["timing_notice"] = json!(notice);
         }
         if self.is_owner() && !board.is_empty() {
             view["can_manage_space_members"] = json!(self.manage_members);
@@ -1702,7 +1796,9 @@ impl ProjectGrant {
         }
         let result = tokio::time::timeout(Duration::from_secs(25), async {
             let _transaction = self.space.transaction().lock().await;
-            let rows = self.checked_records().await?;
+            let timed = self.timed_records().await?;
+            timed.writable()?;
+            let rows = timed.rows;
             let members = self.space.effective(&rows);
             if !member_records::may_assign(&self.space.space, &members, &self.actor, role)
                 || members
@@ -1751,7 +1847,9 @@ impl ProjectGrant {
         }
         let result = tokio::time::timeout(Duration::from_secs(25), async {
             let _transaction = self.space.transaction().lock().await;
-            let rows = self.checked_records().await?;
+            let timed = self.timed_records().await?;
+            timed.writable()?;
+            let rows = timed.rows;
             let owner = self.space.space.space_did.as_str();
             let decided: std::collections::BTreeSet<&str> = rows
                 .iter()
@@ -1801,7 +1899,9 @@ impl ProjectGrant {
         }
         let result = tokio::time::timeout(Duration::from_secs(25), async {
             let _transaction = self.space.transaction().lock().await;
-            let rows = self.checked_records().await?;
+            let timed = self.timed_records().await?;
+            timed.writable()?;
+            let rows = timed.rows;
             let members = self.space.effective(&rows);
             let existing = members.get(did).ok_or(BoardError::Missing)?;
             if !member_records::may_assign(&self.space.space, &members, &self.actor, existing.role)
@@ -1880,67 +1980,168 @@ impl ProjectGrant {
         key: &str,
         record: Value,
     ) -> Result<(), BoardError> {
+        let space = self.space.space.to_string();
         #[cfg(test)]
-        if let Some(rows) = self.space.fixture_records.lock().unwrap().as_mut() {
-            if rows.iter().any(|row| {
-                row.repo == self.actor && row.collection == collection && row.rkey == key
-            }) {
-                return Err(BoardError::Conflict);
+        let fixture = {
+            let mut fixture = self.space.fixture_records.lock().unwrap();
+            match fixture.as_mut() {
+                Some(rows) => {
+                    if rows.iter().any(|row| {
+                        row.repo == self.actor && row.collection == collection && row.rkey == key
+                    }) {
+                        return Err(BoardError::Conflict);
+                    }
+                    let row = crate_projects::shared::SharedRecord {
+                        repo: self.actor.clone(),
+                        collection: collection.into(),
+                        rkey: key.into(),
+                        // Fixture records model an already verified snapshot.
+                        verified_cid: matches!(
+                            collection,
+                            COLLECTION
+                                | INVITATION_COLLECTION
+                                | ACCEPTANCE_COLLECTION
+                                | MEMBER_COLLECTION
+                        )
+                        .then(|| fixture_cid(&record)),
+                        value: record.clone(),
+                    };
+                    rows.push(row.clone());
+                    Some(row)
+                }
+                None => None,
             }
-            rows.push(crate_projects::shared::SharedRecord {
-                repo: self.actor.clone(),
-                collection: collection.into(),
-                rkey: key.into(),
-                // Fixture records model an already verified snapshot.
-                verified_cid: matches!(
-                    collection,
-                    COLLECTION | INVITATION_COLLECTION | ACCEPTANCE_COLLECTION | MEMBER_COLLECTION
-                )
-                .then(|| {
-                    "QmYwAPJzv5CZsnAzt8auVZRnGi2C7HHtT2pVnqAeAYwvyy"
-                        .parse()
-                        .unwrap()
-                }),
-                value: record,
-            });
-            return Ok(());
+        };
+        #[cfg(test)]
+        if let Some(row) = fixture {
+            return self
+                .space
+                .timing
+                .record_live(&space, &row)
+                .await
+                .map_err(|refusal| refusal.error());
         }
         let created = (self.call)(
             "com.atproto.space.createRecord", Method::POST,
-            json!({"space":uri,"repo":self.actor,"collection":collection,"rkey":key,"record":record}),
+            json!({"space":uri,"repo":self.actor,"collection":collection,"rkey":key,"record":&record}),
         ).await?;
         if created["uri"] != format!("{uri}/{}/{collection}/{key}", self.actor)
             || created["cid"].as_str().is_none_or(str::is_empty)
         {
             return Err(BoardError::Storage);
         }
-        Ok(())
+        // Accepted by the PDS: time it as its own batch before reporting
+        // success. If that fails the client gets a retryable 503, and the
+        // record stays unapplied until a later round times it.
+        let cid = created["cid"]
+            .as_str()
+            .and_then(|cid| cid.parse().ok())
+            .ok_or(BoardError::TimingUnavailable)?;
+        let row = crate_projects::shared::SharedRecord {
+            repo: self.actor.clone(),
+            collection: collection.into(),
+            rkey: key.into(),
+            verified_cid: Some(cid),
+            value: record,
+        };
+        self.space
+            .timing
+            .record_live(&space, &row)
+            .await
+            .map_err(|refusal| refusal.error())
     }
+}
+
+struct Candidate {
+    event: Event,
+    author: String,
+    cid: String,
+    seen: super::first_seen::Seen,
+}
+
+fn millis(ms: i64) -> chrono::DateTime<chrono::Utc> {
+    chrono::DateTime::from_timestamp_millis(ms).unwrap_or_default()
+}
+
+fn parse_at(at: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    chrono::DateTime::parse_from_rfc3339(at)
+        .ok()
+        .map(|at| at.with_timezone(&chrono::Utc))
+}
+
+/// `effective(e) = max(board_clock, min(e.at, first_seen(e)))`. Legacy rows
+/// only cap `at` at the cutover, and keep their text when it isn't capped,
+/// so existing histories replay as before.
+fn effective_at(
+    at: &str,
+    seen: &super::first_seen::Seen,
+    clock: Option<&chrono::DateTime<chrono::Utc>>,
+) -> (String, Option<chrono::DateTime<chrono::Utc>>) {
+    let first_seen = millis(seen.seen_ms);
+    let parsed = parse_at(at);
+    if seen.legacy {
+        return match parsed {
+            Some(parsed) if parsed > first_seen => (first_seen.to_rfc3339(), Some(first_seen)),
+            parsed => (at.to_owned(), parsed),
+        };
+    }
+    let mut effective = parsed.map_or(first_seen, |parsed| parsed.min(first_seen));
+    if let Some(clock) = clock {
+        effective = effective.max(*clock);
+    }
+    (effective.to_rfc3339(), Some(effective))
 }
 
 /// Orders events by revision within each board, and across boards by time.
 /// Space-wide records such as crafts can be written from any board, so a
 /// later link on one board must replay after the save on another.
-fn interleave_by_time(mut events: Vec<(Event, String)>) -> Vec<(Event, String)> {
-    events.sort_by(|(left, _), (right, _)| {
-        (&left.board, left.change.revision).cmp(&(&right.board, right.change.revision))
+///
+/// Legacy rows (batch 0) keep main's order and tie-break exactly. Newer rows
+/// follow in batch order, so a late batch can only append. Candidates for
+/// the same revision are ordered by (batch, repo DID, CID).
+fn interleave_by_time(mut events: Vec<Candidate>) -> Vec<Candidate> {
+    let tie = |candidate: &Candidate| {
+        (!candidate.seen.legacy).then(|| {
+            (
+                candidate.seen.batch,
+                candidate.author.clone(),
+                candidate.cid.clone(),
+            )
+        })
+    };
+    events.sort_by(|left, right| {
+        (&left.event.board, left.event.change.revision, tie(left)).cmp(&(
+            &right.event.board,
+            right.event.change.revision,
+            tie(right),
+        ))
     });
-    let mut queues: BTreeMap<String, std::collections::VecDeque<(Event, String)>> = BTreeMap::new();
+    let mut queues: BTreeMap<String, std::collections::VecDeque<Candidate>> = BTreeMap::new();
     for entry in events {
         queues
-            .entry(entry.0.board.clone())
+            .entry(entry.event.board.clone())
             .or_default()
             .push_back(entry);
     }
-    let time = |event: &Event| {
-        chrono::DateTime::parse_from_rfc3339(&event.at)
-            .ok()
-            .map(|at| at.with_timezone(&chrono::Utc))
+    let time = |candidate: &Candidate| {
+        let at = parse_at(&candidate.event.at);
+        let batch = if candidate.seen.legacy {
+            0
+        } else {
+            candidate.seen.batch
+        };
+        let first_seen = millis(candidate.seen.seen_ms);
+        let at = match at {
+            Some(at) => Some(at.min(first_seen)),
+            None if candidate.seen.legacy => None,
+            None => Some(first_seen),
+        };
+        (batch, at)
     };
     let mut ordered = Vec::new();
     while let Some(board) = queues
         .iter()
-        .filter_map(|(board, queue)| Some((time(&queue.front()?.0), board)))
+        .filter_map(|(board, queue)| Some((time(queue.front()?), board)))
         .min()
         .map(|(_, board)| board.clone())
     {
@@ -1951,6 +2152,120 @@ fn interleave_by_time(mut events: Vec<(Event, String)>) -> Vec<(Event, String)> 
         }
     }
     ordered
+}
+
+/// Each member's owner-written role over time, from every member record
+/// version the store has seen, including versions since replaced.
+struct RoleHistory {
+    versions: BTreeMap<String, Vec<(u64, String)>>,
+}
+
+impl RoleHistory {
+    fn new(
+        owner: &str,
+        rows: &[crate_projects::shared::SharedRecord],
+        times: &super::first_seen::Times,
+    ) -> Self {
+        let current: BTreeMap<super::first_seen::Key, &Value> = rows
+            .iter()
+            .filter_map(|row| Some((super::first_seen::Key::of(row)?, &row.value)))
+            .collect();
+        let mut versions: BTreeMap<String, Vec<(u64, String)>> = BTreeMap::new();
+        for (key, seen) in &times.members {
+            if key.repo != owner || key.collection != MEMBER_COLLECTION {
+                continue;
+            }
+            let role = match current.get(key) {
+                Some(value) => value["role"].as_str().map(str::to_owned),
+                None => seen.role.clone(),
+            };
+            let batch = if seen.legacy { 0 } else { seen.batch };
+            versions
+                .entry(key.rkey.clone())
+                .or_default()
+                .push((batch, role.unwrap_or_default()));
+        }
+        for (did, list) in &mut versions {
+            list.sort();
+            // The latest version was deleted with nothing in its place, so
+            // when its role ended is unknown: don't trust it.
+            let latest = list.last().map(|(batch, _)| *batch);
+            let present = |batch: u64| {
+                times.members.iter().any(|(key, seen)| {
+                    key.repo == owner
+                        && &key.rkey == did
+                        && (if seen.legacy { 0 } else { seen.batch }) == batch
+                        && current.contains_key(key)
+                })
+            };
+            if let Some(latest) = latest.filter(|batch| !present(*batch)) {
+                for (batch, role) in list.iter_mut() {
+                    if *batch == latest {
+                        *role = "unknown".into();
+                    }
+                }
+            }
+        }
+        Self { versions }
+    }
+
+    /// Admin for an event seen in `batch`: admin before the batch, and not
+    /// changed to anything else within it. A grant in the same batch doesn't count.
+    fn admin(&self, did: &str, batch: u64) -> bool {
+        let Some(list) = self.versions.get(did) else {
+            return false;
+        };
+        let Some(before) = list
+            .iter()
+            .filter(|(seen, _)| *seen < batch)
+            .map(|(seen, _)| *seen)
+            .max()
+        else {
+            return false;
+        };
+        list.iter()
+            .filter(|(seen, _)| *seen == before || *seen == batch)
+            .all(|(_, role)| role == "admin")
+    }
+
+    /// Removed by the owner in or before `batch`.
+    fn removed(&self, did: &str, batch: u64) -> bool {
+        let Some(list) = self.versions.get(did) else {
+            return false;
+        };
+        let Some(latest) = list
+            .iter()
+            .filter(|(seen, _)| *seen <= batch)
+            .map(|(seen, _)| *seen)
+            .max()
+        else {
+            return false;
+        };
+        list.iter()
+            .any(|(seen, role)| *seen == latest && role == "removed")
+    }
+}
+
+/// A content-derived CIDv1 (raw, sha2-256) so fixture rewrites get new CIDs.
+#[cfg(test)]
+pub(super) fn fixture_cid(value: &Value) -> atrium_api::types::string::Cid {
+    let digest = Sha256::digest(serde_json::to_vec(value).unwrap());
+    let bytes = [&[0x01, 0x55, 0x12, 0x20][..], &digest[..]].concat();
+    let alphabet = b"abcdefghijklmnopqrstuvwxyz234567";
+    let mut text = String::from("b");
+    let (mut buffer, mut bits) = (0u32, 0);
+    for byte in bytes {
+        buffer = (buffer << 8) | u32::from(byte);
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            text.push(alphabet[((buffer >> bits) & 31) as usize] as char);
+        }
+    }
+    if bits > 0 {
+        text.push(alphabet[((buffer << (5 - bits)) & 31) as usize] as char);
+    }
+    text.parse().unwrap()
 }
 
 fn catalog_record(owner: &str, title: &str, icon: Option<&str>) -> Value {
@@ -2077,6 +2392,15 @@ pub(super) async fn xrpc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 2100-01-01, later than any fixture's `at`.
+    pub(super) const FAR_FUTURE_MS: i64 = 4_102_444_800_000;
+
+    pub(super) fn legacy(
+        rows: &[crate_projects::shared::SharedRecord],
+    ) -> super::super::first_seen::Times {
+        super::super::first_seen::Times::legacy(rows, FAR_FUTURE_MS)
+    }
 
     fn authority() -> &'static str {
         "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa"
@@ -3176,7 +3500,7 @@ mod tests {
                     assert_eq!(body["rkey"], "catalog");
                     state.1 = Some(body["record"].clone());
                     Ok(
-                        json!({"uri":format!("{uri}/{}/{COLLECTION}/catalog", authority()),"cid":"test"}),
+                        json!({"uri":format!("{uri}/{}/{COLLECTION}/catalog", authority()),"cid":"QmYwAPJzv5CZsnAzt8auVZRnGi2C7HHtT2pVnqAeAYwvyy"}),
                     )
                 }
                 "com.atproto.space.listSpaces" => {
@@ -3290,14 +3614,21 @@ mod tests {
                 "operation": {"action": "answer", "text": "x"}
             }))
             .unwrap();
-            (
-                Event {
+            Candidate {
+                event: Event {
                     board: board.into(),
                     change,
                     at: at.into(),
                 },
-                String::new(),
-            )
+                author: String::new(),
+                cid: String::new(),
+                seen: super::super::first_seen::Seen {
+                    seen_ms: FAR_FUTURE_MS,
+                    batch: 0,
+                    legacy: true,
+                    role: None,
+                },
+            }
         };
         let ordered = interleave_by_time(vec![
             event("alpha", 2, "2026-12-01T00:00:03Z"),
@@ -3307,7 +3638,12 @@ mod tests {
         ]);
         let order: Vec<_> = ordered
             .iter()
-            .map(|(event, _)| format!("{}-{}", event.board, event.change.revision))
+            .map(|candidate| {
+                format!(
+                    "{}-{}",
+                    candidate.event.board, candidate.event.change.revision
+                )
+            })
             .collect();
         assert_eq!(order, ["beta-1", "alpha-1", "alpha-2", "beta-2"]);
     }
@@ -3417,7 +3753,7 @@ mod tests {
         ];
         let call: Call = Arc::new(|_, _, _| Box::pin(async { Ok(Value::Null) }));
         let owner = space.bind_call(authority().into(), false, call).unwrap();
-        let (mut state, ignored) = owner.replay_records(rows.clone()).unwrap();
+        let (mut state, ignored) = owner.replay_records(rows.clone(), &legacy(&rows)).unwrap();
         assert_eq!(ignored, 6);
         let view = state
             .access(authority(), "crate", None, "2026-12-15T10:10:00Z".into())
@@ -3430,7 +3766,7 @@ mod tests {
 
         // Losing the catalog still fails the board.
         assert!(matches!(
-            owner.replay_records(rows[1..].to_vec()),
+            owner.replay_records(rows[1..].to_vec(), &legacy(&rows)),
             Err(BoardError::CatalogRequired)
         ));
 
@@ -3638,5 +3974,811 @@ mod tests {
             grant.install_space().await,
             Err(BoardError::Forbidden)
         ));
+    }
+
+    mod first_seen_times {
+        use super::*;
+        use crate::hosted_signin::first_seen::{self, MemoryStore, Seen, Store};
+        use crate_projects::shared::SharedRecord;
+
+        const ADMIN: &str = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb";
+        const HUMAN: &str = "did:plc:cccccccccccccccccccccccc";
+
+        struct Fixture {
+            space: Arc<ProjectsSpace>,
+            store: Arc<MemoryStore>,
+            call: Call,
+            _index: tempfile::TempDir,
+        }
+
+        impl Fixture {
+            async fn new() -> Self {
+                let space = ProjectsSpace::new(
+                    authority(),
+                    "projects",
+                    "https://pds.example",
+                    profile(Role::Human),
+                )
+                .unwrap();
+                let store = Arc::new(MemoryStore::default());
+                space.timing.set_store(store.clone());
+                let (index_dir, index) = crate::hosted_signin::space_index::temp_index();
+                space.set_index(Arc::new(index));
+                let uri = space.space.to_string();
+                let mut catalog = catalog_record(authority(), "Test board", None);
+                catalog["catalog"]["crate"]["members"] = json!([authority(), ADMIN, HUMAN]);
+                *space.fixture_records.lock().unwrap() = Some(vec![SharedRecord {
+                    repo: authority().into(),
+                    collection: COLLECTION.into(),
+                    rkey: "catalog".into(),
+                    verified_cid: None,
+                    value: catalog,
+                }]);
+                let owner_policy = policy(json!({"space":uri,
+                    "policy":{"$type":"com.atproto.memberspace.policy","publicRead":false,"publicWrite":false,
+                    "publishPolicy":false,"publishMembers":false}}));
+                let call: Call = Arc::new(move |nsid, method, body| match nsid {
+                    "com.atproto.space.getDelegationToken" => {
+                        Box::pin(async { Ok(json!({"token":"fixture"})) })
+                    }
+                    "com.atproto.memberspace.putMembers"
+                    | "com.atproto.memberspace.removeMembers" => {
+                        Box::pin(async { Ok(Value::Null) })
+                    }
+                    _ => owner_policy(nsid, method, body),
+                });
+                let fixture = Self {
+                    space,
+                    store,
+                    call,
+                    _index: index_dir,
+                };
+                fixture.owner().activate_owner().await.unwrap();
+                fixture.set_role(ADMIN, MemberRole::Admin).await;
+                fixture.set_role(HUMAN, MemberRole::Human).await;
+                fixture
+            }
+
+            fn owner(&self) -> ProjectGrant {
+                let mut owner = self
+                    .space
+                    .bind_call(authority().into(), false, self.call.clone())
+                    .unwrap();
+                owner.manage_members = true;
+                owner
+            }
+
+            fn member(&self, did: &str) -> ProjectGrant {
+                self.space
+                    .grant(did.into(), Role::Human, false, self.call.clone())
+            }
+
+            async fn set_role(&self, did: &str, role: MemberRole) {
+                self.owner().put_member(did, role, None).await.unwrap();
+            }
+
+            fn space_id(&self) -> String {
+                first_seen::space_id(&self.space.space.to_string())
+            }
+
+            /// A record written straight to the member's repo, around Projects.
+            fn write_around(&self, repo: &str, rkey: &str, value: Value) {
+                let row = SharedRecord {
+                    repo: repo.into(),
+                    collection: COLLECTION.into(),
+                    rkey: rkey.into(),
+                    verified_cid: Some(fixture_cid(&value)),
+                    value,
+                };
+                self.space
+                    .fixture_records
+                    .lock()
+                    .unwrap()
+                    .as_mut()
+                    .unwrap()
+                    .push(row);
+            }
+
+            async fn view(&self) -> Value {
+                self.owner().access("crate", None).await.unwrap()
+            }
+        }
+
+        fn save(revision: u64, version: &str) -> Change {
+            serde_json::from_value(json!({
+                "revision": revision, "operation": {
+                    "action": "save_craft", "name": "agent-guide", "description": "Guide.",
+                    "version": version, "body": format!("Guide {version}.")
+                }
+            }))
+            .unwrap()
+        }
+
+        fn guide_event(revision: u64, version: &str, at: &str) -> Value {
+            json!({"$type": COLLECTION, "event": {"board": "crate", "at": at,
+                "change": serde_json::to_value(save(revision, version)).unwrap()}})
+        }
+
+        fn guide_versions(view: &Value) -> Vec<String> {
+            view["crafts"]["agent-guide"]["revisions"]
+                .as_array()
+                .map(|revisions| {
+                    revisions
+                        .iter()
+                        .map(|revision| revision["version"].as_str().unwrap_or("").to_owned())
+                        .collect()
+                })
+                .unwrap_or_default()
+        }
+
+        #[tokio::test]
+        async fn backdated_guide_edit_after_demotion_is_denied() {
+            let fixture = Fixture::new().await;
+            fixture
+                .member(ADMIN)
+                .access("crate", Some(save(1, "1")))
+                .await
+                .unwrap();
+            fixture.set_role(ADMIN, MemberRole::Human).await;
+            // Claims to predate the demotion, but Projects sees it after.
+            fixture.write_around(
+                ADMIN,
+                "crate-2",
+                guide_event(2, "2", "2020-01-01T00:00:00Z"),
+            );
+            let view = fixture.view().await;
+            assert_eq!(guide_versions(&view), ["1"], "pre-demotion edit survives");
+            assert_eq!(view["ignored_events"], 1);
+        }
+
+        #[tokio::test]
+        async fn demotion_and_edit_in_one_batch_skip_the_edit() {
+            let fixture = Fixture::new().await;
+            fixture.view().await;
+            // Both land between rounds, so one batch holds them.
+            {
+                let mut rows = fixture.space.fixture_records.lock().unwrap();
+                let rows = rows.as_mut().unwrap();
+                let member = rows
+                    .iter_mut()
+                    .find(|row| row.collection == MEMBER_COLLECTION && row.rkey == ADMIN)
+                    .unwrap();
+                member.value["role"] = json!("human");
+                member.verified_cid = Some(fixture_cid(&member.value));
+            }
+            fixture.write_around(
+                ADMIN,
+                "crate-1",
+                guide_event(1, "1", "2020-01-01T00:00:00Z"),
+            );
+            let view = fixture.view().await;
+            assert!(guide_versions(&view).is_empty());
+            assert_eq!(view["ignored_events"], 1);
+        }
+
+        #[tokio::test]
+        async fn a_grant_is_not_retroactive_within_its_batch() {
+            let fixture = Fixture::new().await;
+            fixture.view().await;
+            {
+                let mut rows = fixture.space.fixture_records.lock().unwrap();
+                let rows = rows.as_mut().unwrap();
+                let member = rows
+                    .iter_mut()
+                    .find(|row| row.collection == MEMBER_COLLECTION && row.rkey == HUMAN)
+                    .unwrap();
+                member.value["role"] = json!("admin");
+                member.verified_cid = Some(fixture_cid(&member.value));
+            }
+            fixture.write_around(
+                HUMAN,
+                "crate-1",
+                guide_event(1, "1", "2026-12-01T00:00:00Z"),
+            );
+            assert!(guide_versions(&fixture.view().await).is_empty());
+            // Rewritten in a later batch, the grant counts.
+            fixture
+                .space
+                .fixture_records
+                .lock()
+                .unwrap()
+                .as_mut()
+                .unwrap()
+                .retain(|row| !(row.repo == HUMAN && row.rkey == "crate-1"));
+            fixture.write_around(
+                HUMAN,
+                "crate-1",
+                guide_event(1, "2", "2026-12-01T00:00:00Z"),
+            );
+            assert_eq!(guide_versions(&fixture.view().await), ["2"]);
+        }
+
+        #[tokio::test]
+        async fn retries_and_restarts_keep_the_same_times_and_board() {
+            let fixture = Fixture::new().await;
+            fixture
+                .member(ADMIN)
+                .access("crate", Some(save(1, "1")))
+                .await
+                .unwrap();
+            fixture.write_around(HUMAN, "crate-2", json!({"$type": COLLECTION, "event": {"board": "crate",
+                "at": "2026-12-01T00:00:00Z", "change": {"revision": 2, "operation": {"action": "future",
+                "change": {"kind": "add", "item": "fix-login", "title": "Fix login"}}}}}));
+            let first = fixture.view().await;
+            let before = fixture.store.snapshot();
+            assert_eq!(fixture.view().await, first, "a retry changes nothing");
+            fixture.space.timing.restart();
+            assert_eq!(
+                fixture.view().await,
+                first,
+                "a restart replays the same board"
+            );
+            assert_eq!(
+                format!("{:?}", fixture.store.snapshot().0.map(|t| t.debug())),
+                format!("{:?}", before.0.map(|t| t.debug()))
+            );
+        }
+
+        const SPACE: &str = "at:space/did:plc:aaaaaaaaaaaaaaaaaaaaaaaa/x/timing";
+
+        fn new_key(rkey: &str) -> first_seen::NewKey {
+            first_seen::NewKey {
+                key: first_seen::Key {
+                    repo: ADMIN.into(),
+                    collection: COLLECTION.into(),
+                    rkey: rkey.into(),
+                    cid: "c".into(),
+                },
+                role: None,
+            }
+        }
+
+        fn records(count: usize) -> Vec<SharedRecord> {
+            (0..count)
+                .map(|index| {
+                    let value = json!({"index": index});
+                    SharedRecord {
+                        repo: ADMIN.into(),
+                        collection: COLLECTION.into(),
+                        rkey: format!("crate-{index}"),
+                        verified_cid: Some(fixture_cid(&value)),
+                        value,
+                    }
+                })
+                .collect()
+        }
+
+        /// A Timing with chunks small enough that ten records need several.
+        fn chunked() -> (Arc<MemoryStore>, Arc<first_seen::Timing>, usize) {
+            let store = Arc::new(MemoryStore::default());
+            let timing = first_seen::Timing::new(store.clone());
+            timing.set_chunk_bytes(400);
+            let keys: Vec<_> = records(10)
+                .iter()
+                .filter_map(first_seen::Key::of)
+                .map(|key| first_seen::NewKey { key, role: None })
+                .collect();
+            let count = first_seen::chunks(keys, 400).len();
+            assert!(count > 2, "the test needs several chunks");
+            (store, timing, count)
+        }
+
+        fn tables(store: &MemoryStore) -> first_seen::Tables {
+            store.snapshot().0.expect("tables exist")
+        }
+
+        #[tokio::test]
+        async fn concurrent_rounds_give_each_key_one_time() {
+            let store = Arc::new(MemoryStore::default());
+            let timing = first_seen::Timing::new(store.clone());
+            timing.round(SPACE, records(1), true, false).await.unwrap();
+            let id = first_seen::space_id(SPACE);
+            let (left, right) = (
+                first_seen::Request::round(vec![new_key("b"), new_key("c")], true, true, false),
+                first_seen::Request::round(vec![new_key("c"), new_key("b")], true, true, false),
+            );
+            let (left, right) = tokio::join!(store.record(&id, &left), store.record(&id, &right));
+            let rows = |reply: first_seen::Reply| match reply {
+                first_seen::Reply::Ok { rows, .. } => rows
+                    .into_iter()
+                    .map(|row| (row.key.rkey, row.seen))
+                    .collect::<BTreeMap<_, _>>(),
+                other => panic!("not timed: {other:?}"),
+            };
+            let (left, right) = (rows(left.unwrap()), rows(right.unwrap()));
+            assert_eq!(left, right);
+            assert_eq!(left["b"].batch, left["c"].batch);
+        }
+
+        #[tokio::test]
+        async fn a_partial_first_round_does_not_cut_over() {
+            let store = MemoryStore::default();
+            let round = |complete| first_seen::Request::round(vec![], complete, false, false);
+            assert!(matches!(
+                store.record("s", &round(false)).await.unwrap(),
+                first_seen::Reply::Pending { .. }
+            ));
+            assert!(matches!(
+                store.record("s", &round(true)).await.unwrap(),
+                first_seen::Reply::NeedsSnapshot { .. }
+            ));
+            assert_eq!(tables(&store).cutover_ms("s"), None);
+        }
+
+        #[tokio::test]
+        async fn a_retried_snapshot_chunk_is_idempotent() {
+            let (store, timing, _) = chunked();
+            store.fault("stage", 1, true);
+            assert_eq!(
+                timing.round(SPACE, records(10), true, false).await.err(),
+                Some(BoardError::TimingUnavailable)
+            );
+            let id = first_seen::space_id(SPACE);
+            assert_eq!(tables(&store).cutover_ms(&id), None);
+            assert_eq!(tables(&store).legacy_rows(&id), 0, "nothing exposed");
+            timing.round(SPACE, records(10), true, false).await.unwrap();
+            assert_eq!(tables(&store).legacy_rows(&id), 10);
+            assert_eq!(tables(&store).staged(), 0, "staging cleaned up");
+        }
+
+        #[tokio::test]
+        async fn a_failed_final_chunk_exposes_nothing() {
+            let (store, timing, count) = chunked();
+            store.fault("stage", count - 1, false);
+            assert!(timing.round(SPACE, records(10), true, false).await.is_err());
+            let id = first_seen::space_id(SPACE);
+            assert_eq!(tables(&store).legacy_rows(&id), 0);
+            assert!(matches!(
+                store
+                    .record(&id, &first_seen::Request::round(vec![], true, false, false))
+                    .await
+                    .unwrap(),
+                first_seen::Reply::NeedsSnapshot { .. }
+            ));
+            timing.round(SPACE, records(10), true, false).await.unwrap();
+            assert_eq!(tables(&store).legacy_rows(&id), 10);
+        }
+
+        #[tokio::test]
+        async fn a_failed_publish_exposes_nothing() {
+            let (store, timing, _) = chunked();
+            store.fault("publish", 0, false);
+            assert!(timing.round(SPACE, records(10), true, false).await.is_err());
+            let id = first_seen::space_id(SPACE);
+            assert_eq!(tables(&store).cutover_ms(&id), None);
+            assert_eq!(tables(&store).legacy_rows(&id), 0);
+            timing.round(SPACE, records(10), true, false).await.unwrap();
+            assert_eq!(tables(&store).legacy_rows(&id), 10);
+        }
+
+        #[tokio::test]
+        async fn a_manifest_mismatch_drops_the_snapshot() {
+            let store = MemoryStore::default();
+            let snapshot = "ab".repeat(32);
+            for request in [
+                first_seen::Request::Manifest {
+                    snapshot: snapshot.clone(),
+                    chunks: 1,
+                    hash: first_seen::manifest_hash(&[new_key("a"), new_key("b")]),
+                },
+                first_seen::Request::Stage {
+                    snapshot: snapshot.clone(),
+                    chunk: 0,
+                    keys: vec![new_key("a")],
+                },
+            ] {
+                store.record("s", &request).await.unwrap();
+            }
+            assert!(matches!(
+                store
+                    .record("s", &first_seen::Request::Publish { snapshot })
+                    .await
+                    .unwrap(),
+                first_seen::Reply::Mismatch { .. }
+            ));
+            assert_eq!(tables(&store).cutover_ms("s"), None);
+            assert_eq!(tables(&store).legacy_rows("s"), 0);
+            assert_eq!(tables(&store).staged(), 0);
+        }
+
+        #[tokio::test]
+        async fn a_publish_retry_after_success_changes_nothing() {
+            let (store, timing, _) = chunked();
+            *store.clock.lock().unwrap() = Some(1_000);
+            store.fault("publish", 0, true);
+            assert!(timing.round(SPACE, records(10), true, false).await.is_err());
+            let id = first_seen::space_id(SPACE);
+            assert_eq!(tables(&store).cutover_ms(&id), Some(1_000));
+            *store.clock.lock().unwrap() = Some(2_000);
+            timing.round(SPACE, records(10), true, false).await.unwrap();
+            let snapshot = first_seen::manifest_hash(
+                &records(10)
+                    .iter()
+                    .filter_map(first_seen::Key::of)
+                    .map(|key| first_seen::NewKey { key, role: None })
+                    .collect::<Vec<_>>(),
+            );
+            assert!(matches!(
+                store
+                    .record(&id, &first_seen::Request::Publish { snapshot })
+                    .await
+                    .unwrap(),
+                first_seen::Reply::Published { .. }
+            ));
+            assert_eq!(tables(&store).cutover_ms(&id), Some(1_000));
+            assert_eq!(tables(&store).legacy_rows(&id), 10);
+            assert_eq!(tables(&store).seen(&id, "crate-3").unwrap().seen_ms, 1_000);
+        }
+
+        #[test]
+        fn manifest_hash_matches_the_worker() {
+            let key = |repo: &str, collection: &str, rkey: &str, cid: &str, role: Option<&str>| {
+                first_seen::NewKey {
+                    key: first_seen::Key {
+                        repo: repo.into(),
+                        collection: collection.into(),
+                        rkey: rkey.into(),
+                        cid: cid.into(),
+                    },
+                    role: role.map(str::to_owned),
+                }
+            };
+            // The same keys and value as tests/projects-policy-worker.mjs.
+            let keys = [
+                key(
+                    "did:plc:b",
+                    MEMBER_COLLECTION,
+                    "did:plc:z",
+                    "c2",
+                    Some("admin"),
+                ),
+                key("did:plc:a", COLLECTION, "crate-1", "c1", None),
+            ];
+            assert_eq!(
+                first_seen::manifest_hash(&keys),
+                "c0b7a646ce7fc7581c7962d61e1081737b34587fb50d5a585f538efdcd55cdc6"
+            );
+        }
+
+        #[tokio::test]
+        async fn abandoned_staging_expires() {
+            let store = MemoryStore::default();
+            *store.clock.lock().unwrap() = Some(1_000);
+            store
+                .record(
+                    "s",
+                    &first_seen::Request::Stage {
+                        snapshot: "cd".repeat(32),
+                        chunk: 0,
+                        keys: vec![new_key("a")],
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(tables(&store).staged(), 1);
+            *store.clock.lock().unwrap() = Some(1_001 + first_seen::STAGING_TTL_MS);
+            store
+                .record(
+                    "t",
+                    &first_seen::Request::round(vec![], false, false, false),
+                )
+                .await
+                .unwrap();
+            assert_eq!(tables(&store).staged(), 0);
+        }
+
+        #[tokio::test]
+        async fn table_loss_fails_closed_for_a_space_nobody_remembers() {
+            let store = Arc::new(MemoryStore::default());
+            let timing = first_seen::Timing::new(store.clone());
+            timing.round(SPACE, records(2), true, false).await.unwrap();
+            // Not in this process's memory, and not in the space index.
+            timing.restart();
+            store.lose_tables();
+            assert_eq!(
+                timing.round(SPACE, records(2), true, false).await.err(),
+                Some(BoardError::TimingLost)
+            );
+            // A Space that never cut over still starts normally.
+            timing
+                .round("at:space/did:plc:x/y/new", records(1), true, false)
+                .await
+                .unwrap();
+        }
+
+        #[tokio::test]
+        async fn a_live_write_whose_timing_fails_is_not_acknowledged_or_applied() {
+            let fixture = Fixture::new().await;
+            let good = fixture.view().await;
+            fixture.store.fault("live", 0, false);
+            assert_eq!(
+                fixture
+                    .member(ADMIN)
+                    .access("crate", Some(save(1, "1")))
+                    .await,
+                Err(BoardError::TimingUnavailable)
+            );
+            // The PDS has the record, but it has no time, so it isn't applied.
+            fixture
+                .store
+                .failing
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(fixture.view().await, good);
+            fixture
+                .store
+                .failing
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            // The client retries: one record, one time, a normal answer.
+            let retried = fixture
+                .member(ADMIN)
+                .access("crate", Some(save(1, "1")))
+                .await
+                .unwrap();
+            assert_eq!(guide_versions(&retried), ["1"]);
+            let seen = tables(&fixture.store).seen(&fixture.space_id(), "crate-1");
+            assert!(seen.is_some());
+            assert_eq!(guide_versions(&fixture.view().await), ["1"]);
+            assert_eq!(
+                tables(&fixture.store).seen(&fixture.space_id(), "crate-1"),
+                seen
+            );
+        }
+
+        #[tokio::test]
+        async fn a_retry_after_a_lost_acknowledgement_is_consistent() {
+            let fixture = Fixture::new().await;
+            // Timed, but the reply is lost, so the client sees a 503.
+            fixture.store.fault("live", 0, true);
+            assert_eq!(
+                fixture
+                    .member(ADMIN)
+                    .access("crate", Some(save(1, "1")))
+                    .await,
+                Err(BoardError::TimingUnavailable)
+            );
+            let seen = tables(&fixture.store).seen(&fixture.space_id(), "crate-1");
+            assert!(seen.is_some());
+            let retried = fixture
+                .member(ADMIN)
+                .access("crate", Some(save(1, "1")))
+                .await
+                .unwrap();
+            assert_eq!(guide_versions(&retried), ["1"]);
+            assert_eq!(retried.get("ignored_events"), None);
+            assert_eq!(
+                tables(&fixture.store).seen(&fixture.space_id(), "crate-1"),
+                seen
+            );
+            let records = fixture.space.fixture_records.lock().unwrap();
+            assert_eq!(
+                records
+                    .as_ref()
+                    .unwrap()
+                    .iter()
+                    .filter(|row| row.collection == COLLECTION && row.rkey == "crate-1")
+                    .count(),
+                1
+            );
+        }
+
+        #[tokio::test]
+        async fn an_outage_keeps_the_last_good_board_until_recovery() {
+            let fixture = Fixture::new().await;
+            let good = fixture.view().await;
+            fixture
+                .store
+                .failing
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            fixture.write_around(
+                ADMIN,
+                "crate-1",
+                guide_event(1, "1", "2026-12-01T00:00:00Z"),
+            );
+            assert_eq!(fixture.view().await, good, "untimed records wait");
+            assert_eq!(
+                fixture
+                    .member(ADMIN)
+                    .access("crate", Some(save(2, "2")))
+                    .await,
+                Err(BoardError::TimingUnavailable)
+            );
+            fixture
+                .store
+                .failing
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(guide_versions(&fixture.view().await), ["1"]);
+        }
+
+        #[tokio::test]
+        async fn without_a_last_good_board_an_outage_is_an_error() {
+            let fixture = Fixture::new().await;
+            fixture.space.timing.restart();
+            fixture
+                .store
+                .failing
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(
+                fixture.owner().access("crate", None).await,
+                Err(BoardError::TimingUnavailable)
+            );
+        }
+
+        #[tokio::test]
+        async fn table_loss_fails_closed_until_restored() {
+            let fixture = Fixture::new().await;
+            fixture
+                .member(ADMIN)
+                .access("crate", Some(save(1, "1")))
+                .await
+                .unwrap();
+            let good = fixture.view().await;
+            let snapshot = fixture.store.snapshot();
+            fixture.store.lose_tables();
+            let lost = fixture.view().await;
+            assert_eq!(lost["timing_notice"], first_seen::LOST_NOTICE);
+            assert_eq!(guide_versions(&lost), ["1"], "the last good board");
+            assert_eq!(
+                fixture
+                    .member(ADMIN)
+                    .access("crate", Some(save(2, "2")))
+                    .await,
+                Err(BoardError::TimingLost)
+            );
+            // After a restart there is no last good board: a clear error.
+            fixture.space.timing.restart();
+            assert_eq!(
+                fixture.owner().access("crate", None).await,
+                Err(BoardError::TimingLost)
+            );
+            // Point-in-time recovery brings the old history back.
+            fixture.store.restore(snapshot);
+            assert_eq!(fixture.view().await, good);
+            fixture
+                .member(ADMIN)
+                .access("crate", Some(save(2, "2")))
+                .await
+                .unwrap();
+        }
+
+        #[tokio::test]
+        async fn table_loss_then_an_operator_reset_shows_a_notice() {
+            let fixture = Fixture::new().await;
+            fixture.view().await;
+            fixture.store.lose_tables();
+            assert_eq!(
+                fixture.view().await["timing_notice"],
+                first_seen::LOST_NOTICE
+            );
+            // Still lost on every later round: never reinitialized by itself.
+            assert_eq!(
+                fixture.view().await["timing_notice"],
+                first_seen::LOST_NOTICE
+            );
+            fixture
+                .store
+                .operator_reset(&fixture.space_id(), 1_765_843_200_000);
+            let view = fixture.view().await;
+            assert_eq!(
+                view["timing_notice"],
+                "timing history was reset on 2025-12-16"
+            );
+            fixture
+                .member(ADMIN)
+                .access("crate", Some(save(1, "1")))
+                .await
+                .unwrap();
+            assert_eq!(
+                fixture
+                    .member(HUMAN)
+                    .access("crate", None)
+                    .await
+                    .unwrap()
+                    .get("timing_notice"),
+                None
+            );
+        }
+
+        #[test]
+        fn effective_time_caps_backdating_and_never_moves_a_board_back() {
+            let seen = |seen_ms, legacy| Seen {
+                seen_ms,
+                batch: if legacy { 0 } else { 3 },
+                legacy,
+                role: None,
+            };
+            let cutover = 1_765_843_200_000; // 2025-12-16T00:00:00Z
+            let clock = millis(cutover + 60_000);
+            // Legacy: text unchanged unless later than the cutover.
+            assert_eq!(
+                effective_at("2025-12-01T00:00:00Z", &seen(cutover, true), Some(&clock)).0,
+                "2025-12-01T00:00:00Z"
+            );
+            assert_eq!(
+                effective_at("2030-01-01T00:00:00Z", &seen(cutover, true), None).1,
+                Some(millis(cutover))
+            );
+            // New: min(at, first seen), never before the board clock.
+            assert_eq!(
+                effective_at(
+                    "2020-01-01T00:00:00Z",
+                    &seen(cutover + 120_000, false),
+                    Some(&clock)
+                )
+                .1,
+                Some(clock)
+            );
+            assert_eq!(
+                effective_at(
+                    "2030-01-01T00:00:00Z",
+                    &seen(cutover + 120_000, false),
+                    None
+                )
+                .1,
+                Some(millis(cutover + 120_000))
+            );
+            assert_eq!(
+                effective_at("garbage", &seen(cutover + 5, false), None).1,
+                Some(millis(cutover + 5))
+            );
+        }
+
+        #[test]
+        fn same_revision_candidates_order_stably_and_late_batches_append() {
+            let candidate =
+                |board: &str, revision: u64, author: &str, cid: &str, batch: u64, at: &str| {
+                    let change: Change = serde_json::from_value(json!({
+                        "revision": revision, "operation": {"action": "future",
+                        "change": {"kind": "add", "item": "x", "title": "X", "note": "n"}}
+                    }))
+                    .unwrap();
+                    Candidate {
+                        event: Event {
+                            board: board.into(),
+                            change,
+                            at: at.into(),
+                        },
+                        author: author.into(),
+                        cid: cid.into(),
+                        seen: Seen {
+                            seen_ms: FAR_FUTURE_MS,
+                            batch,
+                            legacy: batch == 0,
+                            role: None,
+                        },
+                    }
+                };
+            let make = || {
+                vec![
+                    candidate("a", 1, "did:plc:z", "c2", 2, "2026-01-01T00:00:00Z"),
+                    candidate("a", 1, "did:plc:y", "c9", 2, "2026-01-01T00:00:00Z"),
+                    candidate("a", 1, "did:plc:y", "c1", 2, "2026-01-01T00:00:00Z"),
+                    candidate("a", 1, "did:plc:x", "c0", 3, "2026-01-01T00:00:00Z"),
+                    // Delayed: seen in a late batch, claims an early time.
+                    candidate("b", 1, "did:plc:x", "c0", 4, "2000-01-01T00:00:00Z"),
+                    candidate("c", 1, "did:plc:x", "c0", 0, "2026-06-01T00:00:00Z"),
+                ]
+            };
+            let order = |events: Vec<Candidate>| {
+                interleave_by_time(events)
+                    .into_iter()
+                    .map(|c| format!("{}:{}:{}", c.event.board, c.author, c.cid))
+                    .collect::<Vec<_>>()
+            };
+            let expected = order(make());
+            let mut reversed = make();
+            reversed.reverse();
+            assert_eq!(order(reversed), expected);
+            assert_eq!(
+                expected,
+                [
+                    "c:did:plc:x:c0",
+                    "a:did:plc:y:c1",
+                    "a:did:plc:y:c9",
+                    "a:did:plc:z:c2",
+                    "a:did:plc:x:c0",
+                    "b:did:plc:x:c0",
+                ]
+            );
+        }
     }
 }

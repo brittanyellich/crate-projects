@@ -285,7 +285,10 @@ pub(crate) fn web_result(result: Result<Value, Error>) -> impl IntoResponse {
                 Error::Conflict => StatusCode::CONFLICT,
                 Error::Invalid => StatusCode::UNPROCESSABLE_ENTITY,
                 Error::Storage | Error::InvitationIncomplete => StatusCode::INTERNAL_SERVER_ERROR,
-                Error::OwnerRequired | Error::CatalogRequired => StatusCode::SERVICE_UNAVAILABLE,
+                Error::OwnerRequired
+                | Error::CatalogRequired
+                | Error::TimingUnavailable
+                | Error::TimingLost => StatusCode::SERVICE_UNAVAILABLE,
             };
             (status, json!({"error": message(error)}))
         }
@@ -311,6 +314,12 @@ pub(crate) fn message(error: Error) -> &'static str {
         Error::OwnerRequired => "The Space owner must sign in after the service restarts.",
         Error::CatalogRequired => {
             "The Space owner must write the catalog record to the private Space."
+        }
+        Error::TimingUnavailable => {
+            "Board timing is briefly unavailable, so changes can't be saved. Try again shortly."
+        }
+        Error::TimingLost => {
+            "Board timing history is unavailable; an operator must restore or reset it."
         }
     }
 }

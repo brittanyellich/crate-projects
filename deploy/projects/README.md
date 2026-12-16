@@ -146,3 +146,139 @@ connector again, and withdraw its Space membership. Confirm the withdrawn
 connector loses access at both the MCP and refresh endpoints. Finally, revoke
 a separate fixture connector through OAuth and verify that its current access
 and refresh tokens no longer work while another connector remains usable.
+
+### Board timing (first-seen times)
+
+Replay no longer trusts a record's own `at` by itself (option C of
+`docs/design/lease-time-trust.md`, PR #58). Timing requests go to
+`POST http://projects-policy-store.internal/first-seen/<space-id>`, where
+`<space-id>` is the space index's hashed Space id. The `ProjectsPolicyStore`
+entrypoint passes them to the `ProjectsContainer` Durable Object. The store is
+only used with `PROJECTS_POLICY_WORKER=1`, when the outbound interception is
+already installed. Local runs use an in-process store with the same rules.
+
+Storage (no secrets, no tokens):
+
+- SQL: `first_seen(space_id, repo, collection, rkey, cid → seen_ms, batch, legacy, member_role)`,
+  `space_cutover(space_id → cutover_ms, reset_ms, next_batch)`, `meta(table_epoch, origin)`,
+  and staging: `first_seen_manifest`, `first_seen_chunk`, `first_seen_staging`.
+- Key-value entries, outside the SQL tables: `first-seen-epoch-v1` (the tables
+  have existed) and `first-seen-cutover-v1:<space-id>` (that Space has cut over).
+
+**Rounds.** After a Space's cutover, each verified round sends the keys
+(`repo, collection, rkey, cid`) this process hasn't timed. In one
+`transactionSync` the object gives every new key the same `seen_ms` (its own
+clock) and the next batch number (`INSERT OR IGNORE`), and returns the stored
+row for every key sent. Retries and concurrent rounds get one time per key.
+Requests are split to stay under 1 MB (the Worker accepts up to 4 MB). A round
+too large for one request becomes consecutive batches, in key order.
+
+Replay uses `effective(e) = max(board_clock, min(e.at, first_seen(e)))`.
+Same-revision candidates sort by (batch, repo DID, CID). Boards interleave by
+(batch, time), so a late batch can only append. A record without a stored time
+is never applied. Roles are judged as of each record's batch: an agent-guide
+edit, or any event by a member the owner removed, is skipped (and counted as
+ignored) unless the owner's member record made the author an admin before
+that batch and didn't change it in the same batch. A grant is not retroactive
+within its batch. A replaced member record's old version can't be read again,
+so the store keeps `member_role` for member rows. If the latest owner member
+version disappears with nothing in its place, its role is treated as unknown
+(not admin). This replaces the design's synthesized tombstone keys.
+
+**Live writes.** A record's CID is only known after the PDS accepts it, so it
+can't be timed first. The fail-safe order is used instead: writes are refused
+up front unless the round just timed successfully. After the PDS write,
+Projects records the key as its own batch *before* answering. If that fails,
+the client gets a retryable `503` and never a success. The record stays
+untimed, so it is not applied, until a later round times it. Its stored time
+can then only be later than the write, so `min(at, first_seen)` is unchanged
+or later, and the board clock never moves back. A late time can only shorten
+the writer's own lease. A client retry of the same change finds its record
+already present and timed. It gets the board as it is, without a second write
+or a second time.
+
+**Migration (the first snapshot).** A Space with no cutover row answers a
+complete round with `needs_snapshot`. A partial round gets `pending` and never
+cuts over. The client then:
+
+1. sends a manifest: snapshot id, chunk count, and SHA-256 over the sorted key list
+   (`repo, collection, rkey, cid, role`, one per line). The snapshot id is that hash,
+   so a restarted attempt resumes the same staging;
+2. stages each chunk (`INSERT OR IGNORE`, so a retried chunk is idempotent);
+3. publishes. One transaction checks that the manifest exists, that every chunk
+   arrived (else `incomplete`, keeping staging), and that the staged keys hash to
+   the manifest (else `mismatch`, dropping staging). It then moves the staged rows
+   into `first_seen` as legacy (`batch 0`, `seen_ms = cutover_ms`) and writes
+   `space_cutover`. Publishing again after success returns `published` and
+   changes nothing.
+
+Nothing staged is read by rounds or replay before publish. If a chunk or the
+publish fails, nothing is exposed, and the next round resumes or restarts.
+Staging older than an hour is deleted on every request. Legacy rows keep main's
+order, tie-break and authorization. Their `at` is only capped at the cutover.
+
+**Outage.** If the store can't be reached, new records stay pending. The board
+serves the last good round read-only, and writes get a retryable `503`.
+
+**Loss fails closed.** If the tables are missing while `first-seen-epoch-v1`
+exists, they are recreated with a new epoch and `origin = recreated`. A Space
+is then `lost` if any of these hold: it has a `first-seen-cutover-v1:<space-id>`
+entry, this process has timed it, or the space index lists it. Losing the
+tables can't make a Space look new. A lost Space serves the last good state
+(or an error after a restart). Writes are refused, and the owner sees "Board
+timing history is unavailable; an operator must restore or reset it". Nothing
+restores or resets by itself. Only if the whole object's storage is lost
+(the marker too) is everything treated as new. That is the case PITR exists for.
+
+#### Operator recovery
+
+Both paths are operator actions. Neither is triggered from the app.
+
+**Reset one Space (loses its timing history).** In
+[Data Studio](https://developers.cloudflare.com/durable-objects/observability/data-studio/)
+(Workers Platform Admin or Editor role, audit-logged), open the `ProjectsContainer`
+object `project.crate.social` and run:
+
+```sql
+INSERT OR REPLACE INTO space_cutover (space_id, cutover_ms, reset_ms, next_batch)
+VALUES ('<space-id>', NULL, <now in ms>, 1);
+```
+
+The `<space-id>` is in the log line `timing history for <space> is unavailable (first-seen id …)`.
+The next complete round snapshots that Space's current records as legacy.
+After that, the owner sees "timing history was reset on <date>".
+
+**Point-in-time recovery of the whole object.** This uses Cloudflare's
+documented [PITR API](https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/)
+(`getBookmarkForTime`, `onNextSessionRestoreBookmark`, last 30 days). That API
+runs only inside the Durable Object, and this Worker deliberately has no way to
+call it. An operator must ship a reviewed, temporary Worker version that calls
+it once for `project.crate.social`, record the undo bookmark from
+`getCurrentBookmark()`, then redeploy the normal Worker.
+
+Blast radius: PITR restores **the entire object's storage**, not only timing:
+
+- owner policy grants (`projects-owner-policy-v1*`)
+- browser sessions and MCP connector sessions
+- the space index
+- the active image key (`active-image`), so the next start may restart the container
+- the jti store, if #60 lands
+
+Anything written after the restore point is gone: grants, sign-ins, index
+entries, and first-seen rows.
+
+**Before reopening writes after either path,** check:
+
+1. `SELECT * FROM meta`: `table_epoch` and `origin` are what you expect (a restore
+   brings back the old epoch; a reset keeps the current one).
+2. `SELECT space_id, cutover_ms, reset_ms, next_batch FROM space_cutover`: one row
+   per active Space, each with a non-null `cutover_ms` once its next round has run,
+   and a `first-seen-cutover-v1:<space-id>` entry for each.
+3. Sample `first_seen` for a busy Space against its board history:
+   `SELECT rkey, seen_ms, batch, legacy FROM first_seen WHERE space_id = ? ORDER BY batch DESC LIMIT 20`.
+   Recent events should have batches in order, and no recent event should be legacy
+   unless that Space was just reset.
+4. Sessions: browser and connector sign-ins after the restore point are gone, so
+   expect people and agents to sign in again.
+5. Grants: if owner policy grants rolled back, each affected owner must re-consent
+   at `/auth/policy` before membership changes work.

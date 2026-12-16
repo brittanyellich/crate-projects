@@ -53,6 +53,7 @@ use crate::{
     mcp::Catalog,
 };
 
+mod first_seen;
 mod goal_page;
 pub(crate) mod pds;
 mod private;
