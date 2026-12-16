@@ -1183,3 +1183,501 @@ async fn agent_guide_crafts_are_pinned_human_edited_and_served_by_role() {
     assert!(capped.contains("Call get_agent_guide for the full text."));
     assert!(!capped.contains("## Your role"));
 }
+struct Crew {
+    state: store::State,
+    human: String,
+    agent: String,
+    rival: String,
+    human_did: String,
+    agent_did: String,
+    rival_did: String,
+}
+
+fn crew() -> Crew {
+    use store::{Member, Role, seed};
+    let human = Member::demo("Brittany", Role::Human);
+    let mut agent = Member::demo("Otto", Role::Agent);
+    agent.principal = Some(human.did.clone());
+    let rival = Member::demo("Rival", Role::Agent);
+    let outsider = Member::demo("Outsider", Role::Human);
+    let crew = (
+        human.token.clone(),
+        agent.token.clone(),
+        rival.token.clone(),
+        human.did.clone(),
+        agent.did.clone(),
+        rival.did.clone(),
+    );
+    let mut state = seed::state(human, agent, outsider);
+    state
+        .boards
+        .get_mut("crate")
+        .unwrap()
+        .members
+        .push(rival.did.clone());
+    state.members.push(rival);
+    Crew {
+        state,
+        human: crew.0,
+        agent: crew.1,
+        rival: crew.2,
+        human_did: crew.3,
+        agent_did: crew.4,
+        rival_did: crew.5,
+    }
+}
+
+fn future(state: &mut store::State, token: &str, change: Value, at: &str) -> Result<Value, Error> {
+    let revision = state.access(token, "crate", None, at.into()).unwrap()["revision"].clone();
+    let change = serde_json::from_value::<Change>(json!({
+        "revision": revision, "operation": {"action": "future", "change": change}
+    }))
+    .unwrap();
+    state.access(token, "crate", Some(change), at.into())
+}
+
+fn queue(crew: &mut Crew, item: &str, at: &str) {
+    let human = crew.human.clone();
+    future(
+        &mut crew.state,
+        &human,
+        json!({"kind": "add", "item": item, "title": item, "note": "Queued."}),
+        at,
+    )
+    .unwrap();
+}
+
+#[test]
+fn leases_block_rivals_and_expire_into_a_released_timeline_entry() {
+    let mut crew = crew();
+    let (agent, rival) = (crew.agent.clone(), crew.rival.clone());
+    queue(&mut crew, "fix-login", "2026-12-15T10:00:00Z");
+    let lease = json!({"kind": "lease", "item": "fix-login", "minutes": 20});
+    let claimed = future(
+        &mut crew.state,
+        &agent,
+        lease.clone(),
+        "2026-12-15T10:00:00Z",
+    )
+    .unwrap();
+    let item = &claimed["future"]["fix-login"];
+    assert_eq!(item["status"], "in_progress");
+    assert_eq!(item["owner"], crew.agent_did.as_str());
+    assert_eq!(item["claimed_at"], "2026-12-15T10:00:00Z");
+    assert_eq!(item["lease_expires_at"], "2026-12-15T10:20:00+00:00");
+    assert_eq!(
+        future(
+            &mut crew.state,
+            &rival,
+            lease.clone(),
+            "2026-12-15T10:05:00Z"
+        ),
+        Err(Error::Conflict)
+    );
+    for minutes in [0, 241] {
+        assert_eq!(
+            future(
+                &mut crew.state,
+                &agent,
+                json!({"kind": "lease", "item": "fix-login", "minutes": minutes}),
+                "2026-12-15T10:05:00Z"
+            ),
+            Err(Error::Invalid)
+        );
+    }
+    let extended = future(
+        &mut crew.state,
+        &agent,
+        json!({"kind": "lease", "item": "fix-login"}),
+        "2026-12-15T10:10:00Z",
+    )
+    .unwrap();
+    let item = &extended["future"]["fix-login"];
+    assert_eq!(item["lease_expires_at"], "2026-12-15T10:40:00+00:00");
+    assert_eq!(item["claimed_at"], "2026-12-15T10:00:00Z");
+    assert_eq!(item["updates"].as_array().unwrap().len(), 2);
+
+    let read = |state: &mut store::State, at: &str| {
+        state.access(&rival, "crate", None, at.into()).unwrap()["future"]["fix-login"].clone()
+    };
+    assert_eq!(
+        read(&mut crew.state, "2026-12-15T10:39:59Z")["status"],
+        "in_progress"
+    );
+    let lapsed = read(&mut crew.state, "2026-12-15T11:30:00Z");
+    assert_eq!(lapsed["status"], "queued");
+    assert!(lapsed["owner"].is_null() && lapsed["claimed_by"].is_null());
+    assert!(lapsed.get("lease_expires_at").is_none());
+    let entry = lapsed["updates"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()
+        .clone();
+    assert_eq!(entry["note"], "Lease expired; released");
+    assert_eq!(entry["lease_expired"], true);
+    assert_eq!(entry["author"], crew.agent_did.as_str());
+    assert_eq!(entry["at"], "2026-12-15T10:40:00+00:00");
+    // Noticing the lapse later records the same entry.
+    assert_eq!(
+        read(&mut crew.state, "2026-12-16T09:00:00Z")["updates"],
+        lapsed["updates"]
+    );
+
+    let taken = future(&mut crew.state, &rival, lease, "2026-12-15T11:31:00Z").unwrap();
+    let updates = taken["future"]["fix-login"]["updates"].as_array().unwrap();
+    assert_eq!(
+        taken["future"]["fix-login"]["owner"],
+        crew.rival_did.as_str()
+    );
+    assert_eq!(
+        updates
+            .iter()
+            .filter(|update| update["lease_expired"] == true)
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn expired_lease_on_an_assigned_item_keeps_the_assignment() {
+    let mut crew = crew();
+    let (human, agent) = (crew.human.clone(), crew.agent.clone());
+    let agent_did = crew.agent_did.clone();
+    future(
+        &mut crew.state,
+        &human,
+        json!({"kind": "add", "item": "docs", "title": "Docs", "owner": agent_did, "note": "Yours."}),
+        "2026-12-15T10:00:00Z",
+    )
+    .unwrap();
+    future(
+        &mut crew.state,
+        &agent,
+        json!({"kind": "lease", "item": "docs", "minutes": 5}),
+        "2026-12-15T10:00:00Z",
+    )
+    .unwrap();
+    let item = crew
+        .state
+        .access(&agent, "crate", None, "2026-12-15T11:00:00Z".into())
+        .unwrap()["future"]["docs"]
+        .clone();
+    assert_eq!(item["owner"], agent_did.as_str());
+    assert!(item["claimed_by"].is_null());
+    assert_eq!(item["status"], "queued");
+}
+
+#[test]
+fn update_block_and_done_are_owner_only_attributed_and_validated() {
+    let mut crew = crew();
+    let (agent, rival) = (crew.agent.clone(), crew.rival.clone());
+    let at = "2026-12-15T10:00:00Z";
+    queue(&mut crew, "ship", at);
+    future(
+        &mut crew.state,
+        &agent,
+        json!({"kind": "lease", "item": "ship"}),
+        at,
+    )
+    .unwrap();
+
+    let report = json!({"kind": "report", "item": "ship", "status": "in_progress",
+        "note": "Tests pass locally.", "evidence": ["https://example.com/run/1"]});
+    assert_eq!(
+        future(&mut crew.state, &rival, report.clone(), at),
+        Err(Error::Forbidden)
+    );
+    let reported = future(&mut crew.state, &agent, report, at).unwrap();
+    let last = reported["future"]["ship"]["updates"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()
+        .clone();
+    assert_eq!(last["evidence"], json!(["https://example.com/run/1"]));
+    assert_eq!(last["author"], crew.agent_did.as_str());
+    let participant = reported["participants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|person| person["did"] == crew.agent_did.as_str())
+        .unwrap()
+        .clone();
+    assert_eq!(participant["principal"]["label"], "Brittany");
+    assert_eq!(
+        future(
+            &mut crew.state,
+            &agent,
+            json!({"kind": "report", "item": "ship", "status": "done", "note": "Skip."}),
+            at
+        ),
+        Err(Error::Invalid)
+    );
+
+    for evidence in [
+        json!([]),
+        json!(["http://example.com/pr/1"]),
+        json!(["not a url"]),
+    ] {
+        assert_eq!(
+            future(
+                &mut crew.state,
+                &agent,
+                json!({"kind": "finish", "item": "ship", "evidence": evidence}),
+                at
+            ),
+            Err(Error::Invalid)
+        );
+    }
+    let done = future(
+        &mut crew.state,
+        &agent,
+        json!({"kind": "finish", "item": "ship",
+            "evidence": ["https://github.com/brittanyellich/crate-projects/pull/8"]}),
+        "2026-12-15T10:15:00Z",
+    )
+    .unwrap();
+    let item = &done["future"]["ship"];
+    assert_eq!(item["status"], "done");
+    assert_eq!(item["done_at"], "2026-12-15T10:15:00Z");
+    assert!(item.get("lease_expires_at").is_none());
+    // Done items never lapse.
+    let later = crew
+        .state
+        .access(&agent, "crate", None, "2026-12-16T10:00:00Z".into())
+        .unwrap();
+    assert_eq!(later["future"]["ship"]["status"], "done");
+}
+
+#[test]
+fn block_routes_people_needs_to_the_principal_and_agent_needs_to_help_wanted() {
+    let mut crew = crew();
+    let (human, agent, rival) = (crew.human.clone(), crew.agent.clone(), crew.rival.clone());
+    let at = "2026-12-15T10:00:00Z";
+    for item in ["deploy", "review", "pair"] {
+        queue(&mut crew, item, at);
+    }
+    future(
+        &mut crew.state,
+        &agent,
+        json!({"kind": "lease", "item": "deploy"}),
+        at,
+    )
+    .unwrap();
+    future(
+        &mut crew.state,
+        &agent,
+        json!({"kind": "lease", "item": "review"}),
+        at,
+    )
+    .unwrap();
+    future(
+        &mut crew.state,
+        &rival,
+        json!({"kind": "lease", "item": "pair"}),
+        at,
+    )
+    .unwrap();
+    future(
+        &mut crew.state,
+        &agent,
+        json!({"kind": "block", "item": "deploy", "reason": "Need a prod token.", "needs": "person"}),
+        at,
+    )
+    .unwrap();
+    future(
+        &mut crew.state,
+        &agent,
+        json!({"kind": "block", "item": "review", "reason": "Need a second reviewer.", "needs": "agent"}),
+        at,
+    )
+    .unwrap();
+    let blocked = future(
+        &mut crew.state,
+        &rival,
+        json!({"kind": "block", "item": "pair", "reason": "Need anyone.", "needs": "person"}),
+        at,
+    )
+    .unwrap();
+
+    let needs = blocked["needs_you"].as_array().unwrap();
+    let entry = |item: &str| needs.iter().find(|entry| entry["item"] == item).cloned();
+    let deploy = entry("deploy").unwrap();
+    assert_eq!(deploy["kind"], "blocked");
+    assert_eq!(deploy["needs"], "person");
+    assert_eq!(deploy["addressed_to"], crew.human_did.as_str());
+    assert_eq!(deploy["note"], "Need a prod token.");
+    // The rival has no principal, so any human can unblock it.
+    let pair = entry("pair").unwrap();
+    assert!(pair.get("addressed_to").is_none());
+    assert!(entry("review").is_none());
+    let help = blocked["help_wanted"].as_array().unwrap();
+    assert_eq!(help.len(), 1);
+    assert_eq!(help[0]["item"], "review");
+
+    let item = &blocked["future"]["deploy"];
+    assert_eq!(item["status"], "blocked");
+    assert_eq!(item["owner"], crew.agent_did.as_str());
+    assert!(item.get("lease_expires_at").is_none());
+    // Blocked work waits for its human instead of lapsing.
+    let later = crew
+        .state
+        .access(&human, "crate", None, "2026-12-16T10:00:00Z".into())
+        .unwrap();
+    assert_eq!(later["future"]["deploy"]["status"], "blocked");
+    let resumed = future(
+        &mut crew.state,
+        &agent,
+        json!({"kind": "lease", "item": "deploy"}),
+        "2026-12-16T10:00:00Z",
+    )
+    .unwrap();
+    assert_eq!(resumed["future"]["deploy"]["status"], "in_progress");
+    assert!(resumed["future"]["deploy"].get("blocker").is_none());
+}
+
+#[tokio::test]
+async fn agents_work_the_claim_loop_through_mcp_tools() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("private");
+    Store::init(&path).unwrap();
+    let data: Value =
+        serde_json::from_slice(&std::fs::read(path.join("board.json")).unwrap()).unwrap();
+    let token = |index: usize| data["members"][index]["token"].as_str().unwrap();
+    let human = Mcp {
+        store: Store::open(&path).unwrap(),
+        token: token(0).into(),
+        role: None,
+        board: None,
+    };
+    let agent = Mcp {
+        store: Store::open(&path).unwrap(),
+        token: token(1).into(),
+        role: None,
+        board: None,
+    };
+    let viewer = data["members"][1]["did"].as_str().unwrap();
+
+    let empty = call(&agent, "next_item", json!({"board": "sandbox"}))
+        .await
+        .unwrap();
+    assert!(empty["item"].is_null());
+    assert_eq!(empty["reason"], "No items match these filters.");
+
+    for (item, owner) in [
+        ("older", Value::Null),
+        ("mine", json!(viewer)),
+        ("newer", Value::Null),
+    ] {
+        let revision = call(&human, "read_board", json!({"board": "sandbox"}))
+            .await
+            .unwrap()["revision"]
+            .clone();
+        call(
+            &human,
+            "update_board",
+            json!({"board": "sandbox", "change": {"revision": revision, "operation": {
+                "action": "future", "change": {"kind": "add", "item": item, "title": item, "owner": owner, "note": "Queued."}
+            }}}),
+        )
+        .await
+        .unwrap();
+    }
+    let next = call(&agent, "next_item", json!({"board": "sandbox"}))
+        .await
+        .unwrap();
+    assert_eq!(next["item"]["id"], "mine");
+    let next = call(
+        &agent,
+        "next_item",
+        json!({"board": "sandbox", "filters": {"unassigned_only": true}}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(next["item"]["id"], "older");
+
+    let claimed = call(
+        &agent,
+        "claim",
+        json!({"board": "sandbox", "item": "older", "lease_minutes": 45}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(claimed["item"]["id"], "older");
+    assert_eq!(claimed["item"]["claimed_by"], viewer);
+    assert!(claimed["item"]["lease_expires_at"].is_string());
+    assert_eq!(
+        call(
+            &human,
+            "claim",
+            json!({"board": "sandbox", "item": "older"})
+        )
+        .await,
+        Err(Error::Conflict)
+    );
+    let next = call(
+        &human,
+        "next_item",
+        json!({"board": "sandbox", "filters": {"unassigned_only": true}}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(next["item"]["id"], "newer");
+
+    let revision = claimed["revision"].as_u64().unwrap();
+    let heartbeat =
+        json!({"board": "sandbox", "item": "older", "revision": revision, "request_id": "beat-1"});
+    let beat = call(&agent, "heartbeat", heartbeat.clone()).await.unwrap();
+    assert_eq!(beat["revision"], revision + 1);
+    let again = call(&agent, "heartbeat", heartbeat).await.unwrap();
+    assert_eq!(again["revision"], revision + 1);
+
+    call(
+        &agent,
+        "update",
+        json!({"board": "sandbox", "item": "older", "status": "in_progress", "note": "Halfway.", "evidence": ["https://example.com/ci"]}),
+    )
+    .await
+    .unwrap();
+    let blocked = call(
+        &agent,
+        "block",
+        json!({"board": "sandbox", "item": "older", "reason": "Which API key?", "needs": "person"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        blocked["item"]["blocker"]["addressed_to"],
+        data["members"][0]["did"]
+    );
+    call(
+        &agent,
+        "claim",
+        json!({"board": "sandbox", "item": "older"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        call(
+            &agent,
+            "done",
+            json!({"board": "sandbox", "item": "older", "evidence": []})
+        )
+        .await,
+        Err(Error::Invalid)
+    );
+    let done = call(
+        &agent,
+        "done",
+        json!({"board": "sandbox", "item": "older", "evidence": ["https://github.com/brittanyellich/crate-projects/pull/8"], "note": "Merged."}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(done["item"]["status"], "done");
+    assert!(done["item"]["done_at"].is_string());
+    assert_eq!(
+        done["item"]["updates"].as_array().unwrap().last().unwrap()["author"],
+        viewer
+    );
+}

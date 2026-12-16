@@ -446,6 +446,135 @@ fn list_items(board: &Value, filter: &ItemFilter) -> Value {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct NextItem {
+    board: String,
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
+    filters: NextItemFilters,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NextItemFilters {
+    #[serde(default)]
+    status: Vec<String>,
+    #[serde(default)]
+    tag: Option<String>,
+    #[serde(default)]
+    unassigned_only: bool,
+}
+
+/// The best item for the viewer: assigned to it first, then items linked to
+/// a craft matching its role, then the oldest. Items held by others never
+/// qualify.
+fn next_item(board: &Value, args: &NextItem) -> Value {
+    let viewer = board["viewer"].as_str().unwrap_or_default();
+    let statuses: Vec<&str> = if args.filters.status.is_empty() {
+        vec!["queued", "in_progress"]
+    } else {
+        args.filters.status.iter().map(String::as_str).collect()
+    };
+    let linked_to = |item: &Value, wanted: &str| {
+        item["crafts"].as_array().into_iter().flatten().any(|name| {
+            name == wanted
+                || name.as_str().is_some_and(|name| {
+                    board["crafts"][name]["tags"]
+                        .as_array()
+                        .is_some_and(|tags| tags.iter().any(|tag| tag == wanted))
+                })
+        })
+    };
+    let mut held = 0;
+    let mut candidates: Vec<_> = board["future"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(_, item)| {
+            item["status"]
+                .as_str()
+                .is_some_and(|status| statuses.contains(&status))
+                && args
+                    .filters
+                    .tag
+                    .as_deref()
+                    .is_none_or(|tag| linked_to(item, tag))
+        })
+        .filter(|(_, item)| {
+            let free = item["owner"].is_null()
+                || (item["owner"] == viewer && !args.filters.unassigned_only);
+            held += usize::from(!free);
+            free
+        })
+        .collect();
+    candidates.sort_by_key(|(id, item)| {
+        (
+            item["owner"] != viewer,
+            !args
+                .role
+                .as_deref()
+                .is_some_and(|role| linked_to(item, role)),
+            item["updates"][0]["at"]
+                .as_str()
+                .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok()),
+            id.to_string(),
+        )
+    });
+    let help_wanted: Vec<_> = board["help_wanted"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|entry| entry["agent"] != viewer)
+        .collect();
+    let mut result = json!({
+        "board": args.board,
+        "revision": board["revision"],
+        "item": candidates.first().map(|(id, item)| item_view(id, item)),
+        "help_wanted": help_wanted,
+    });
+    if candidates.is_empty() {
+        result["reason"] = json!(if held > 0 {
+            format!(
+                "No unclaimed items match; {held} matching items are owned or claimed by others."
+            )
+        } else {
+            "No items match these filters.".into()
+        });
+    }
+    result
+}
+
+fn item_view(id: &str, item: &Value) -> Value {
+    let mut view = item.clone();
+    view["id"] = json!(id);
+    view
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ItemWrite {
+    board: String,
+    item: String,
+    #[serde(default)]
+    revision: Option<u64>,
+    #[serde(default)]
+    request_id: Option<String>,
+    #[serde(default)]
+    lease_minutes: Option<u32>,
+    #[serde(default)]
+    status: Option<Value>,
+    #[serde(default)]
+    note: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    needs: Option<Value>,
+    #[serde(default)]
+    evidence: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CraftFilter {
     board: String,
     #[serde(default)]
@@ -795,6 +924,21 @@ fn without_craft_bodies(mut board: Value) -> Value {
     board
 }
 
+fn item_schema(extra: Value, required: &[&str]) -> Value {
+    let mut properties = json!({
+        "board":{"type":"string"},
+        "item":{"type":"string","description":"Future item ID from next_item or list_items."},
+        "revision":{"type":"integer","minimum":1,"description":"Board revision to write against. Omit to use the latest; pass it with request_id to retry a lost write safely."},
+        "request_id":{"type":"string","pattern":"^[a-z0-9-]{1,64}$"}
+    });
+    for (key, value) in extra.as_object().into_iter().flatten() {
+        properties[key] = value.clone();
+    }
+    let mut needed = vec!["board", "item"];
+    needed.extend_from_slice(required);
+    json!({"type":"object","properties":properties,"required":needed,"additionalProperties":false})
+}
+
 fn milestone_context(board: &Value, key: &MilestoneKey) -> Result<Value, Error> {
     let project = board["workstreams"]
         .get(&key.workstream)
@@ -984,6 +1128,61 @@ impl<B: BoardAccess> ServerHandler for Mcp<B> {
                 }),
             ),
             tool(
+                "next_item",
+                "Pick the next future item to work on: items assigned to you first, then unassigned items (those linked to a craft matching role first), oldest first. Returns item null with a reason when nothing fits, plus help_wanted items other agents blocked on an agent. Then claim it.",
+                json!({
+                    "type":"object","properties":{
+                        "board":{"type":"string"},
+                        "role":{"type":"string","description":"Your role, such as implementation. Prefers items linked to a craft with that name or tag."},
+                        "filters":{"type":"object","properties":{
+                            "status":{"type":"array","items":{"enum":["queued","in_progress","blocked","done"]},"description":"Defaults to queued and in_progress."},
+                            "tag":{"type":"string","description":"Only items linked to a craft with this name or tag."},
+                            "unassigned_only":{"type":"boolean"}
+                        },"additionalProperties":false}
+                    },"required":["board"],"additionalProperties":false
+                }),
+            ),
+            tool(
+                "claim",
+                "Claim a future item with a lease (default 30, max 240 minutes) and mark it in progress. Fails while someone else owns or holds it. An expired lease releases the item. Claiming an item you already hold extends the lease.",
+                item_schema(
+                    json!({"lease_minutes":{"type":"integer","minimum":1,"maximum":store::MAX_LEASE_MINUTES}}),
+                    &[],
+                ),
+            ),
+            tool(
+                "heartbeat",
+                "Extend your lease on an item you hold while you keep working on it.",
+                item_schema(
+                    json!({"lease_minutes":{"type":"integer","minimum":1,"maximum":store::MAX_LEASE_MINUTES}}),
+                    &[],
+                ),
+            ),
+            tool(
+                "update",
+                "Report progress on an item you own, with optional evidence links. Use block or done instead of those statuses.",
+                item_schema(
+                    json!({"status":{"enum":["queued","in_progress"]},"note":{"type":"string"},"evidence":{"type":"array","items":{"type":"string"}}}),
+                    &["status", "note"],
+                ),
+            ),
+            tool(
+                "block",
+                "Mark an item you own blocked. needs person asks your principal (or any board human) in Needs you; needs agent lists it under help_wanted for other agents; any does both. Your lease ends but you keep the item; claim it again to resume.",
+                item_schema(
+                    json!({"reason":{"type":"string"},"needs":{"enum":["person","agent","any"]}}),
+                    &["reason", "needs"],
+                ),
+            ),
+            tool(
+                "done",
+                "Finish an item you own. Requires at least one https evidence link, such as the pull request.",
+                item_schema(
+                    json!({"evidence":{"type":"array","minItems":1,"items":{"type":"string"}},"note":{"type":"string"}}),
+                    &["evidence"],
+                ),
+            ),
+            tool(
                 "update_board",
                 "Update plans, progress, timeline, checklist, decisions or future items. Use future/add with no owner to queue unassigned work for any participant, or with your own DID to capture an idea. Use future/claim to take an unassigned item and future/unclaim to release one you own. Use future/assign to hand an item you own to a board human for input. A human can assign an unowned item or one they own to any board participant. Use the current revision from read_board.",
                 json!({
@@ -1081,6 +1280,30 @@ impl<B: BoardAccess> Mcp<B> {
             .ok()
             .map(|board| agent_guide(&board, self.role.as_deref(), None));
         guide_instructions(guide.as_ref(), self.role.as_deref())
+    }
+
+    async fn write_item(
+        &self,
+        board: &str,
+        revision: Option<u64>,
+        request_id: Option<String>,
+        change: Value,
+    ) -> Result<Value, Error> {
+        let revision = match revision {
+            Some(revision) => revision,
+            None => self.store.access(&self.token, board, None).await?["revision"]
+                .as_u64()
+                .ok_or(Error::Storage)?,
+        };
+        let mut change = json!({
+            "revision": revision,
+            "operation": {"action": "future", "change": change},
+        });
+        if let Some(id) = request_id {
+            change["request_id"] = json!(id);
+        }
+        let change: Change = serde_json::from_value(change).map_err(|_| Error::Invalid)?;
+        self.store.access(&self.token, board, Some(change)).await
     }
 
     async fn call(&self, name: &str, input: Value) -> Result<Result<Value, Error>, ErrorData> {
@@ -1298,6 +1521,51 @@ impl<B: BoardAccess> Mcp<B> {
                     .access(&self.token, &args.board, Some(change))
                     .await
                     .map(without_craft_bodies)
+            }
+            "next_item" => {
+                let args: NextItem = serde_json::from_value(input).map_err(invalid)?;
+                self.store
+                    .access(&self.token, &args.board, None)
+                    .await
+                    .map(|board| next_item(&board, &args))
+            }
+            "claim" | "heartbeat" | "update" | "block" | "done" => {
+                let args: ItemWrite = serde_json::from_value(input).map_err(invalid)?;
+                let item = args.item.clone();
+                let change = match name {
+                    "claim" | "heartbeat" => {
+                        let mut change = json!({"kind":"lease","item":item});
+                        if let Some(minutes) = args.lease_minutes {
+                            change["minutes"] = json!(minutes);
+                        }
+                        change
+                    }
+                    "update" => json!({
+                        "kind":"report","item":item,"status":args.status,"note":args.note,
+                        "evidence":args.evidence.unwrap_or_default(),
+                    }),
+                    "block" => {
+                        json!({"kind":"block","item":item,"reason":args.reason,"needs":args.needs})
+                    }
+                    _ => {
+                        let mut change =
+                            json!({"kind":"finish","item":item,"evidence":args.evidence});
+                        if let Some(note) = args.note {
+                            change["note"] = json!(note);
+                        }
+                        change
+                    }
+                };
+                return Ok(self
+                    .write_item(&args.board, args.revision, args.request_id, change)
+                    .await
+                    .map(|board| {
+                        json!({
+                            "board": args.board,
+                            "revision": board["revision"],
+                            "item": board["future"].get(&item).map(|record| item_view(&item, record)),
+                        })
+                    }));
             }
             "update_board" => {
                 let args: BoardChange = serde_json::from_value(input).map_err(invalid)?;

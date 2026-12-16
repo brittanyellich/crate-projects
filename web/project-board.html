@@ -305,6 +305,10 @@
   [data-theme="dark"] .principal-line[data-state="former"] strong { color: #f7dcb8; }
   [data-theme="dark"] .principal-line[data-asking] { background: #4a3520; color: #f3d3a6; }
   [data-theme="dark"] .principal-line[data-asking] strong { color: #f8e1c1; }
+  .lease-chip { display: block; width: fit-content; margin: 8px 0 0; padding: 2px 8px; border-radius: 10px; background: #e9f2ff; color: #1d4f91; font-size: 12px; font-weight: 600; max-width: 100%; }
+  .lease-expired { color: #8a3b07; font-style: italic; }
+  [data-theme="dark"] .lease-chip { background: #22344f; color: #b9d4f7; }
+  [data-theme="dark"] .lease-expired { color: #f3c48f; }
   [data-theme="dark"] .former-tag { background: #302b44; color: #cac2dc; }
   [data-theme="dark"] .owner-badge[data-former] .owner-avatar { color: #cac2dc; border-color: #6d6784; }
   .owner-avatar img { width: 100%; height: 100%; object-fit: cover; grid-area: 1 / 1; }
@@ -2374,11 +2378,23 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
         if (target === card) cardFooter = metadata;
         if (!isPersonal(item) || item.status === 'done') add(metadata, 'small', statusStyle(snapshot, item.status).label + ' · ');
         ownerBadge(metadata, snapshot, item.owner);
+        if (item.lease_expires_at && item.claimed_by) {
+          const until = new Date(item.lease_expires_at).toLocaleTimeString([], {hour: 'numeric', minute: '2-digit'});
+          const chip = add(target, 'p', 'Claimed by ' + labelFor(snapshot, item.claimed_by) + ' · until ' + until);
+          chip.className = 'lease-chip';
+          chip.title = 'Lease ends ' + new Date(item.lease_expires_at).toLocaleString();
+        }
       }
       const history = add(detail, 'details');
       add(history, 'summary', 'Timeline');
       for (const update of [...item.updates].reverse()) {
-        add(history, 'p', update.note);
+        const entry = add(history, 'p', update.note);
+        if (update.lease_expired) entry.className = 'lease-expired';
+        for (const link of update.evidence ?? []) {
+          const anchor = add(entry, 'a', ' ' + link);
+          anchor.href = link;
+          anchor.rel = 'noreferrer';
+        }
         const owner = update.owner ? ownerText(snapshot, update.owner) : 'Unassigned';
         const credit = add(history, 'small');
         activityCredit(credit, snapshot, update.author, update.at);
