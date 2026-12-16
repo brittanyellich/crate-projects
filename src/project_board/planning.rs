@@ -4,12 +4,12 @@ use serde::{Deserialize, Serialize};
 
 use super::store::{Attribution, Error, Member, Role, valid_evidence, valid_key, valid_text};
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct Plan {
     milestones: BTreeMap<String, Milestone>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Milestone {
     outcome: String,
     acceptance: String,
@@ -20,7 +20,7 @@ struct Milestone {
     verified: Option<ResultNote>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Step {
     spec: StepSpec,
     authored: Attribution,
@@ -47,7 +47,7 @@ enum Prerequisite {
     Decision { milestone: String, decision: String },
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct ResultNote {
     note: String,
     evidence: Vec<String>,
@@ -55,7 +55,7 @@ struct ResultNote {
     attribution: Attribution,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Decision {
     question: String,
     addressed_to: String,

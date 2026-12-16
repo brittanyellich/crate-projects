@@ -1301,7 +1301,7 @@ impl ProjectGrant {
                     .filter(|invite| invite.board == board)
                     .map(|_| locator)
             });
-            let mut state = self.replay_records(rows)?;
+            let (mut state, _) = self.replay_records(rows)?;
             let now = chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now());
             let at = now.to_rfc3339();
             let snapshot = state.access(&self.actor, board, None, at.clone())?;
@@ -1404,20 +1404,28 @@ impl ProjectGrant {
         Ok(result)
     }
 
+    /// Rebuilds the Space's boards from every member's event records.
+    ///
+    /// Members can write records straight to their repos, around Projects,
+    /// so an event that can't be read or that the board's rules refuse is
+    /// skipped and counted rather than failing the board. Only the Space's
+    /// own catalog, which no member can write, fails hard.
     fn replay_records(
         &self,
         rows: Vec<crate_projects::shared::SharedRecord>,
-    ) -> Result<BoardState, BoardError> {
+    ) -> Result<(BoardState, usize), BoardError> {
         let space = &self.space.space;
         let members = self.space.members(&rows)?;
         let mut catalog: Option<BTreeMap<String, Board>> = None;
         let mut events = Vec::new();
+        let mut ignored = 0;
+        let mut ignore = |repo: &str, rkey: &str, reason: &str| {
+            eprintln!("projects ignored event {repo}/{rkey}: {reason}");
+            ignored += 1;
+        };
         for row in rows.into_iter().filter(|row| row.collection == COLLECTION) {
-            if row.value["$type"] != COLLECTION {
-                return Err(BoardError::Storage);
-            }
             if row.rkey == "catalog" && row.repo == space.space_did {
-                if catalog.is_some() {
+                if row.value["$type"] != COLLECTION || catalog.is_some() {
                     return Err(BoardError::Storage);
                 }
                 catalog = Some(
@@ -1426,10 +1434,17 @@ impl ProjectGrant {
                 );
                 continue;
             }
-            let event: Event = serde_json::from_value(row.value["event"].clone())
-                .map_err(crate::storage_error!())?;
+            if row.value["$type"] != COLLECTION {
+                ignore(&row.repo, &row.rkey, "unexpected record type");
+                continue;
+            }
+            let Ok(event) = serde_json::from_value::<Event>(row.value["event"].clone()) else {
+                ignore(&row.repo, &row.rkey, "unreadable event");
+                continue;
+            };
             if row.rkey != format!("{}-{}", event.board, event.change.revision) {
-                return Err(BoardError::Storage);
+                ignore(&row.repo, &row.rkey, "record key does not match the event");
+                continue;
             }
             events.push((event, row.repo));
         }
@@ -1457,17 +1472,18 @@ impl ProjectGrant {
             event
                 .change
                 .drop_foreign_chat_room(state.space_uri.as_deref());
-            state
-                .access_with_owner(
-                    &author,
-                    &event.board,
-                    Some(event.change),
-                    event.at,
-                    Some(&space.space_did),
-                )
-                .map_err(crate::storage_error!())?;
+            let rkey = format!("{}-{}", event.board, event.change.revision);
+            if let Err(error) = state.replay_change(
+                &author,
+                &event.board,
+                event.change,
+                event.at,
+                Some(&space.space_did),
+            ) {
+                ignore(&author, &rkey, &format!("rejected by the board: {error:?}"));
+            }
         }
-        Ok(state)
+        Ok((state, ignored))
     }
 
     async fn access_records(
@@ -1509,7 +1525,7 @@ impl ProjectGrant {
         if change.as_ref().is_some_and(Change::edits_agent_guide) && !can_edit_agent_guide {
             return Err(BoardError::Forbidden);
         }
-        let mut state = self.replay_records(rows)?;
+        let (mut state, ignored) = self.replay_records(rows)?;
         let at = chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now()).to_rfc3339();
         let before = state.access(&self.actor, board, None, at.clone())?["revision"].as_u64();
         let mut view = state.access_with_owner(
@@ -1530,6 +1546,10 @@ impl ProjectGrant {
         }
         if !board.is_empty() {
             view["can_edit_agent_guide"] = json!(can_edit_agent_guide);
+            // Owners and admins can act on skipped events; others get nothing.
+            if can_edit_agent_guide && ignored > 0 {
+                view["ignored_events"] = json!(ignored);
+            }
         }
         if self.is_owner() && !board.is_empty() {
             view["can_manage_space_members"] = json!(self.manage_members);
@@ -3290,6 +3310,156 @@ mod tests {
             .map(|(event, _)| format!("{}-{}", event.board, event.change.revision))
             .collect();
         assert_eq!(order, ["beta-1", "alpha-1", "alpha-2", "beta-2"]);
+    }
+
+    #[tokio::test]
+    async fn replay_skips_and_counts_events_written_around_projects() {
+        use crate_projects::shared::SharedRecord;
+        let human = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb";
+        let agent = "did:plc:dddddddddddddddddddddddd";
+        let rival = "did:plc:cccccccccccccccccccccccc";
+        let mut roster = profile(Role::Human);
+        for (did, label, role) in [
+            (human, "Sam", Role::Human),
+            (agent, "Agent", Role::Agent),
+            (rival, "Rival", Role::Agent),
+        ] {
+            roster.insert(
+                did.into(),
+                Profile {
+                    label: label.into(),
+                    role,
+                },
+            );
+        }
+        let space =
+            ProjectsSpace::new(authority(), "projects", "https://pds.example", roster).unwrap();
+        let row = |repo: &str, rkey: &str, value: Value| SharedRecord {
+            repo: repo.into(),
+            collection: COLLECTION.into(),
+            rkey: rkey.into(),
+            verified_cid: None,
+            value,
+        };
+        let event = |revision: u64, operation: Value, at: &str| {
+            json!({"$type": COLLECTION, "event": {"board": "crate", "at": at,
+                "change": {"revision": revision, "operation": operation}}})
+        };
+        let lease = json!({"action": "future", "change": {"kind": "lease", "item": "fix-login", "minutes": 20}});
+        let mut catalog = catalog_record(authority(), "Test board", None);
+        catalog["catalog"]["crate"]["members"] = json!([authority(), human, agent, rival]);
+        let rows = vec![
+            row(authority(), "catalog", catalog),
+            row(
+                authority(),
+                "crate-1",
+                event(
+                    1,
+                    json!({"action": "future", "change": {"kind": "add", "item": "fix-login",
+                        "title": "Fix login", "note": "Queued."}}),
+                    "2026-12-15T10:00:00Z",
+                ),
+            ),
+            row(
+                agent,
+                "crate-2",
+                event(2, lease.clone(), "2026-12-15T10:01:00Z"),
+            ),
+            // A stale revision.
+            row(
+                rival,
+                "crate-1",
+                event(1, lease.clone(), "2026-12-15T10:02:00Z"),
+            ),
+            // The item is still leased by the agent at this event's time.
+            row(
+                rival,
+                "crate-3",
+                event(3, lease.clone(), "2026-12-15T10:03:00Z"),
+            ),
+            // Finishing needs an https link.
+            row(
+                agent,
+                "crate-3",
+                event(
+                    3,
+                    json!({"action": "future", "change": {"kind": "finish", "item": "fix-login",
+                        "evidence": ["http://example.com/pr/1"]}}),
+                    "2026-12-15T10:04:00Z",
+                ),
+            ),
+            row(
+                rival,
+                "crate-9",
+                json!({"$type": COLLECTION, "event": "not an event"}),
+            ),
+            row(
+                rival,
+                "crate-8",
+                json!({"$type": "app.bsky.feed.post", "text": "hi"}),
+            ),
+            row(
+                rival,
+                "crate-7",
+                event(5, lease.clone(), "2026-12-15T10:02:00Z"),
+            ),
+            // A good event after the bad ones still applies.
+            row(
+                human,
+                "crate-3",
+                event(
+                    3,
+                    json!({"action": "future", "change": {"kind": "add", "item": "docs",
+                        "title": "Docs", "note": "Queued."}}),
+                    "2026-12-15T10:04:30Z",
+                ),
+            ),
+        ];
+        let call: Call = Arc::new(|_, _, _| Box::pin(async { Ok(Value::Null) }));
+        let owner = space.bind_call(authority().into(), false, call).unwrap();
+        let (mut state, ignored) = owner.replay_records(rows.clone()).unwrap();
+        assert_eq!(ignored, 6);
+        let view = state
+            .access(authority(), "crate", None, "2026-12-15T10:10:00Z".into())
+            .unwrap();
+        assert_eq!(view["revision"], 4);
+        let item = &view["future"]["fix-login"];
+        assert_eq!(item["claimed_by"], agent);
+        assert!(item["done_at"].is_null());
+        assert!(view["future"]["docs"].is_object());
+
+        // Losing the catalog still fails the board.
+        assert!(matches!(
+            owner.replay_records(rows[1..].to_vec()),
+            Err(BoardError::CatalogRequired)
+        ));
+
+        // The owner sees how many were skipped; other members don't.
+        *space.fixture_records.lock().unwrap() = Some(rows);
+        let uri = space.space.to_string();
+        let call: Call = Arc::new(move |nsid, _, _| {
+            let value = match nsid {
+                "com.atproto.space.getSpace" => json!({
+                    "space": uri, "policy": {"$type": "com.atproto.memberspace.policy",
+                    "publicRead": false, "publicWrite": false, "publishPolicy": false, "publishMembers": false},
+                }),
+                "com.atproto.space.getDelegationToken" => json!({"token": "fixture"}),
+                _ => Value::Null,
+            };
+            Box::pin(async move { Ok(value) })
+        });
+        let owner = space
+            .bind_call(authority().into(), false, call.clone())
+            .unwrap();
+        owner.activate_owner().await.unwrap();
+        assert_eq!(
+            owner.access("crate", None).await.unwrap()["ignored_events"],
+            6
+        );
+        let member = space.bind_call(human.into(), false, call).unwrap();
+        let view = member.access("crate", None).await.unwrap();
+        assert_eq!(view["revision"], 4);
+        assert!(view.get("ignored_events").is_none());
     }
 
     #[tokio::test]
