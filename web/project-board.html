@@ -269,7 +269,44 @@
   .owner-text strong { font-size: 13px; }
   .owner-avatar { flex: none; }
   .owner-avatar { display: inline-grid; place-items: center; width: 26px; height: 26px; overflow: hidden; border-radius: 50%; background: #eceaf4; color: #32285d; font-weight: 700; }
-  .owner-badge[data-agent] .owner-avatar { border-radius: 8px; }
+  .owner-badge { position: relative; }
+  .owner-badge[data-agent] .owner-avatar { border-radius: 9px; background: #5b4bd6; color: white; }
+  .owner-badge[data-agent] .owner-avatar .agent-glyph { fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+  .owner-badge[data-former] .owner-avatar { background: transparent; border: 1.5px dashed #a9a5ba; color: #5e5b6e; }
+  .owner-name { display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .owner-name strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .agent-tag { display: inline-flex; align-items: center; gap: 4px; font-weight: 600; }
+  .agent-tag .agent-glyph { fill: none; stroke: currentColor; stroke-width: 2.4; stroke-linecap: round; }
+  .former-tag { flex: none; padding: 2px 6px; border-radius: 6px; background: #f1eff6; color: #5e5b6e; font-size: .75rem; white-space: nowrap; }
+  .principal-mark { position: absolute; left: 15px; top: 15px; display: inline-grid; place-items: center; width: 15px; height: 15px; overflow: hidden; border-radius: 50%; border: 2px solid white; background: #eceaf4; color: #32285d; font-size: 8px; font-weight: 700; }
+  .principal-mark img, .principal-avatar img { width: 100%; height: 100%; object-fit: cover; }
+  .owner-block { display: flex; flex-direction: column; gap: 8px; min-width: 0; flex: 1 1 auto; }
+  .principal-line { display: flex; align-items: center; gap: 8px; min-width: 0; padding: 6px 10px; border-radius: 9px; background: #f6f5fa; color: #5e5b6e; font-size: 13px; }
+  .principal-line strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #1b1a24; font-weight: 600; }
+  .principal-line { flex-wrap: wrap; row-gap: 2px; }
+  .principal-line small { white-space: nowrap; }
+  .principal-mark:empty { display: none; }
+  .owner-badge[data-former] .owner-name { flex-wrap: wrap; row-gap: 2px; }
+  .principal-lead { flex: none; }
+  .principal-avatar { flex: none; display: inline-grid; place-items: center; width: 18px; height: 18px; overflow: hidden; border-radius: 50%; background: #eceaf4; color: #32285d; font-size: 10px; font-weight: 700; }
+  .principal-line:is([data-state="unlinked"], [data-state="unknown"], [data-state="unresolved"], [data-state="former"]:not(:has(.principal-avatar:not(:empty)))) .principal-avatar { background: transparent; border: 1.5px dashed #a9a5ba; width: 15px; height: 15px; }
+  .principal-line:is([data-state="unlinked"], [data-state="unknown"]) strong { color: #5e5b6e; font-weight: 500; }
+  .principal-line[data-state="former"] { background: #fbf3e9; color: #7a4a14; }
+  .principal-line[data-state="former"] strong { color: #5c3608; }
+  .principal-line[data-asking] { background: #fff4e8; color: #8a3b07; }
+  .principal-line[data-asking] strong { color: #8a3b07; }
+  [data-theme="dark"] .owner-badge[data-agent] .owner-avatar { background: #7b6cf0; }
+  [data-theme="dark"] .principal-mark { border-color: #262335; background: #403b54; color: #e7e2f6; }
+  [data-theme="dark"] .principal-avatar { background: #403b54; color: #e7e2f6; }
+  [data-theme="dark"] .principal-line { background: #302b44; color: #cac2dc; }
+  [data-theme="dark"] .principal-line strong { color: #f1edfb; }
+  [data-theme="dark"] .principal-line:is([data-state="unlinked"], [data-state="unknown"]) strong { color: #cac2dc; }
+  [data-theme="dark"] .principal-line[data-state="former"] { background: #3a2f22; color: #f0cfa4; }
+  [data-theme="dark"] .principal-line[data-state="former"] strong { color: #f7dcb8; }
+  [data-theme="dark"] .principal-line[data-asking] { background: #4a3520; color: #f3d3a6; }
+  [data-theme="dark"] .principal-line[data-asking] strong { color: #f8e1c1; }
+  [data-theme="dark"] .former-tag { background: #302b44; color: #cac2dc; }
+  [data-theme="dark"] .owner-badge[data-former] .owner-avatar { color: #cac2dc; border-color: #6d6784; }
   .owner-avatar img { width: 100%; height: 100%; object-fit: cover; grid-area: 1 / 1; }
   .agent-tag { padding: 2px 6px; border-radius: 6px; background: #e9e4fc; color: #413383; font-size: .75rem; }
   .metadata { border-top: 1px solid #efedf5; padding-top: 9px; margin-top: 10px; }
@@ -1409,13 +1446,18 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
     streams.replaceChildren();
     const planDecisions = snapshot.pending_plan_decisions ?? [];
 
-    function showQuestion(key, title, question, workstream, operation) {
+    function showQuestion(key, title, question, workstream, operation, asker) {
       if (!matchesOwner(snapshot.viewer, snapshot.viewer)) return;
       const {card, detail} = newCard(queue, key, title);
       add(card, 'p', question);
       const footer = add(card, 'div');
       footer.className = 'card-footer';
-      ownerBadge(footer, snapshot, snapshot.viewer);
+      // An agent asking shows as itself, "asking" the viewer it acts for.
+      if (isAgent(snapshot.participants.find(person => person.did === asker))) {
+        ownerBadge(footer, snapshot, asker, {asking: principal => principal === snapshot.viewer});
+      } else {
+        ownerBadge(footer, snapshot, snapshot.viewer);
+      }
       add(detail, 'p', question);
       const cardForm = reply(footer, 'Respond', card);
       for (const form of [cardForm, add(detail, 'form')]) {
@@ -1433,7 +1475,8 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
     }
     for (const key of snapshot.needs_me) {
       const stream = snapshot.workstreams[key];
-      showQuestion("decision:" + key, stream.title, stream.decisions.at(-1).question, key, text => ({action: 'answer', text}));
+      const decision = stream.decisions.at(-1);
+      showQuestion("decision:" + key, stream.title, decision.question, key, text => ({action: 'answer', text}), decision.opened?.author);
     }
     if (viewer?.role === 'human') {
       const waiting = new Map();
@@ -1444,7 +1487,9 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
       }
       for (const [agent, entries] of waiting) {
         const {card, detail} = newCard(queue, 'waiting:' + agent, labelFor(snapshot, agent) + ' is waiting');
-        ownerBadge(card, snapshot, agent);
+        ownerBadge(card, snapshot, agent, {
+          asking: principal => principal && entries.some(entry => entry.kind === 'ask' && entry.addressed_to === principal),
+        });
         for (const parent of [card, detail]) {
           const list = add(parent, 'ul');
           for (const entry of entries) {
@@ -1877,6 +1922,15 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
   function activityCredit(parent, snapshot, did, timestamp) {
     nameSpan(parent, snapshot, did);
+    const person = snapshot.participants.find(entry => entry.did === did);
+    if (isAgent(person)) {
+      const principal = person.principal;
+      const span = add(parent, 'span', ' · ' + agentFor(principal, null));
+      span.className = 'credit-principal';
+      if (principal) publicProfile(principal.did).then(profile => {
+        if (profile) span.textContent = ' · ' + agentFor(principal, profile);
+      });
+    }
     const date = new Date(timestamp);
     if (Number.isNaN(date.getTime())) return;
     parent.append(' · ');
@@ -1885,40 +1939,149 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
     time.title = timestamp;
   }
 
-  function ownerBadge(parent, snapshot, did) {
+  const isAgent = person => person?.role === 'agent' || person?.role === 'future_agent';
+
+  function agentGlyph(size, face = true) {
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('width', size);
+    svg.setAttribute('height', size);
+    svg.setAttribute('aria-hidden', 'true');
+    svg.setAttribute('class', 'agent-glyph');
+    const body = document.createElementNS(ns, 'rect');
+    for (const [key, value] of Object.entries({x: 4, y: 8, width: 16, height: 11, rx: 3})) body.setAttribute(key, value);
+    const detail = document.createElementNS(ns, 'path');
+    detail.setAttribute('d', face ? 'M12 8V4M9 13h.01M15 13h.01M10 16h4' : 'M12 8V4');
+    svg.append(body, detail);
+    return svg;
+  }
+
+  // What to say about the person an agent acts for. Never falls back to a DID.
+  // `missing` means a real profile lookup found no account.
+  function principalText(principal, profile, missing = false) {
+    if (!principal) return {state: 'unlinked', name: 'Not linked to a person'};
+    const identity = identityText(principal.label, profile);
+    const known = Boolean(profile) || identity.name !== 'Member';
+    if (!principal.member) {
+      if (!known && missing) return {state: 'unknown', name: 'Unknown person', note: 'account not found'};
+      return {state: 'former', name: known ? identity.name : 'A former member', note: 'no longer in this Space', initial: known};
+    }
+    return known ? {state: 'ok', name: identity.name, initial: true} : {state: 'unresolved', name: 'A Space member', note: 'profile unavailable'};
+  }
+
+  // Plain-text owner for timelines and pickers: "Otto (for Brittany)".
+  function ownerText(snapshot, did) {
+    const person = snapshot.participants.find(entry => entry.did === did);
+    if (did && !person) return 'Former member';
+    const name = identityText(person?.label).name;
+    if (!isAgent(person)) return name;
+    return name + ' (' + agentFor(person.principal, null) + ')';
+  }
+
+  function agentFor(principal, profile) {
+    const text = principalText(principal, profile);
+    if (text.state === 'unlinked') return 'agent, not linked to a person';
+    const who = text.initial ? text.name + (text.note ? ', ' + text.note : '')
+      : {former: 'a former member', unknown: 'an unknown person', unresolved: 'a Space member'}[text.state];
+    return 'agent for ' + who;
+  }
+
+  function cdnAvatar(target, profile) {
+    if (typeof profile?.avatar !== 'string' || !profile.avatar.startsWith('https://cdn.bsky.app/')) return;
+    const image = new Image();
+    image.alt = '';
+    image.referrerPolicy = 'no-referrer';
+    image.onload = () => target.replaceChildren(image);
+    image.src = profile.avatar;
+  }
+
+  function principalLine(parent, principal, asking) {
+    const line = add(parent, 'div');
+    line.className = 'principal-line';
+    const lead = add(line, 'span', asking ? 'asking' : 'for');
+    lead.className = 'principal-lead';
+    const avatar = add(line, 'span');
+    avatar.className = 'principal-avatar';
+    avatar.setAttribute('aria-hidden', 'true');
+    const name = add(line, 'strong');
+    const note = add(line, 'small');
+    const marks = [];
+    const show = (profile, missing) => {
+      const text = principalText(principal, profile, missing);
+      line.dataset.state = text.state;
+      line.toggleAttribute('data-asking', Boolean(asking) && text.state !== 'unlinked');
+      lead.hidden = text.state === 'unlinked';
+      name.textContent = text.name;
+      note.textContent = text.note ? '· ' + text.note : '';
+      note.hidden = !text.note;
+      for (const mark of [avatar, ...marks]) {
+        mark.textContent = text.initial ? Array.from(text.name)[0]?.toUpperCase() ?? '' : '';
+        if (text.initial) cdnAvatar(mark, profile);
+      }
+    };
+    const lookup = () => {
+      show(null);
+      if (principal && oauth) publicProfile(principal.did).then(profile => show(profile, !profile));
+    };
+    lookup();
+    return {line, mark(target) { marks.push(target); lookup(); }};
+  }
+
+  function ownerBadge(parent, snapshot, did, options) {
     if (!did) {
       add(parent, 'span', 'Unassigned').className = 'unassigned';
       return;
     }
     const person = snapshot.participants.find(entry => entry.did === did);
-    const badge = add(parent, 'div');
+    const agent = isAgent(person);
+    const holder = agent ? add(parent, 'div') : parent;
+    if (agent) holder.className = 'owner-block';
+    const badge = add(holder, 'div');
     badge.className = 'owner-badge';
-    const agent = person?.role === 'agent' || person?.role === 'future_agent';
     badge.toggleAttribute('data-agent', agent);
+    badge.toggleAttribute('data-former', !person);
     const avatar = add(badge, 'span');
     avatar.className = 'owner-avatar';
     avatar.setAttribute('aria-hidden', 'true');
+    let principalMark;
+    if (agent) {
+      avatar.append(agentGlyph(16));
+      principalMark = add(badge, 'span');
+      principalMark.className = 'principal-mark';
+      principalMark.setAttribute('aria-hidden', 'true');
+      principalMark.hidden = !person.principal;
+    }
     const text = add(badge, 'span');
     text.className = 'owner-text';
-    const name = add(text, 'strong');
+    const nameRow = add(text, 'span');
+    nameRow.className = 'owner-name';
+    const name = add(nameRow, 'strong');
+    if (agent) {
+      const tag = add(nameRow, 'span');
+      tag.className = 'agent-tag';
+      tag.append(agentGlyph(11, false), 'Agent');
+    }
+    if (!person) add(nameRow, 'span', 'Not in this Space').className = 'former-tag';
     const handle = add(text, 'small');
-    if (agent) add(badge, 'span', 'Agent').className = 'agent-tag';
     const show = profile => {
       const identity = identityText(person?.label, profile);
-      name.textContent = identity.name;
+      const shown = person || profile ? identity.name : 'Former member';
+      name.textContent = shown;
       handle.textContent = identity.handle;
       handle.hidden = !identity.handle;
-      badge.title = [identity.name, identity.handle].filter(Boolean).join(' · ');
-      avatar.textContent = Array.from(identity.name.replace(/^@/, ''))[0]?.toUpperCase() ?? '?';
-      if (typeof profile?.avatar !== 'string' || !profile.avatar.startsWith('https://cdn.bsky.app/')) return;
-      const image = new Image();
-      image.alt = '';
-      image.referrerPolicy = 'no-referrer';
-      image.onload = () => avatar.replaceChildren(image);
-      image.src = profile.avatar;
+      badge.title = [shown, identity.handle].filter(Boolean).join(' · ');
+      if (agent) return;
+      avatar.textContent = Array.from(shown.replace(/^@/, ''))[0]?.toUpperCase() ?? '?';
+      cdnAvatar(avatar, profile);
     };
     show(null);
     publicProfile(did).then(profile => profile && show(profile));
+    if (agent) {
+      const asking = options?.asking?.(person.principal?.did);
+      const line = principalLine(holder, person.principal, asking);
+      if (principalMark && person.principal) line.mark(principalMark);
+    }
   }
 
   const statusDefaults = {
@@ -1977,7 +2140,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
     function ownerField(form, candidates, label = 'Owner ') {
       const select = add(add(form, 'label', label), 'select');
-      for (const person of candidates) add(select, 'option', identityText(person.label).name).value = person.did;
+      for (const person of candidates) add(select, 'option', person.did === viewer?.did && person.label === 'Me' ? 'Me' : ownerText(snapshot, person.did)).value = person.did;
       return select;
     }
 
@@ -2061,7 +2224,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
       add(history, 'summary', 'Timeline');
       for (const update of [...item.updates].reverse()) {
         add(history, 'p', update.note);
-        const owner = update.owner ? labelFor(snapshot, update.owner) : 'Unassigned';
+        const owner = update.owner ? ownerText(snapshot, update.owner) : 'Unassigned';
         const credit = add(history, 'small');
         activityCredit(credit, snapshot, update.author, update.at);
         credit.append(' · ' + statusStyle(snapshot, update.status).label + ' · ' + owner);

@@ -2,7 +2,8 @@ use super::*;
 
 pub(super) fn demo() -> (State, Vec<(String, String)>) {
     let human = Member::demo("Brittany (demo)", Role::Human);
-    let agent = Member::demo("Coordinator (demo)", Role::Agent);
+    let mut agent = Member::demo("Coordinator (demo)", Role::Agent);
+    agent.principal = Some(human.did.clone());
     let outsider = Member::demo("Other board (demo)", Role::Human);
     let credentials = [&human, &agent, &outsider]
         .into_iter()
@@ -182,7 +183,8 @@ pub(in crate::project_board) fn daily(
     );
     chrono::DateTime::parse_from_rfc3339(&input.at)?;
     let human = Member::demo("Brittany (disposable)", Role::Human);
-    let otto = Member::demo("Otto (disposable)", Role::Agent);
+    let mut otto = Member::demo("Otto (disposable)", Role::Agent);
+    otto.principal = Some(human.did.clone());
     let muse = Member::demo("Muse (disposable)", Role::FutureAgent);
     let attribution = || Attribution {
         author: "Coordinator notes (imported)".into(),

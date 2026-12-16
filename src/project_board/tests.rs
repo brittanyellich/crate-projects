@@ -857,3 +857,55 @@ async fn signed_out_page_wires_profile_and_handle_typeahead() {
     assert!(!page.contains("Display name (optional)"));
     assert!(!page.contains("element('viewer').textContent = snapshot.viewer_label"));
 }
+
+#[test]
+fn agents_carry_the_person_they_act_for_and_whether_that_person_is_still_here() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("private");
+    Store::init(&path).unwrap();
+    let file = path.join("board.json");
+    let mut data: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let human = data["members"][0]["did"].as_str().unwrap().to_owned();
+    let token = data["members"][0]["token"].as_str().unwrap().to_owned();
+    let participant = |snapshot: &Value, did: &str| {
+        snapshot["participants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|person| person["did"] == did)
+            .unwrap()
+            .clone()
+    };
+    let agent = data["members"][1]["did"].as_str().unwrap().to_owned();
+    let snapshot = Store::open(&path)
+        .unwrap()
+        .access(&token, "crate", None)
+        .unwrap();
+    assert_eq!(
+        participant(&snapshot, &agent)["principal"],
+        json!({"did": human, "label": "Brittany (demo)", "member": true})
+    );
+    assert!(participant(&snapshot, &human).get("principal").is_none());
+
+    data["members"][1]["principal"] = json!("did:plc:aaaaaaaaaaaaaaaaaaaaaaaa");
+    std::fs::write(&file, data.to_string()).unwrap();
+    let snapshot = Store::open(&path)
+        .unwrap()
+        .access(&token, "crate", None)
+        .unwrap();
+    assert_eq!(
+        participant(&snapshot, &agent)["principal"],
+        json!({"did": "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa", "label": null, "member": false})
+    );
+
+    data["members"][1]
+        .as_object_mut()
+        .unwrap()
+        .remove("principal");
+    std::fs::write(&file, data.to_string()).unwrap();
+    let snapshot = Store::open(&path)
+        .unwrap()
+        .access(&token, "crate", None)
+        .unwrap();
+    assert!(participant(&snapshot, &agent).get("principal").is_none());
+}
