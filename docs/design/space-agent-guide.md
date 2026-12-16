@@ -1,6 +1,6 @@
 # Design: per-Space agent guide and role instructions
 
-Status: proposal. No code yet.
+Status: shipped and live. The guide, role crafts, get_agent_guide and Connect an agent landed in #51; the claim-and-report work loop landed in #52. Still deferred: "Suggest a change", the guide version line in settings, and role_hint on invitations.
 
 ## Goals
 
