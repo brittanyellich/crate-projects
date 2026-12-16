@@ -823,11 +823,17 @@ impl ServerHandler for Tools {
                 serde_json::from_value(Value::Object(params.arguments.unwrap_or_default()))
                     .map_err(|_| ErrorData::invalid_params("Invalid invitation arguments", None))?;
             return Ok(match grant {
-                Some(grant) => match grant.accept_invitation(&args.invitation).await {
-                    Ok(receipt) => CallToolResult::structured(receipt),
-                    Err(error) => CallToolResult::error(vec![ContentBlock::text(
-                        crate::project_board::message(error),
-                    )]),
+                Some(grant) => match grant.invitation_problem(&args.invitation) {
+                    Some(problem) => CallToolResult::error(vec![ContentBlock::text(problem)]),
+                    None => match grant.accept_invitation(&args.invitation).await {
+                        Ok(receipt) => CallToolResult::structured(receipt),
+                        Err(BoardError::Forbidden) => CallToolResult::error(vec![ContentBlock::text(
+                            "No open invitation with that id is addressed to this agent in this Space, or the agent no longer has Space access. Ask the Space owner to check Settings › Agents.",
+                        )]),
+                        Err(error) => CallToolResult::error(vec![ContentBlock::text(
+                            crate::project_board::message(error),
+                        )]),
+                    },
                 },
                 None => {
                     CallToolResult::error(vec![ContentBlock::text("Sign in as the invited agent.")])
@@ -839,6 +845,9 @@ impl ServerHandler for Tools {
             return Ok(match grant {
                 Some(grant) => match grant.list_members().await {
                     Ok(members) => CallToolResult::structured(members),
+                    Err(BoardError::Forbidden) => {
+                        CallToolResult::error(vec![ContentBlock::text(grant.not_member_message())])
+                    }
                     Err(error) => CallToolResult::error(vec![ContentBlock::text(
                         crate::project_board::message(error),
                     )]),
