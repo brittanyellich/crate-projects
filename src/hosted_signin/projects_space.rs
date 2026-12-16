@@ -513,6 +513,10 @@ fn role_name(role: MemberRole) -> &'static str {
 }
 
 impl ProjectGrant {
+    pub(super) fn space_owner(&self) -> String {
+        self.space.space.space_did.to_string()
+    }
+
     pub(super) fn is_owner(&self) -> bool {
         self.role == Role::Human && self.actor == self.space.space.space_did
     }
