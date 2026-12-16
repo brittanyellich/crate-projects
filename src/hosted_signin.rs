@@ -60,6 +60,7 @@ pub(crate) mod projects;
 mod projects_connector;
 mod projects_sessions;
 mod projects_space;
+mod space_index;
 mod rhythm_agent;
 mod rhythms;
 mod weekly;

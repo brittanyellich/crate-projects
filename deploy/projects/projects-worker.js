@@ -11,7 +11,7 @@ const paths = new Set([
   "/oauth/atproto/client-metadata.json", "/oauth/atproto/projects-setup-metadata.json", "/oauth/atproto/callback",
   "/oauth/atproto/projects-browser-metadata.json",
   "/oauth/atproto/projects-personal-setup-metadata.json", "/oauth/atproto/projects-personal-metadata.json",
-  "/members", "/members/remove", "/members/import-roster",
+  "/members", "/members/remove", "/members/import-roster", "/spaces/mine",
   "/auth/members", "/oauth/atproto/projects-members-metadata.json",
   "/auth/policy", "/auth/policy/remove", "/oauth/atproto/projects-policy-metadata.json",
   "/auth/spaces", "/oauth/atproto/projects-spaces-metadata.json", "/oauth/atproto/projects-create-space-metadata.json",
@@ -28,8 +28,9 @@ export class ProjectsPolicyStore extends WorkerEntrypoint {
     const workspaceSlot = /^\/grant\/(policy-[A-Za-z0-9_-]{43})$/.exec(url.pathname);
     const connectorSlot = /^\/connector-session\/([A-Za-z0-9_-]{43})$/.exec(url.pathname);
     const browserSlot = /^\/browser-session\/([A-Za-z0-9_-]{43})$/.exec(url.pathname);
+    const indexSlot = /^\/space-index\/([A-Za-z0-9_-]{43})$/.exec(url.pathname);
     if (url.origin !== policyStoreOrigin || url.search ||
-        (url.pathname !== "/grant" && !workspaceSlot && !browserSlot && !connectorSlot) ||
+        (url.pathname !== "/grant" && !workspaceSlot && !browserSlot && !connectorSlot && !indexSlot) ||
         (connectorSlot && !this.env.PROJECTS_MCP_KEY_B64) ||
         (browserSlot && !this.env.PROJECTS_BROWSER_KEY_B64)) {
       return new Response(null, { status: 404 });
@@ -38,6 +39,7 @@ export class ProjectsPolicyStore extends WorkerEntrypoint {
     if (workspaceSlot) key = `${policyStoreKey}:${workspaceSlot[1]}`;
     if (connectorSlot) key = `projects-connector-session-v1:${connectorSlot[1]}`;
     if (browserSlot) key = `projects-browser-session-v1:${browserSlot[1]}`;
+    if (indexSlot) key = `projects-space-index-v1:${indexSlot[1]}`;
     const storage = this.env.PROJECTS.getByName("project.crate.social");
     const headers = { "Cache-Control": "no-store" };
     switch (request.method) {

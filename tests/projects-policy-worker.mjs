@@ -327,3 +327,29 @@ test('connector grants rotate and revoke independently across Worker reconstruct
   assert.equal(await (await request(browser, 'GET')).text(), 'browser ciphertext');
   assert.equal((await worker.fetch(new Request(`https://${name}${first.pathname}`), env)).status, 404);
 });
+
+test('Space index entries are versioned internally and never served publicly', async () => {
+  const ctx = context();
+  const object = new ProjectsContainer(ctx, {});
+  const env = { PROJECTS: { getByName: () => object } };
+  const internal = new ProjectsPolicyStore(env);
+  const entry = suffix => new URL('/space-index/' + suffix.repeat(43), grantUrl);
+  const request = (url, method, version, body) => internal.fetch(new Request(url, {
+    method,
+    body,
+    headers: {
+      'content-type': 'application/octet-stream',
+      ...(version ? { 'if-match': version } : {}),
+    },
+  }));
+  const empty = await request(entry('a'), 'GET');
+  assert.equal(empty.status, 404);
+  const version = empty.headers.get('etag');
+  assert.equal((await request(entry('a'), 'PUT', version, 'member ciphertext')).status, 204);
+  assert.equal((await request(entry('a'), 'PUT', version, 'stale ciphertext')).status, 412);
+  assert.equal(await (await request(entry('a'), 'GET')).text(), 'member ciphertext');
+  assert.equal((await request(entry('b'), 'GET')).status, 404);
+  assert.equal((await request(grantUrl, 'GET')).status, 404);
+  assert.equal((await request(new URL('/space-index/short', grantUrl), 'GET')).status, 404);
+  assert.equal((await worker.fetch(new Request(`https://${name}${entry('a').pathname}`), env)).status, 404);
+});
