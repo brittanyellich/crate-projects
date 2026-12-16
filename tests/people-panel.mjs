@@ -41,7 +41,7 @@ test('one People panel with Add someone, no invitation history and a separate Pe
   for (const removed of ["'Invite an agent'", "'On this board');", "'Invitations');", "'Add member'"]) {
     assert.ok(!page.includes(removed), removed);
   }
-  assert.ok(page.includes("add(panel, 'h3', 'People');"));
+  assert.ok(page.includes("add(panelHead, 'h3', 'People');"));
   assert.ok(page.includes("add(form, 'h4', 'Add someone');"));
   assert.ok(!page.includes('Invitation history'));
   assert.ok(page.includes("'Could not revoke the invitation.'"));
@@ -60,4 +60,36 @@ test('board picker lists invited Spaces with an Accept button that posts to /spa
   assert.ok(block.includes("'Accept'"));
   assert.ok(block.includes("postJson('/spaces/accept', {invitation: invite.invitation}"));
   assert.ok(page.includes("'Shared with you'"));
+});
+
+const guideSource = page.slice(page.indexOf('// agent-guide:start'), page.indexOf('// agent-guide:end'));
+const guide = new Function(`${guideSource}; return {agentRoles, connectCommands, isGuideCraft};`)();
+
+test('agent roles come from live agent-role crafts, sorted, ignoring invalid names', () => {
+  const roles = guide.agentRoles({
+    'agent-guide': {description: 'Guide', version: '3'},
+    'agent-role-triage': {description: 'Triage', version: '2'},
+    'agent-role-implementation': {description: 'Build', version: '1'},
+    'agent-role-old': {description: 'Old', version: '1', archived: true},
+    'agent-role-Bad Name': {description: 'Bad', version: '1'},
+    'runbook': {description: 'Ops', version: '1'},
+  });
+  assert.deepEqual(roles.map(role => role.role), ['implementation', 'triage']);
+  assert.equal(guide.isGuideCraft('agent-guide'), true);
+  assert.equal(guide.isGuideCraft('runbook'), false);
+});
+
+test('Connect an agent fills the role into hosted and local setup commands', () => {
+  const hosted = guide.connectCommands({hosted: true, url: 'https://project.crate.social/mcp', role: 'triage'});
+  assert.equal(hosted.command, "claude mcp add --transport http projects 'https://project.crate.social/mcp?role=triage'");
+  assert.equal(JSON.parse(hosted.json).mcpServers.projects.url, 'https://project.crate.social/mcp?role=triage');
+  const none = guide.connectCommands({hosted: true, url: 'https://project.crate.social/mcp', role: ''});
+  assert.ok(!none.command.includes('role='));
+  const injected = guide.connectCommands({hosted: true, url: 'https://project.crate.social/mcp', role: "x' && rm -rf ~"});
+  assert.ok(!injected.command.includes('rm'));
+  const local = guide.connectCommands({hosted: false, role: 'implementation'});
+  assert.ok(local.command.includes("--env CRATE_BOARD_ROLE='implementation'"));
+  assert.ok(local.command.endsWith('-- crate-projects project-board mcp <data-dir>'));
+  assert.equal(JSON.parse(local.json).mcpServers.projects.env.CRATE_BOARD_ROLE, 'implementation');
+  assert.ok(page.includes("connect.id = 'people-connect-agent';"));
 });

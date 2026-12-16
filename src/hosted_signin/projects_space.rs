@@ -1492,6 +1492,19 @@ impl ProjectGrant {
         } else {
             Vec::new()
         };
+        // Agent guide crafts steer every agent, so only the owner and admins
+        // may change them. Replay can't tell admins from humans, so this is
+        // checked here, before the change is recorded.
+        let can_edit_agent_guide = self.role == Role::Human
+            && (self.is_owner()
+                || self
+                    .space
+                    .effective(&rows)
+                    .get(self.actor.as_str())
+                    .is_some_and(|member| member.role == MemberRole::Admin));
+        if change.as_ref().is_some_and(Change::edits_agent_guide) && !can_edit_agent_guide {
+            return Err(BoardError::Forbidden);
+        }
         let mut state = self.replay_records(rows)?;
         let at = chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now()).to_rfc3339();
         let before = state.access(&self.actor, board, None, at.clone())?["revision"].as_u64();
@@ -1510,6 +1523,9 @@ impl ProjectGrant {
             let record =
                 json!({"$type":COLLECTION,"event":Event { board: board.into(), change, at }});
             self.create_event(&uri, &key, record).await?;
+        }
+        if !board.is_empty() {
+            view["can_edit_agent_guide"] = json!(can_edit_agent_guide);
         }
         if self.is_owner() && !board.is_empty() {
             view["can_manage_space_members"] = json!(self.manage_members);
@@ -2406,6 +2422,92 @@ mod tests {
                 "com.atproto.memberspace.putMembers",
                 "com.atproto.memberspace.removeMembers"
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn only_owner_and_admins_edit_the_agent_guide() {
+        use crate_projects::shared::SharedRecord;
+        let admin = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb";
+        let human = "did:plc:cccccccccccccccccccccccc";
+        let space = ProjectsSpace::new(
+            authority(),
+            "projects",
+            "https://pds.example",
+            profile(Role::Human),
+        )
+        .unwrap();
+        let uri = space.space.to_string();
+        let mut catalog = catalog_record(authority(), "Test board", None);
+        catalog["catalog"]["crate"]["members"] = json!([authority(), admin, human]);
+        *space.fixture_records.lock().unwrap() = Some(vec![SharedRecord {
+            repo: authority().into(),
+            collection: COLLECTION.into(),
+            rkey: "catalog".into(),
+            verified_cid: None,
+            value: catalog,
+        }]);
+        let owner_policy = policy(json!({"space":uri,
+            "policy":{"$type":"com.atproto.memberspace.policy","publicRead":false,"publicWrite":false,
+            "publishPolicy":false,"publishMembers":false}}));
+        let call: Call = Arc::new(move |nsid, method, body| match nsid {
+            "com.atproto.space.getDelegationToken" => {
+                Box::pin(async { Ok(json!({"token":"fixture"})) })
+            }
+            "com.atproto.memberspace.putMembers" | "com.atproto.memberspace.removeMembers" => {
+                Box::pin(async { Ok(Value::Null) })
+            }
+            _ => owner_policy(nsid, method, body),
+        });
+        let mut owner = space
+            .bind_call(authority().into(), false, call.clone())
+            .unwrap();
+        owner.activate_owner().await.unwrap();
+        owner.manage_members = true;
+        owner
+            .put_member(admin, MemberRole::Admin, Some("Pieter"))
+            .await
+            .unwrap();
+        owner
+            .put_member(human, MemberRole::Human, Some("Sam"))
+            .await
+            .unwrap();
+        let grant = |did: &str| space.grant(did.into(), Role::Human, false, call.clone());
+        let save = |revision: u64, name: &str| -> Change {
+            serde_json::from_value(json!({
+                "revision": revision, "operation": {
+                    "action": "save_craft", "name": name, "description": "Role summary.",
+                    "version": "1", "body": "Follow the board."
+                }
+            }))
+            .unwrap()
+        };
+        let viewed = grant(human).access("crate", None).await.unwrap();
+        assert_eq!(viewed["can_edit_agent_guide"], false);
+        assert_eq!(
+            grant(human)
+                .access("crate", Some(save(1, "agent-role-triage")))
+                .await,
+            Err(BoardError::Forbidden)
+        );
+        // Other crafts stay open to every member.
+        grant(human)
+            .access("crate", Some(save(1, "runbook")))
+            .await
+            .unwrap();
+        let saved = grant(admin)
+            .access("crate", Some(save(2, "agent-role-triage")))
+            .await
+            .unwrap();
+        assert_eq!(saved["can_edit_agent_guide"], true);
+        let saved = owner
+            .access("crate", Some(save(3, "agent-guide")))
+            .await
+            .unwrap();
+        assert_eq!(saved["can_edit_agent_guide"], true);
+        assert_eq!(
+            saved["crafts"]["agent-guide"]["revisions"][0]["author"],
+            authority()
         );
     }
 

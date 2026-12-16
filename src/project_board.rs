@@ -16,8 +16,9 @@ use axum::{
 use rmcp::{
     ErrorData, RoleServer, ServerHandler, ServiceExt,
     model::{
-        CallToolRequestParams, CallToolResponse, CallToolResult, ListToolsResult,
-        PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+        CallToolRequestParams, CallToolResponse, CallToolResult, InitializeRequestParams,
+        InitializeResult, ListToolsResult, PaginatedRequestParams, ServerCapabilities,
+        ServerConfig, Tool,
     },
     service::RequestContext,
 };
@@ -84,9 +85,19 @@ pub(crate) async fn run(args: &[OsString]) -> anyhow::Result<()> {
             Ok(())
         }
         [command, path] if command == "mcp" => {
+            let role = std::env::var("CRATE_BOARD_ROLE")
+                .ok()
+                .filter(|role| !role.is_empty());
+            if role
+                .as_deref()
+                .is_some_and(|role| !store::valid_agent_role(role))
+            {
+                anyhow::bail!("CRATE_BOARD_ROLE must match ^[a-z0-9-]{{1,32}}$");
+            }
             let server = Mcp {
                 store: Store::open(Path::new(path))?,
                 token: std::env::var("CRATE_BOARD_TOKEN")?,
+                role,
             };
             server
                 .serve(rmcp::transport::stdio())
@@ -133,6 +144,52 @@ pub(crate) fn board_page(oauth: bool) -> impl IntoResponse {
     board_page_for(oauth, false)
 }
 
+/// Starter text for the agent guide and the default roles: craft name,
+/// description and markdown body. Offered as templates in the Crafts sheet
+/// and seeded into the local demo board.
+pub(crate) const GUIDE_TEMPLATES: [(&str, &str, &str); 4] = [
+    (
+        store::AGENT_GUIDE_CRAFT,
+        "How agents work in this Space",
+        include_str!("../web/agent-guide-templates/agent-guide.md"),
+    ),
+    (
+        "agent-role-triage",
+        "Pull new issues in, dedupe them against Ideas and groom the backlog",
+        include_str!("../web/agent-guide-templates/triage.md"),
+    ),
+    (
+        "agent-role-implementation",
+        "Pick up ready steps, keep cards updated and finish with green CI",
+        include_str!("../web/agent-guide-templates/implementation.md"),
+    ),
+    (
+        "agent-role-chief-of-staff",
+        "Keep people informed: chase open asks and summarise progress",
+        include_str!("../web/agent-guide-templates/chief-of-staff.md"),
+    ),
+];
+
+const GUIDE_TEMPLATES_SLOT: &str =
+    r#"<script type="application/json" id="guide-templates"></script>"#;
+
+fn with_guide_templates(page: &str) -> String {
+    let templates: Vec<_> = GUIDE_TEMPLATES
+        .iter()
+        .map(|(name, description, body)| {
+            json!({"name": name, "description": description, "body": body})
+        })
+        .collect();
+    let encoded = serde_json::to_string(&templates)
+        .expect("templates serialize")
+        .replace('<', "\\u003c");
+    page.replacen(
+        GUIDE_TEMPLATES_SLOT,
+        &format!(r#"<script type="application/json" id="guide-templates">{encoded}</script>"#),
+        1,
+    )
+}
+
 /// With `signed_in`, the page opens on a loading state rather than the
 /// signed-out landing page, so a returning member never sees it flash.
 pub(crate) fn board_page_for(oauth: bool, signed_in: bool) -> impl IntoResponse {
@@ -169,6 +226,7 @@ pub(crate) fn board_page_for(oauth: bool, signed_in: bool) -> impl IntoResponse 
     } else {
         std::borrow::Cow::Borrowed(template)
     };
+    let content = with_guide_templates(&content);
     (
         [
             (header::CACHE_CONTROL, "no-store"),
@@ -257,6 +315,8 @@ pub(crate) fn message(error: Error) -> &'static str {
 pub(crate) struct Mcp<B> {
     pub(crate) store: B,
     pub(crate) token: String,
+    /// The agent role chosen when the connection was set up, if any.
+    pub(crate) role: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -388,7 +448,170 @@ struct CraftFilter {
     #[serde(default)]
     repo: Option<String>,
     #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
     include_archived: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GuideKey {
+    board: String,
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
+    repo: Option<String>,
+}
+
+/// Per-craft and total size caps for guide text in the server instructions.
+const GUIDE_INSTRUCTIONS_CRAFT_CAP: usize = 8 * 1024;
+const GUIDE_INSTRUCTIONS_TOTAL_CAP: usize = 16 * 1024;
+
+const GUIDE_INSTRUCTIONS: &str = "Call get_agent_guide with a board at the start of each task to read this Space's agent guide and your role instructions. Re-read it at the start of every task: the guide can change after you connect.";
+
+fn live_craft<'a>(board: &'a Value, name: &str, repo: Option<&str>) -> Option<&'a Value> {
+    board["crafts"]
+        .get(name)
+        .filter(|craft| craft["archived"] != true)
+        .filter(|craft| {
+            let scoped = craft["repos"]
+                .as_array()
+                .is_some_and(|repos| !repos.is_empty());
+            match repo {
+                Some(repo) => craft_applies_to(craft, repo),
+                None => !scoped,
+            }
+        })
+}
+
+/// The Space agent guide, the role's instructions, the roles that exist and
+/// crafts tagged with the role.
+fn agent_guide(board: &Value, role: Option<&str>, repo: Option<&str>) -> Value {
+    let entry = |name: &str, craft: &Value| {
+        json!({
+            "name": name,
+            "version": craft["version"],
+            "revision": craft["revisions"].as_array().map_or(0, Vec::len),
+            "body": craft["body"],
+        })
+    };
+    let guide = live_craft(board, store::AGENT_GUIDE_CRAFT, repo)
+        .map(|craft| entry(store::AGENT_GUIDE_CRAFT, craft));
+    let crafts = board["crafts"].as_object();
+    let roles: Vec<_> = crafts
+        .into_iter()
+        .flatten()
+        .filter(|(_, craft)| craft["archived"] != true)
+        .filter_map(|(name, craft)| {
+            let role = name.strip_prefix(store::AGENT_ROLE_PREFIX)?;
+            store::valid_agent_role(role)
+                .then(|| json!({"role": role, "description": craft["description"]}))
+        })
+        .collect();
+    let mut result = json!({"guide": guide, "role": null, "roles": roles, "related_crafts": []});
+    let Some(role) = role else {
+        return result;
+    };
+    let name = format!("{}{role}", store::AGENT_ROLE_PREFIX);
+    match live_craft(board, &name, repo).filter(|_| store::valid_agent_role(role)) {
+        Some(craft) => {
+            let mut found = entry(&name, craft);
+            found["role"] = json!(role);
+            result["role"] = found;
+        }
+        None => {
+            let known: Vec<_> = result["roles"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|entry| entry["role"].as_str())
+                .collect();
+            result["note"] = json!(if known.is_empty() {
+                format!("No role \"{role}\" is defined in this Space, and no roles exist yet.")
+            } else {
+                format!(
+                    "No role \"{role}\" is defined in this Space. Roles: {}.",
+                    known.join(", ")
+                )
+            });
+        }
+    }
+    result["related_crafts"] = json!(
+        crafts
+            .into_iter()
+            .flatten()
+            .filter(|(name, craft)| {
+                !store::is_agent_guide_craft(name)
+                    && craft["archived"] != true
+                    && repo.is_none_or(|repo| craft_applies_to(craft, repo))
+                    && craft_tagged(craft, role)
+            })
+            .map(|(name, _)| name)
+            .collect::<Vec<_>>()
+    );
+    result
+}
+
+fn craft_tagged(craft: &Value, tag: &str) -> bool {
+    craft["tags"]
+        .as_array()
+        .is_some_and(|tags| tags.iter().any(|entry| entry == tag))
+}
+
+/// Server instructions: the base guidance plus the Space guide and role
+/// sections, unless they are too long to inline.
+fn guide_instructions(guide: Option<&Value>, role: Option<&str>) -> String {
+    let mut text = String::from(GUIDE_INSTRUCTIONS);
+    if let Some(role) = role {
+        text.push_str(&format!(" Pass role \"{role}\"."));
+    }
+    let Some(guide) = guide else {
+        return text;
+    };
+    let sections: Vec<_> = [
+        guide["guide"].as_object().map(|craft| {
+            (
+                format!(
+                    "## This Space's agent guide ({} v{})",
+                    store::AGENT_GUIDE_CRAFT,
+                    craft["version"].as_str().unwrap_or_default()
+                ),
+                craft["body"].as_str().unwrap_or_default(),
+            )
+        }),
+        guide["role"].as_object().map(|craft| {
+            (
+                format!(
+                    "## Your role: {} ({} v{})",
+                    craft["role"].as_str().unwrap_or_default(),
+                    craft["name"].as_str().unwrap_or_default(),
+                    craft["version"].as_str().unwrap_or_default()
+                ),
+                craft["body"].as_str().unwrap_or_default(),
+            )
+        }),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if sections.is_empty() {
+        return text;
+    }
+    if sections
+        .iter()
+        .any(|(_, body)| body.len() > GUIDE_INSTRUCTIONS_CRAFT_CAP)
+        || sections.iter().map(|(_, body)| body.len()).sum::<usize>() > GUIDE_INSTRUCTIONS_TOTAL_CAP
+    {
+        text.push_str("\n\nThis Space's agent guide is too long to include here. Call get_agent_guide for the full text.");
+        return text;
+    }
+    for (heading, body) in sections {
+        text.push_str(&format!("\n\n{heading}\n{}", body.trim_end()));
+    }
+    if let Some(note) = guide["note"].as_str() {
+        text.push_str(&format!("\n\n{note}"));
+    }
+    text
 }
 
 #[derive(Deserialize)]
@@ -482,6 +705,7 @@ fn craft_summary(name: &str, craft: &Value) -> Value {
         "repos": craft["repos"],
         "scope": if craft["repos"].as_array().is_some_and(|repos| !repos.is_empty()) { "repos" } else { "shared" },
         "archived": craft["archived"],
+        "pinned": store::is_agent_guide_craft(name),
         "revisions": craft["revisions"].as_array().map_or(0, Vec::len),
         "updated_by": latest.map(|entry| &entry["author"]),
         "updated_at": latest.map(|entry| &entry["at"]),
@@ -588,6 +812,18 @@ fn milestone_context(board: &Value, key: &MilestoneKey) -> Result<Value, Error> 
 impl<B: BoardAccess> ServerHandler for Mcp<B> {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_instructions(guide_instructions(None, self.role.as_deref()))
+    }
+
+    async fn initialize(
+        &self,
+        request: InitializeRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<InitializeResult, ErrorData> {
+        context.peer.set_peer_info(request.clone());
+        let mut result = self.negotiate_initialize(&request)?;
+        result.instructions = Some(self.instructions().await);
+        Ok(result)
     }
 
     async fn list_tools(
@@ -651,10 +887,17 @@ impl<B: BoardAccess> ServerHandler for Mcp<B> {
                 }),
             ),
             tool(
-                "list_crafts",
-                "List the Space's crafts: lasting runbooks, procedures and agent skills shared with every board in the Space. Pass any board you can access. Filter by tag, or by repo (owner/name) to get shared crafts plus those scoped to that repo. Archived crafts are hidden unless include_archived is true. Read a relevant craft before starting linked work.",
+                "get_agent_guide",
+                "Read this Space's agent guide and, if you pass a role (or connected with one), that role's instructions. Also lists the roles that exist and crafts tagged with the role. Call it at the start of each task.",
                 json!({
-                    "type":"object","properties":{"board":{"type":"string"},"tag":{"type":"string"},"repo":{"type":"string","description":"Repository as owner/name, for example brittanyellich/crate-projects."},"include_archived":{"type":"boolean"}},"required":["board"],"additionalProperties":false
+                    "type":"object","properties":{"board":{"type":"string"},"role":{"type":"string","pattern":"^[a-z0-9-]{1,32}$","description":"Agent role, for example triage or implementation."},"repo":{"type":"string","description":"Repository as owner/name, for repo-scoped role instructions."}},"required":["board"],"additionalProperties":false
+                }),
+            ),
+            tool(
+                "list_crafts",
+                "List the Space's crafts: lasting runbooks, procedures and agent skills shared with every board in the Space. Pass any board you can access. Filter by tag, by role (the agent guide, that role's instructions and crafts tagged with it), or by repo (owner/name) to get shared crafts plus those scoped to that repo. The agent guide and role crafts come first with pinned set. Archived crafts are hidden unless include_archived is true. Read a relevant craft before starting linked work.",
+                json!({
+                    "type":"object","properties":{"board":{"type":"string"},"tag":{"type":"string"},"role":{"type":"string","pattern":"^[a-z0-9-]{1,32}$"},"repo":{"type":"string","description":"Repository as owner/name, for example brittanyellich/crate-projects."},"include_archived":{"type":"boolean"}},"required":["board"],"additionalProperties":false
                 }),
             ),
             tool(
@@ -769,6 +1012,25 @@ impl<B: BoardAccess> ServerHandler for Mcp<B> {
 }
 
 impl<B: BoardAccess> Mcp<B> {
+    /// Server instructions with this Space's guide inlined. Crafts are
+    /// Space-wide, so any board the connection can read will do.
+    pub(crate) async fn instructions(&self) -> String {
+        let board = match self.store.access(&self.token, "", None).await {
+            Ok(listing) => listing["boards"][0]["id"].as_str().map(str::to_owned),
+            Err(_) => None,
+        };
+        let guide = match board {
+            Some(board) => self
+                .store
+                .access(&self.token, &board, None)
+                .await
+                .ok()
+                .map(|board| agent_guide(&board, self.role.as_deref(), None)),
+            None => None,
+        };
+        guide_instructions(guide.as_ref(), self.role.as_deref())
+    }
+
     async fn call(&self, name: &str, input: Value) -> Result<Result<Value, Error>, ErrorData> {
         let invalid = |_| ErrorData::invalid_params("Invalid project board arguments", None);
         let result = match name {
@@ -864,6 +1126,14 @@ impl<B: BoardAccess> Mcp<B> {
                             .as_object()
                             .into_iter()
                             .flatten()
+                            .filter(|(name, craft)| {
+                                args.role.as_deref().is_none_or(|role| {
+                                    name.as_str() == store::AGENT_GUIDE_CRAFT
+                                        || name.strip_prefix(store::AGENT_ROLE_PREFIX)
+                                            == Some(role)
+                                        || craft_tagged(craft, role)
+                                })
+                            })
                             .filter(|(_, craft)| {
                                 (args.include_archived || craft["archived"] != true)
                                     && args
@@ -882,7 +1152,41 @@ impl<B: BoardAccess> Mcp<B> {
                                 summary
                             })
                             .collect();
-                        json!({"board": args.board, "revision": board["revision"], "can_edit_crafts": board["can_edit_crafts"], "crafts": crafts})
+                        let mut crafts = crafts;
+                        // Guide crafts come first: the guide, then roles by name.
+                        crafts.sort_by_key(|craft| {
+                            (
+                                craft["pinned"] != true,
+                                craft["name"] != store::AGENT_GUIDE_CRAFT,
+                            )
+                        });
+                        json!({"board": args.board, "revision": board["revision"], "can_edit_crafts": board["can_edit_crafts"], "can_edit_agent_guide": board["can_edit_agent_guide"], "crafts": crafts})
+                    })
+            }
+            "get_agent_guide" => {
+                let args: GuideKey = serde_json::from_value(input).map_err(invalid)?;
+                if args
+                    .role
+                    .as_deref()
+                    .is_some_and(|role| !store::valid_agent_role(role))
+                {
+                    return Err(ErrorData::invalid_params(
+                        "role must match ^[a-z0-9-]{1,32}$",
+                        None,
+                    ));
+                }
+                self.store
+                    .access(&self.token, &args.board, None)
+                    .await
+                    .map(|board| {
+                        let mut guide = agent_guide(
+                            &board,
+                            args.role.as_deref().or(self.role.as_deref()),
+                            args.repo.as_deref(),
+                        );
+                        guide["board"] = json!(args.board);
+                        guide["can_edit_agent_guide"] = board["can_edit_agent_guide"].clone();
+                        guide
                     })
             }
             "read_craft" => {

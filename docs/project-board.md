@@ -139,3 +139,18 @@ Each craft follows the CRAFT.md shape from the [Craft Sharing Protocol](https://
 - `link_craft` links (or with `linked: false`, unlinks) a craft from a workstream (`kind: "workstream"`) or future item (`kind: "idea"`).
 
 Every board member can read crafts. Humans and agents can save, archive and link them with no approval step; future agents can only read. The check lives in `can_edit_crafts` in `src/project_board/store.rs`. Each save is a `social.crate.projects.event` record, so revision history and authorship come from the signed event log. In the browser, crafts appear below the lanes with their scope and an Include archived toggle, and linked crafts appear on each card and in its details.
+
+### Agent guide and roles
+
+Two reserved craft names steer agents (design: `docs/design/space-agent-guide.md`):
+
+- `agent-guide` is the Space guide every agent reads.
+- `agent-role-<role>` holds instructions for one role, where `<role>` matches `^[a-z0-9-]{1,32}$`, for example `agent-role-triage`. Its description is the one-line role summary.
+
+Only the Space owner and admins can save, archive or restore them (on a local board: human members). Agents can't edit their own instructions. The rule is enforced in the store's save and archive path, and on hosted Spaces again before the event is written, because replay can't tell admins from other humans.
+
+- `get_agent_guide({board, role?, repo?})` returns `guide`, `role`, the `roles` that exist and `related_crafts` (crafts tagged with the role). An unknown role returns the guide plus a `note` listing the roles. Agents should call it at the start of each task.
+- `list_crafts` returns guide crafts first with `pinned: true`, and accepts `role` to return the guide, that role's craft and crafts tagged with it.
+- On connect, the MCP server instructions inline the guide and the role's instructions (up to 8 KB per craft and 16 KB in total; longer guides are replaced with "Call get_agent_guide for the full text"). The hosted connector reads the role from the connector URL, for example `https://project.crate.social/mcp?role=triage`. Local stdio reads it from `CRATE_BOARD_ROLE`.
+
+The Crafts sheet shows the guide and roles in a pinned section, with templates for the guide and the triage, implementation and chief-of-staff roles (`web/agent-guide-templates/`). The local demo board is seeded with the guide and the triage and implementation roles. Hosted Spaces are never written to automatically. **Connect an agent** (in the account menu, and in the People panel) builds the setup command with the chosen role.

@@ -676,6 +676,43 @@ dependencies = [
 ]
 
 [[package]]
+name = "crate-projects"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "atproto-identity",
+ "atproto-space",
+ "atproto-space-client",
+ "atrium-api",
+ "atrium-common",
+ "atrium-identity",
+ "atrium-oauth",
+ "atrium-xrpc",
+ "axum",
+ "base64 0.22.1",
+ "chrono",
+ "jose-jwk",
+ "jsonwebtoken",
+ "rand 0.10.4",
+ "reqwest 0.12.28",
+ "ring",
+ "rmcp",
+ "rsa",
+ "rustix",
+ "semver",
+ "serde",
+ "serde_html_form",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "tempfile",
+ "tokio",
+ "tower",
+ "url",
+]
+
+[[package]]
 name = "crossbeam-channel"
 version = "0.5.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2981,43 +3018,6 @@ checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "crate-projects"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "atproto-identity",
- "atproto-space",
- "atproto-space-client",
- "atrium-api",
- "atrium-common",
- "atrium-identity",
- "atrium-oauth",
- "atrium-xrpc",
- "axum",
- "base64 0.22.1",
- "chrono",
- "jose-jwk",
- "jsonwebtoken",
- "rand 0.10.4",
- "reqwest 0.12.28",
- "ring",
- "rmcp",
- "rsa",
- "rustix",
- "semver",
- "serde",
- "serde_html_form",
- "serde_json",
- "sha2 0.10.9",
- "subtle",
- "tempfile",
- "tokio",
- "tower",
- "url",
 ]
 
 [[package]]

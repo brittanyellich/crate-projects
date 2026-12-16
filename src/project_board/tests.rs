@@ -37,6 +37,7 @@ async fn local_board_keeps_the_same_attributed_history_across_interfaces() {
     let mcp = Mcp {
         store: Store::open(&path).unwrap(),
         token: token(1).into(),
+        role: None,
     };
     let (status, human) = request(&app, "crate", token(0), None).await;
     assert_eq!(status, StatusCode::OK);
@@ -475,10 +476,12 @@ async fn crafts_are_revised_idempotently_and_linked_from_board_cards() {
     let agent = Mcp {
         store: Store::open(&path).unwrap(),
         token: token(1).into(),
+        role: None,
     };
     let outsider = Mcp {
         store: Store::open(&path).unwrap(),
         token: token(2).into(),
+        role: None,
     };
     let save = |revision: u64, request: &str, version: &str, body: &str| {
         json!({
@@ -614,8 +617,15 @@ async fn crafts_are_revised_idempotently_and_linked_from_board_cards() {
     let other = call(&outsider, "list_crafts", json!({"board":"other"}))
         .await
         .unwrap();
-    assert_eq!(other["crafts"][0]["name"], "attie-maintenance");
-    assert_eq!(other["crafts"][0]["linked_from"], json!([]));
+    // The demo Space's seeded agent guide crafts are pinned first.
+    let unpinned = other["crafts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|craft| craft["pinned"] != true)
+        .unwrap();
+    assert_eq!(unpinned["name"], "attie-maintenance");
+    assert_eq!(unpinned["linked_from"], json!([]));
 }
 
 #[tokio::test]
@@ -629,10 +639,12 @@ async fn crafts_are_space_wide_repo_scoped_and_soft_archived_by_any_member() {
     let human = Mcp {
         store: Store::open(&path).unwrap(),
         token: token(0).into(),
+        role: None,
     };
     let agent = Mcp {
         store: Store::open(&path).unwrap(),
         token: token(1).into(),
+        role: None,
     };
     let revision = |mcp: &Mcp<Store>, board: &str| {
         mcp.store.access(&mcp.token, board, None).unwrap()["revision"]
@@ -713,6 +725,7 @@ async fn crafts_are_space_wide_repo_scoped_and_soft_archived_by_any_member() {
             .as_array()
             .unwrap()
             .iter()
+            .filter(|craft| craft["pinned"] != true)
             .map(|craft| craft["name"].as_str().unwrap().to_owned())
             .collect::<Vec<_>>()
     };
@@ -756,7 +769,7 @@ async fn crafts_are_space_wide_repo_scoped_and_soft_archived_by_any_member() {
     )
     .await
     .unwrap();
-    assert_eq!(shown["crafts"][2]["archived"], true);
+    assert_eq!(shown["crafts"][5]["archived"], true);
     let read = call(
         &human,
         "read_craft",
@@ -954,4 +967,177 @@ async fn owners_link_only_an_atagents_chat_room_and_everyone_sees_it() {
     let revision = saved["revision"].as_u64().unwrap();
     let (_, cleared) = request(&app, "crate", &token(0), Some(set(revision, Value::Null))).await;
     assert_eq!(cleared["chat"], Value::Null);
+}
+
+#[tokio::test]
+async fn agent_guide_crafts_are_pinned_human_edited_and_served_by_role() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("private");
+    Store::init(&path).unwrap();
+    let data: Value =
+        serde_json::from_slice(&std::fs::read(path.join("board.json")).unwrap()).unwrap();
+    let token = |index: usize| data["members"][index]["token"].as_str().unwrap();
+    let mcp = |index: usize, role: Option<&str>| Mcp {
+        store: Store::open(&path).unwrap(),
+        token: token(index).into(),
+        role: role.map(str::to_owned),
+    };
+    let (human, agent) = (mcp(0, None), mcp(1, Some("triage")));
+    let revision = |mcp: &Mcp<Store>| {
+        mcp.store.access(&mcp.token, "crate", None).unwrap()["revision"]
+            .as_u64()
+            .unwrap()
+    };
+    let save = |mcp: &Mcp<Store>, name: &str, tags: Value, body: &str| {
+        json!({
+            "board": "crate", "revision": revision(mcp),
+            "craft": {"name": name, "description": "Role summary.", "tags": tags,
+                      "version": "2", "body": body}
+        })
+    };
+
+    // Agents can't edit or archive their own instructions; humans can.
+    assert_eq!(
+        call(
+            &agent,
+            "save_craft",
+            save(&agent, "agent-guide", json!([]), "Mine now.")
+        )
+        .await,
+        Err(Error::Forbidden)
+    );
+    assert_eq!(
+        call(
+            &agent,
+            "archive_craft",
+            json!({"board":"crate","revision":revision(&agent),"craft":"agent-role-triage"})
+        )
+        .await,
+        Err(Error::Forbidden)
+    );
+    let saved = call(
+        &human,
+        "save_craft",
+        save(&human, "agent-role-triage", json!([]), "Triage v2."),
+    )
+    .await
+    .unwrap();
+    assert_eq!(saved["can_edit_agent_guide"], true);
+    assert_eq!(
+        call(
+            &human,
+            "save_craft",
+            save(&human, "agent-role-", json!([]), "No role.")
+        )
+        .await,
+        Err(Error::Invalid)
+    );
+    // Ordinary crafts stay open to agents, and can be tagged with a role.
+    call(
+        &agent,
+        "save_craft",
+        save(&agent, "linear-runbook", json!(["triage"]), "Use Linear."),
+    )
+    .await
+    .unwrap();
+
+    let listed = call(&agent, "list_crafts", json!({"board":"crate"}))
+        .await
+        .unwrap();
+    assert_eq!(listed["can_edit_agent_guide"], false);
+    let names: Vec<_> = listed["crafts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|craft| (craft["name"].as_str().unwrap(), craft["pinned"] == true))
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            ("agent-guide", true),
+            ("agent-role-implementation", true),
+            ("agent-role-triage", true),
+            ("linear-runbook", false)
+        ]
+    );
+    let by_role = call(
+        &agent,
+        "list_crafts",
+        json!({"board":"crate","role":"triage"}),
+    )
+    .await
+    .unwrap();
+    let names: Vec<_> = by_role["crafts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|craft| craft["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        vec!["agent-guide", "agent-role-triage", "linear-runbook"]
+    );
+
+    // The connection's role applies unless the call names another.
+    let guide = call(&agent, "get_agent_guide", json!({"board":"crate"}))
+        .await
+        .unwrap();
+    assert_eq!(guide["guide"]["name"], "agent-guide");
+    assert_eq!(guide["guide"]["revision"], 1);
+    assert_eq!(
+        guide["role"],
+        json!({"name":"agent-role-triage","role":"triage","version":"2","revision":2,"body":"Triage v2."})
+    );
+    assert_eq!(guide["related_crafts"], json!(["linear-runbook"]));
+    assert_eq!(
+        guide["roles"],
+        json!([
+            {"role":"implementation","description":"Pick up ready steps, keep cards updated and finish with green CI"},
+            {"role":"triage","description":"Role summary."}
+        ])
+    );
+    let unknown = call(
+        &agent,
+        "get_agent_guide",
+        json!({"board":"crate","role":"design"}),
+    )
+    .await
+    .unwrap();
+    assert!(unknown["role"].is_null());
+    assert!(unknown["guide"].is_object());
+    assert_eq!(
+        unknown["note"],
+        "No role \"design\" is defined in this Space. Roles: implementation, triage."
+    );
+    assert!(
+        agent
+            .call(
+                "get_agent_guide",
+                json!({"board":"crate","role":"Not Valid"})
+            )
+            .await
+            .is_err()
+    );
+
+    // Instructions inline the guide and role, or point at the tool when long.
+    let instructions = agent.instructions().await;
+    assert!(instructions.starts_with(GUIDE_INSTRUCTIONS));
+    assert!(instructions.contains("## This Space's agent guide (agent-guide v1)"));
+    assert!(instructions.contains("## Your role: triage (agent-role-triage v2)\nTriage v2."));
+    assert!(!mcp(1, None).instructions().await.contains("## Your role"));
+    call(
+        &human,
+        "save_craft",
+        save(
+            &human,
+            "agent-role-triage",
+            json!([]),
+            &"x".repeat(8 * 1024 + 1),
+        ),
+    )
+    .await
+    .unwrap();
+    let capped = agent.instructions().await;
+    assert!(capped.contains("Call get_agent_guide for the full text."));
+    assert!(!capped.contains("## Your role"));
 }

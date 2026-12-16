@@ -456,6 +456,28 @@
   .craft-hint { display: block; margin-top: 6px; }
   [data-theme="dark"] .craft-body { background: #1f1c2b; }
   [data-theme="dark"] .craft-tags span { background: #3a3550; color: #efedf9; }
+  .guide-section { display: grid; gap: 10px; margin-bottom: 18px; padding: 14px; border: 1px solid #ddd6f6; border-radius: 14px; background: #f7f5fe; }
+  .guide-section > header { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .guide-section h3 { margin: 0; font-size: 15px; }
+  .guide-section > header small { flex-basis: 100%; }
+  .guide-section .guide-roles { display: grid; gap: 8px; }
+  .guide-section article { display: grid; gap: 6px; }
+  .guide-section article p { margin: 0; color: #4a4760; }
+  .guide-section .guide-empty { border-style: dashed; }
+  .guide-kind { justify-self: start; font-size: 11.5px; font-weight: 700; letter-spacing: .02em; text-transform: uppercase; color: #5b45c4; }
+  .guide-templates { display: flex; flex-wrap: wrap; gap: 6px; }
+  .connect-agent { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+  .connect-agent :is(select, textarea) { width: 100%; max-width: 100%; box-sizing: border-box; }
+  .connect-agent pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font: 12.5px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; background: #f6f5fa; border: 1px solid #e2deef; border-radius: 10px; padding: 10px 12px; }
+  .connect-agent .connect-preview { margin: 0; padding: 8px 12px; border-radius: 10px; background: #efeafd; color: #39248a; }
+  .connect-agent .connect-copy { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .connect-agent h4 { margin: 4px 0 0; font-size: 14px; }
+  .people-panel > header { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  [data-theme="dark"] .guide-section { background: #231f33; border-color: #403b54; }
+  [data-theme="dark"] .guide-section article p { color: #cac2dc; }
+  [data-theme="dark"] .guide-kind { color: #c0b1ff; }
+  [data-theme="dark"] .connect-agent pre { background: #1f1c2b; border-color: #403b54; }
+  [data-theme="dark"] .connect-agent .connect-preview { background: #302b44; color: #d9cffb; }
 </style>
 <script>
   // appearance:start
@@ -829,6 +851,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
         <button id="new-craft" type="button" hidden><svg class="ui-icon" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><use href="#lucide-plus"></use></svg>New craft</button>
         <label><input id="show-archived-crafts" type="checkbox"> Show archived</label>
       </div>
+      <section id="agent-guide" class="guide-section" aria-labelledby="agent-guide-heading" hidden></section>
       <div id="crafts-list"></div>
     </div>
   </dialog>
@@ -852,6 +875,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
     <p id="drawer-status" role="status"></p>
   </dialog>
 </main>
+<script type="application/json" id="guide-templates"></script>
 <script>
   const element = id => document.getElementById(id);
   {
@@ -1678,13 +1702,14 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
     for (const tag of tags ?? []) add(list, 'span', tag);
   }
 
-  function craftForm(snapshot, name, craft) {
+  function craftForm(snapshot, name, craft, prefill) {
     const form = document.createElement('form');
     const field = (label, tag = 'input') => add(add(form, 'label', label), tag);
+    craft = craft ?? prefill;
     const slug = field('Name (lowercase-with-dashes)');
     slug.required = true;
     slug.pattern = '[a-z0-9\\-]{1,64}';
-    slug.value = name ?? '';
+    slug.value = name ?? prefill?.name ?? '';
     slug.readOnly = Boolean(name);
     const description = field('Description');
     description.required = true;
@@ -1812,8 +1837,18 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
         openDetails('craft:new');
       };
     }
+    renderAgentGuide(snapshot, includeArchived);
     for (const [name, craft] of crafts) {
+      if (isGuideCraft(name)) continue;
       const {card, detail} = newCard(list, 'craft:' + name, name);
+      craftDetail(snapshot, name, craft, card, detail, snapshot.can_edit_crafts);
+    }
+    for (const [id, stream] of Object.entries(snapshot.workstreams ?? {})) addCraftLinks(snapshot, 'workstream', id, stream.crafts ?? []);
+    for (const [id, item] of Object.entries(snapshot.future ?? {})) addCraftLinks(snapshot, 'idea', id, item.crafts ?? []);
+  }
+
+  function craftDetail(snapshot, name, craft, card, detail, canEdit) {
+    {
       if (craft.archived) card.classList.add('archived');
       add(card, 'p', craft.description);
       craftTags(card, craft.tags);
@@ -1844,7 +1879,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
         const what = entry.kind === 'archive' ? (entry.archived ? 'Archived' : 'Restored') : 'v' + entry.version;
         add(entries, 'li', what + ' by ' + labelFor(snapshot, entry.author) + ' · ' + new Date(entry.at).toLocaleString() + (entry.note ? ' — ' + entry.note : ''));
       }
-      if (snapshot.can_edit_crafts) {
+      if (canEdit) {
         const edit = add(detail, 'details');
         add(edit, 'summary', 'Edit craft');
         edit.append(craftForm(snapshot, name, craft));
@@ -1859,10 +1894,117 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
           }, craft.archived ? 'Craft restored.' : 'Craft archived.');
           archive.disabled = false;
         };
+      } else if (isGuideCraft(name)) {
+        add(detail, 'p', 'Only the Space owner and admins can change the agent guide and roles. Ask one of them, or add a Needs-you ask with your suggestion.').className = 'empty';
       }
     }
-    for (const [id, stream] of Object.entries(snapshot.workstreams ?? {})) addCraftLinks(snapshot, 'workstream', id, stream.crafts ?? []);
-    for (const [id, item] of Object.entries(snapshot.future ?? {})) addCraftLinks(snapshot, 'idea', id, item.crafts ?? []);
+  }
+
+  // agent-guide:start
+  // The Space agent guide and role instructions are crafts with reserved
+  // names. Roles match ^[a-z0-9-]{1,32}$.
+  const AGENT_GUIDE = 'agent-guide';
+  const ROLE_PREFIX = 'agent-role-';
+  const validRole = role => /^[a-z0-9-]{1,32}$/.test(role ?? '');
+  const isGuideCraft = name => name === AGENT_GUIDE || name.startsWith(ROLE_PREFIX);
+  const roleOf = name => name.startsWith(ROLE_PREFIX) && validRole(name.slice(ROLE_PREFIX.length)) ? name.slice(ROLE_PREFIX.length) : null;
+
+  function agentRoles(crafts) {
+    return Object.entries(crafts ?? {})
+      .filter(([name, craft]) => roleOf(name) && !craft.archived)
+      .map(([name, craft]) => ({role: roleOf(name), name, description: craft.description, version: craft.version}))
+      .sort((a, b) => a.role.localeCompare(b.role));
+  }
+
+  function connectCommands({hosted, url, role}) {
+    const chosen = validRole(role) ? role : '';
+    if (hosted) {
+      const connector = new URL(url);
+      if (chosen) connector.searchParams.set('role', chosen);
+      return {
+        command: `claude mcp add --transport http projects '${connector}'`,
+        json: JSON.stringify({mcpServers: {projects: {type: 'http', url: String(connector)}}}, null, 2),
+      };
+    }
+    const env = {CRATE_BOARD_TOKEN: '<agent token>'};
+    if (chosen) env.CRATE_BOARD_ROLE = chosen;
+    const flags = Object.entries(env).map(([key, value]) => `--env ${key}='${value}'`).join(' ');
+    return {
+      command: `claude mcp add projects ${flags} -- crate-projects project-board mcp <data-dir>`,
+      json: JSON.stringify({mcpServers: {projects: {command: 'crate-projects', args: ['project-board', 'mcp', '<data-dir>'], env}}}, null, 2),
+    };
+  }
+  // agent-guide:end
+
+  const guideTemplates = (() => {
+    try { return JSON.parse(element('guide-templates').textContent || '[]'); } catch { return []; }
+  })();
+
+  function openGuideEditor(snapshot, key, title, prefill) {
+    cardDetails.set(key, {title, content: craftForm(snapshot, undefined, undefined, prefill)});
+    openDetails(key);
+  }
+
+  function renderAgentGuide(snapshot, includeArchived) {
+    const section = element('agent-guide');
+    section.replaceChildren();
+    section.hidden = false;
+    const canEdit = Boolean(snapshot.can_edit_agent_guide);
+    const crafts = snapshot.crafts ?? {};
+    const header = add(section, 'header');
+    add(header, 'h3', 'Agent guide').id = 'agent-guide-heading';
+    add(header, 'small', canEdit
+      ? 'Every agent in this Space reads the guide when it connects, plus the instructions for its role.'
+      : 'Every agent in this Space reads these instructions. Only the owner and admins can change them.');
+    const guide = crafts[AGENT_GUIDE];
+    if (guide && (includeArchived || !guide.archived)) {
+      const {card, detail} = newCard(section, 'craft:' + AGENT_GUIDE, 'Space guide');
+      if (guide.archived) card.classList.add('archived');
+      add(card, 'span', 'Space-wide').className = 'guide-kind';
+      craftDetail(snapshot, AGENT_GUIDE, guide, card, detail, canEdit);
+    } else if (canEdit) {
+      const empty = add(section, 'article');
+      empty.className = 'guide-empty';
+      add(add(empty, 'h3'), 'span', 'Write an agent guide');
+      add(empty, 'p', 'Tell every agent about this Space: project context, where work comes from, how to update cards and what needs a human.');
+      const start = add(empty, 'button', 'Start from the template');
+      start.type = 'button';
+      start.onclick = () => openGuideEditor(snapshot, 'craft:new-guide', 'Write an agent guide',
+        guideTemplates.find(template => template.name === AGENT_GUIDE) ?? {name: AGENT_GUIDE});
+    } else {
+      add(section, 'p', 'No agent guide yet. Ask the Space owner or an admin to write one.').className = 'empty';
+    }
+    const roles = add(section, 'div');
+    roles.className = 'guide-roles';
+    for (const [name, craft] of Object.entries(crafts)) {
+      const role = roleOf(name);
+      if (!role || (!includeArchived && craft.archived)) continue;
+      const {card, detail} = newCard(roles, 'craft:' + name, role);
+      if (craft.archived) card.classList.add('archived');
+      add(card, 'span', 'Role').className = 'guide-kind';
+      craftDetail(snapshot, name, craft, card, detail, canEdit);
+    }
+    if (!canEdit) return;
+    const addRole = add(section, 'button', '+ Add role');
+    addRole.type = 'button';
+    addRole.onclick = () => {
+      const content = document.createElement('div');
+      add(content, 'p', 'Start from a template or a blank role. You can edit everything before saving.');
+      const choices = add(content, 'div');
+      choices.className = 'guide-templates';
+      const unused = guideTemplates.filter(template => roleOf(template.name) && !crafts[template.name]);
+      for (const template of unused) {
+        const choose = add(choices, 'button', roleOf(template.name));
+        choose.type = 'button';
+        choose.title = template.description;
+        choose.onclick = () => openGuideEditor(snapshot, 'craft:new-role', 'Add role', template);
+      }
+      const blank = add(choices, 'button', 'Blank role');
+      blank.type = 'button';
+      blank.onclick = () => openGuideEditor(snapshot, 'craft:new-role', 'Add role', {name: ROLE_PREFIX, version: '1', body: '# Role\n\nWhat this agent does, step by step, and when it asks a human.\n'});
+      cardDetails.set('craft:add-role', {title: 'Add role', content});
+      openDetails('craft:add-role');
+    };
   }
 
   function identityText(label, profile) {
@@ -2679,7 +2821,12 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
     const panel = add(parent, 'section');
     panel.className = 'agent-panel people-panel';
     panel.id = 'people';
-    add(panel, 'h3', 'People');
+    const panelHead = add(panel, 'header');
+    add(panelHead, 'h3', 'People');
+    const connect = add(panelHead, 'button', 'Connect an agent');
+    connect.type = 'button';
+    connect.id = 'people-connect-agent';
+    connect.onclick = openConnectAgent;
     const addArea = add(panel, 'div');
     const listArea = add(panel, 'div');
     const permissionsArea = add(parent, 'div');
@@ -3113,37 +3260,72 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
     }
   }
 
-  element('agent-connect').onclick = async () => {
+  function openConnectAgent() {
     element('account').open = false;
+    const snapshot = snapshotForView;
+    const roles = agentRoles(snapshot?.crafts);
+    const guide = snapshot?.crafts?.[AGENT_GUIDE];
     const content = document.createElement('div');
-    const prompt = add(add(content, 'label', 'Coding agent setup'), 'textarea');
+    content.className = 'connect-agent';
+    add(content, 'p', oauth
+      ? 'Add Projects to your agent, then sign in with the agent’s own account and pick this Space. Any member can connect an agent.'
+      : 'Run the board’s MCP server for your agent with an agent token from this board.');
+    const roleField = add(content, 'label', 'Role');
+    const select = add(roleField, 'select');
+    select.id = 'connect-role';
+    add(select, 'option', 'No role').value = '';
+    for (const entry of roles) add(select, 'option', entry.role + ' · ' + entry.description).value = entry.role;
+    const preview = add(content, 'p');
+    preview.className = 'connect-preview';
+    preview.setAttribute('role', 'status');
+    const block = (title, label) => {
+      const row = add(content, 'div');
+      row.className = 'connect-copy';
+      add(row, 'h4', title);
+      const copy = add(row, 'button', 'Copy');
+      copy.type = 'button';
+      copy.setAttribute('aria-label', label);
+      const code = add(content, 'pre');
+      copy.onclick = async () => {
+        try {
+          await navigator.clipboard.writeText(code.textContent);
+          element('drawer-status').textContent = 'Copied.';
+        } catch {
+          getSelection().selectAllChildren(code);
+          element('drawer-status').textContent = 'Press Ctrl+C or ⌘C to copy.';
+        }
+      };
+      return code;
+    };
+    const command = block(oauth ? 'Claude Code' : 'Claude Code (local)', 'Copy setup command');
+    const config = block('Other MCP hosts (JSON)', 'Copy MCP JSON');
+    const update = () => {
+      const role = select.value;
+      const found = roles.find(entry => entry.role === role);
+      const parts = [guide && !guide.archived ? 'Space guide v' + guide.version : 'Tool guide only (no Space guide yet)'];
+      if (found) parts.push(found.role + ' v' + found.version);
+      preview.textContent = 'Your agent will read: ' + parts.join(' + ');
+      const commands = connectCommands({hosted: oauth, url: new URL('/mcp', location.origin), role});
+      command.textContent = commands.command;
+      config.textContent = commands.json;
+    };
+    select.onchange = update;
+    update();
+    const details = add(content, 'details');
+    add(details, 'summary', 'Full setup prompt for a coding agent');
+    const prompt = add(details, 'textarea');
     prompt.rows = 14;
     prompt.readOnly = true;
-    const copy = add(content, 'button', 'Copy setup details');
-    copy.type = 'button';
-    copy.disabled = true;
+    prompt.setAttribute('aria-label', 'Coding agent setup');
     if (oauth) add(add(content, 'p'), 'a', 'Open connector setup').href = '/auth/agent';
-    cardDetails.set('connect-agent', {title: 'Connect your agent', content});
+    cardDetails.set('connect-agent', {title: 'Connect an agent', content});
     openDetails('connect-agent');
-    try {
-      const response = await fetch('/projects-agent-prompt.txt', {credentials: 'omit'});
-      if (!response.ok) throw new Error();
-      prompt.value = await response.text();
-      copy.disabled = false;
-    } catch {
-      element('drawer-status').textContent = 'Setup details are temporarily unavailable.';
-    }
-    copy.onclick = async () => {
-      try {
-        await navigator.clipboard.writeText(prompt.value);
-        element('drawer-status').textContent = 'Setup details copied.';
-      } catch {
-        prompt.focus();
-        prompt.select();
-        element('drawer-status').textContent = 'Setup details selected. Copy them from the text box.';
-      }
-    };
-  };
+    fetch('/projects-agent-prompt.txt', {credentials: 'omit'})
+      .then(response => response.ok ? response.text() : Promise.reject())
+      .then(text => { prompt.value = text; })
+      .catch(() => { prompt.value = 'Setup details are temporarily unavailable.'; });
+  }
+  element('agent-connect').onclick = openConnectAgent;
   element('reload').addEventListener('click', () => refresh());
   element('signout').addEventListener('click', async () => {
     if (oauth) {
