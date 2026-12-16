@@ -334,7 +334,13 @@ impl Slot {
     fn validate(&self, session: &Session, subject: &Did) -> io::Result<()> {
         let token = &session.token_set;
         if &token.sub == subject
-            && Url::parse(&token.iss).ok().as_ref() == Some(&self.storage.pds)
+            // Sign-in pinned the issuer the PDS names; bsky.network PDSes name
+            // the bsky.social entryway, so only the audience must be the PDS.
+            && Url::parse(&token.iss).is_ok_and(|issuer| {
+                issuer == self.storage.pds
+                    || (issuer.path() == "/"
+                        && crate_projects::net_guard::public_origin(issuer.as_str()).is_ok())
+            })
             && Url::parse(&token.aud).ok().as_ref() == Some(&self.storage.pds)
             && (self.is_owned_browser_session(session)
                 || crate::oauth_scopes::same_scopes(
