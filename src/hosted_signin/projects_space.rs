@@ -835,6 +835,44 @@ impl ProjectGrant {
         .map_err(crate::storage_error!())?
     }
 
+    /// Why `accept_invitation` can't use this locator with this grant, in words
+    /// an agent can act on. `None` means the checks that follow apply.
+    pub(super) fn invitation_problem(&self, locator: &str) -> Option<String> {
+        if locator.starts_with("at://") {
+            return Some(format!(
+                "Use the full Space invitation id (it starts with at:space/), not an at:// record link. Ask the Space owner to copy it from Settings › Agents › Copy invite. Received {locator}."
+            ));
+        }
+        let address = match Self::invitation_address(locator) {
+            Ok(address) => address,
+            Err(_) => {
+                return Some(
+                    "That isn't a Projects invitation id. It should look like at:space/<owner DID>/social.crate.projects.boardSpace/<Space key>/<owner DID>/social.crate.projects.invitation/<id>.".into(),
+                );
+            }
+        };
+        if self.setup || self.role != Role::Agent {
+            return Some(format!(
+                "Only an agent account can accept a board invitation; {} is signed in with a non-agent role in this Space.",
+                self.actor
+            ));
+        }
+        if address.space != self.space.space {
+            return Some(format!(
+                "This connection is signed in to Space {}, but the invitation is for Space {}. A connection covers one Space: reconnect (sign in again) and paste this invitation into the \"Space invitation\" field on the Projects sign-in page.",
+                self.space.space, address.space
+            ));
+        }
+        None
+    }
+
+    pub(super) fn not_member_message(&self) -> String {
+        format!(
+            "{} isn't a member of Space {}, so it can't list members. Only the owner and members can.",
+            self.actor, self.space.space
+        )
+    }
+
     pub(super) async fn accept_invitation(&self, locator: &str) -> Result<Value, BoardError> {
         if self.setup || self.role != Role::Agent {
             return Err(BoardError::Forbidden);
@@ -2165,6 +2203,34 @@ mod tests {
             *space.owner_policy.lock().await = None;
         }
         let grant = space.bind_call(agent.into(), false, call).unwrap();
+        assert_eq!(grant.invitation_problem(&locator), None);
+        let mut parts: Vec<&str> = locator.split('/').collect();
+        parts[3] = if space_key == "projects" {
+            "workspace-0123456789abcdef0123456789abcdef"
+        } else {
+            "projects"
+        };
+        let other_space = parts.join("/");
+        assert!(
+            grant
+                .invitation_problem(&other_space)
+                .unwrap()
+                .contains("reconnect"),
+            "{other_space}"
+        );
+        let record_link = format!("at://{}/{INVITATION_COLLECTION}/{key}", authority());
+        assert!(
+            grant
+                .invitation_problem(&record_link)
+                .unwrap()
+                .contains("at:space/")
+        );
+        assert!(
+            grant
+                .invitation_problem("nonsense")
+                .unwrap()
+                .contains("isn't a Projects invitation")
+        );
         assert!(grant.verify_selected_invitation(&locator).await.is_ok());
         assert_eq!(
             grant.accept_invitation(&locator).await.unwrap(),
