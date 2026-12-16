@@ -21,6 +21,8 @@ const paths = new Set([
 const policyStoreOrigin = "http://projects-policy-store.internal";
 const policyStoreKey = "projects-owner-policy-v1";
 const maxPolicyGrantBytes = 64 * 1024;
+const maxFirstSeenBytes = 4 * 1024 * 1024;
+const firstSeenMarker = "first-seen-epoch-v1";
 
 export class ProjectsPolicyStore extends WorkerEntrypoint {
   async fetch(request) {
@@ -29,6 +31,10 @@ export class ProjectsPolicyStore extends WorkerEntrypoint {
     const connectorSlot = /^\/connector-session\/([A-Za-z0-9_-]{43})$/.exec(url.pathname);
     const browserSlot = /^\/browser-session\/([A-Za-z0-9_-]{43})$/.exec(url.pathname);
     const indexSlot = /^\/space-index\/([A-Za-z0-9_-]{43})$/.exec(url.pathname);
+    const firstSeenSlot = /^\/first-seen\/([A-Za-z0-9_-]{43})$/.exec(url.pathname);
+    if (firstSeenSlot && url.origin === policyStoreOrigin && !url.search) {
+      return await this.firstSeen(request, firstSeenSlot[1]);
+    }
     if (url.origin !== policyStoreOrigin || url.search ||
         (url.pathname !== "/grant" && !workspaceSlot && !browserSlot && !connectorSlot && !indexSlot) ||
         (connectorSlot && !this.env.PROJECTS_MCP_KEY_B64) ||
@@ -85,6 +91,29 @@ export class ProjectsPolicyStore extends WorkerEntrypoint {
         return new Response(null, { status: 405, headers });
     }
   }
+
+  async firstSeen(request, spaceId) {
+    const headers = { "Cache-Control": "no-store", "content-type": "application/json" };
+    if (request.method !== "POST") return new Response(null, { status: 405, headers });
+    if (request.headers.get("content-type") !== "application/json") return new Response(null, { status: 415, headers });
+    const text = await request.text();
+    if (text.length > maxFirstSeenBytes) return new Response(null, { status: 413, headers });
+    let body;
+    try {
+      body = JSON.parse(text);
+    } catch {
+      return new Response(null, { status: 400, headers });
+    }
+    if (!Array.isArray(body?.keys) || body.keys.some(key =>
+      ["repo", "collection", "rkey", "cid"].some(field => typeof key?.[field] !== "string") ||
+      (key.role !== undefined && typeof key.role !== "string"))) {
+      return new Response(null, { status: 400, headers });
+    }
+    const reply = await this.env.PROJECTS.getByName("project.crate.social").recordFirstSeen(spaceId, {
+      keys: body.keys, complete: body.complete === true, known: body.known === true, known_in_index: body.known_in_index === true,
+    });
+    return reply ? new Response(JSON.stringify(reply), { headers }) : new Response(null, { status: 503, headers });
+  }
 }
 
 export class ProjectsContainer extends DurableObject {
@@ -106,6 +135,78 @@ export class ProjectsContainer extends DurableObject {
       await transaction.put(key, { version: `"${crypto.randomUUID()}"`, grant });
       return true;
     });
+  }
+
+  // First-seen times for Projects records (option C of the lease-time design):
+  // one batch per verified round, one time from this object's clock, in one
+  // transaction. Returns null while a point-in-time restore is being applied.
+  async recordFirstSeen(spaceId, { keys, complete, known, known_in_index: knownInIndex }) {
+    const storage = this.ctx.storage;
+    const sql = storage.sql;
+    const marked = await storage.get(firstSeenMarker);
+    const hasMeta = sql.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta'").toArray().length;
+    const restoreTo = hasMeta ? sql.exec("SELECT value FROM meta WHERE key = 'restore_to_ms'").toArray()[0]?.value : undefined;
+    if (restoreTo !== undefined) {
+      // An operator asked for point-in-time recovery (see deploy/projects/README.md).
+      sql.exec("DELETE FROM meta WHERE key = 'restore_to_ms'");
+      const undo = await storage.getCurrentBookmark();
+      const bookmark = await storage.getBookmarkForTime(Number(restoreTo));
+      await storage.onNextSessionRestoreBookmark(bookmark);
+      console.log(`projects first-seen: restoring to ${restoreTo} (bookmark ${bookmark}); undo bookmark ${undo}`);
+      this.ctx.abort();
+      return null;
+    }
+    const reply = storage.transactionSync(() => {
+      const missing = !sql.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'first_seen'").toArray().length;
+      if (missing) {
+        sql.exec(`CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS space_cutover (space_id TEXT PRIMARY KEY, cutover_ms INTEGER, reset_ms INTEGER, next_batch INTEGER NOT NULL DEFAULT 1);
+          CREATE TABLE first_seen (space_id TEXT NOT NULL, repo TEXT NOT NULL, collection TEXT NOT NULL, rkey TEXT NOT NULL, cid TEXT NOT NULL,
+            seen_ms INTEGER NOT NULL, batch INTEGER NOT NULL, legacy INTEGER NOT NULL, member_role TEXT,
+            PRIMARY KEY (space_id, repo, collection, rkey, cid))`);
+        sql.exec("INSERT OR REPLACE INTO meta VALUES ('table_epoch', ?), ('origin', ?)", crypto.randomUUID(), marked ? "recreated" : "fresh");
+        if (marked) console.error("projects first-seen: tables were missing and have been recreated; Spaces with history fail closed");
+      }
+      const meta = Object.fromEntries(sql.exec("SELECT key, value FROM meta").toArray().map(row => [row.key, row.value]));
+      const epoch = meta.table_epoch;
+      const now = Date.now();
+      const insert = (key, batch, legacy) => sql.exec(
+        "INSERT OR IGNORE INTO first_seen VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        spaceId, key.repo, key.collection, key.rkey, key.cid, now, batch, legacy ? 1 : 0, key.role ?? null);
+      const cutover = sql.exec("SELECT cutover_ms, reset_ms, next_batch FROM space_cutover WHERE space_id = ?", spaceId).toArray()[0];
+      if (!cutover || cutover.cutover_ms === null) {
+        if (!cutover && (known || (meta.origin === "recreated" && knownInIndex))) return { status: "lost", epoch };
+        if (!complete) return { status: "pending", epoch };
+        // Cutover: this complete round is the legacy history.
+        sql.exec("DELETE FROM first_seen WHERE space_id = ?", spaceId);
+        for (const key of keys) insert(key, 0, true);
+        sql.exec("INSERT OR REPLACE INTO space_cutover VALUES (?, ?, ?, 1)", spaceId, now, cutover?.reset_ms ?? null);
+        console.log(`projects first-seen: ${spaceId} cut over at ${now}${cutover ? " after an operator reset" : ""}`);
+      } else {
+        const exists = key => sql.exec(
+          "SELECT 1 FROM first_seen WHERE space_id = ? AND repo = ? AND collection = ? AND rkey = ? AND cid = ?",
+          spaceId, key.repo, key.collection, key.rkey, key.cid).toArray().length;
+        const fresh = keys.filter(key => !exists(key));
+        if (fresh.length) {
+          for (const key of fresh) insert(key, cutover.next_batch, false);
+          sql.exec("UPDATE space_cutover SET next_batch = next_batch + 1 WHERE space_id = ?", spaceId);
+        }
+      }
+      const { cutover_ms, reset_ms } = sql.exec("SELECT cutover_ms, reset_ms FROM space_cutover WHERE space_id = ?", spaceId).one();
+      const row = stored => ({
+        repo: stored.repo, collection: stored.collection, rkey: stored.rkey, cid: stored.cid,
+        seen_ms: stored.seen_ms, batch: stored.batch, legacy: stored.legacy === 1,
+        ...(stored.member_role === null ? {} : { role: stored.member_role }),
+      });
+      const rows = keys.flatMap(key => sql.exec(
+        "SELECT * FROM first_seen WHERE space_id = ? AND repo = ? AND collection = ? AND rkey = ? AND cid = ?",
+        spaceId, key.repo, key.collection, key.rkey, key.cid).toArray().map(row));
+      const members = sql.exec(
+        "SELECT * FROM first_seen WHERE space_id = ? AND collection = 'social.crate.projects.member'", spaceId).toArray().map(row);
+      return { status: "ok", epoch, cutover_ms, reset_ms, rows, members };
+    });
+    if (!marked) await storage.put(firstSeenMarker, true);
+    return reply;
   }
 
   async ready() {

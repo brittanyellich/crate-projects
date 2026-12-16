@@ -90,6 +90,12 @@ impl SpaceIndex {
         Ok(entries.into_values().collect())
     }
 
+    /// Whether the index has ever listed anyone for this Space.
+    pub(super) async fn knows_space(&self, space: &str) -> io::Result<bool> {
+        let (dids, _): (BTreeSet<String>, _) = self.read(&doc_id("space", space)).await?;
+        Ok(!dids.is_empty())
+    }
+
     /// Replace one Space's entries with `entries` (keyed by DID). DIDs that
     /// were listed before and are missing now lose this Space.
     pub(super) async fn replace_space(
@@ -220,7 +226,7 @@ impl SpaceIndex {
     }
 }
 
-fn doc_id(kind: &str, value: &str) -> String {
+pub(super) fn doc_id(kind: &str, value: &str) -> String {
     URL_SAFE_NO_PAD.encode(fingerprint(&format!("{kind}\0{value}")))
 }
 

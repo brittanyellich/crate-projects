@@ -381,3 +381,75 @@ test('the container starts without PROJECTS_ROSTER and passes it only when set',
     if (roster !== undefined) assert.equal(started[0].PROJECTS_ROSTER, roster);
   }
 });
+
+test('first-seen slot batches new keys once, cuts over, and fails closed after loss', async () => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const db = new DatabaseSync(':memory:');
+  const records = new Map();
+  const log = [];
+  const ctx = {
+    storage: {
+      get: async key => records.get(key),
+      put: async (key, value) => records.set(key, value),
+      sql: {
+        exec(query, ...bindings) {
+          if (!bindings.length && query.includes(';')) { db.exec(query); return { toArray: () => [], one: () => undefined }; }
+          const rows = db.prepare(query).all(...bindings);
+          return { toArray: () => rows, one: () => rows[0] };
+        },
+      },
+      transactionSync(run) {
+        db.exec('BEGIN');
+        try { const value = run(); db.exec('COMMIT'); return value; } catch (error) { db.exec('ROLLBACK'); throw error; }
+      },
+      getCurrentBookmark: async () => 'now',
+      getBookmarkForTime: async ms => `at-${ms}`,
+      onNextSessionRestoreBookmark: async bookmark => log.push(['restore', bookmark]),
+    },
+    abort: () => log.push(['abort']),
+  };
+  const object = new ProjectsContainer(ctx, {});
+  const internal = new ProjectsPolicyStore({ PROJECTS: { getByName: () => object } });
+  const space = 'S'.repeat(43);
+  const post = async (body, path = `http://projects-policy-store.internal/first-seen/${space}`) => {
+    const response = await internal.fetch(new Request(path, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+    }));
+    return [response.status, response.status === 200 ? await response.json() : null];
+  };
+  const key = (rkey, cid = 'c1') => ({ repo: 'did:plc:a', collection: 'social.crate.projects.board', rkey, cid });
+  const round = (keys, extra = {}) => ({ keys, complete: true, known: false, known_in_index: false, ...extra });
+
+  assert.equal((await post(round([key('x')]), `http://projects-policy-store.internal/first-seen/short`))[0], 404);
+  assert.equal((await post(round([key('a')]), undefined))[0], 200);
+  const [, partial] = await post(round([key('p')], { complete: false }), `http://projects-policy-store.internal/first-seen/${'P'.repeat(43)}`);
+  assert.equal(partial.status, 'pending');
+
+  const [, first] = await post(round([key('a')]));
+  assert.equal(first.status, 'ok');
+  assert.equal(first.rows[0].legacy, true);
+  assert.equal(first.rows[0].batch, 0);
+  const [, next] = await post(round([key('a'), key('b'), key('c')], { known: true }));
+  assert.deepEqual(next.rows.map(row => [row.rkey, row.batch, row.legacy]), [['a', 0, true], ['b', 1, false], ['c', 1, false]]);
+  assert.equal(next.rows[1].seen_ms, next.rows[2].seen_ms);
+  const [, again] = await post(round([key('b'), key('d')], { known: true }));
+  assert.deepEqual(again.rows.map(row => [row.rkey, row.batch]), [['b', 1], ['d', 2]]);
+
+  // Losing the tables: the marker survives, so a known Space fails closed.
+  db.exec('DROP TABLE first_seen; DROP TABLE space_cutover; DROP TABLE meta');
+  const [, lost] = await post(round([key('a')], { known_in_index: true }));
+  assert.equal(lost.status, 'lost');
+  assert.notEqual(lost.epoch, first.epoch);
+
+  // Operator reset: a pending cutover row, applied by the next complete round.
+  db.prepare('INSERT INTO space_cutover (space_id, cutover_ms, reset_ms) VALUES (?, NULL, ?)').run(space, 1765000000000);
+  const [, reset] = await post(round([key('a')], { known_in_index: true }));
+  assert.equal(reset.status, 'ok');
+  assert.equal(reset.reset_ms, 1765000000000);
+  assert.equal(reset.rows[0].legacy, true);
+
+  // Point-in-time recovery is requested through the meta table.
+  db.prepare("INSERT INTO meta VALUES ('restore_to_ms', '1764000000000')").run();
+  assert.equal((await post(round([key('a')], { known: true })))[0], 503);
+  assert.deepEqual(log, [['restore', 'at-1764000000000'], ['abort']]);
+});

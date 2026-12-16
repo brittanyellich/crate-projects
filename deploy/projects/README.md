@@ -146,3 +146,74 @@ connector again, and withdraw its Space membership. Confirm the withdrawn
 connector loses access at both the MCP and refresh endpoints. Finally, revoke
 a separate fixture connector through OAuth and verify that its current access
 and refresh tokens no longer work while another connector remains usable.
+
+### Board timing (first-seen times)
+
+Replay no longer trusts a record's own `at` on its own (option C of
+`docs/design/lease-time-trust.md`, PR #58). Each verified sync round sends its
+new `social.crate.projects.*` record keys (`repo, collection, rkey, cid`) to
+`POST http://projects-policy-store.internal/first-seen/<space-id>`, where
+`<space-id>` is the space index's hashed Space id. The `ProjectsPolicyStore`
+entrypoint passes it to the `ProjectsContainer` Durable Object, which in one
+`transactionSync` gives every new key the same `seen_ms` (its own clock) and
+the next batch number (`INSERT OR IGNORE`), then returns the stored row for
+every key sent. Retries and concurrent rounds therefore get one time per key.
+A write made through Projects records its own single-key batch. The store is
+only used with `PROJECTS_POLICY_WORKER=1`, when the outbound interception is
+already installed; local runs use an in-process store with the same rules.
+
+Tables in the object's SQLite storage (no secrets, no tokens):
+
+- `first_seen(space_id, repo, collection, rkey, cid → seen_ms, batch, legacy, member_role)`
+- `space_cutover(space_id → cutover_ms, reset_ms, next_batch)`
+- `meta(key → value)`: `table_epoch`, `origin` (`fresh` or `recreated`), and an operator's `restore_to_ms`.
+
+Replay uses `effective(e) = max(board_clock, min(e.at, first_seen(e)))`.
+Same-revision candidates sort by (batch, repo DID, CID); boards interleave by
+(batch, time), so a late batch can only append. A record without a stored time
+is never applied. Members' roles are judged as of each record's batch: an
+agent-guide edit, or any event by a member the owner removed, is skipped (and
+counted as ignored) when the owner's member record had not made the author an
+admin before that batch, or changed it in the same batch. A grant is not
+retroactive within its batch. Because a replaced member record's old version
+can't be read again, the store keeps `member_role` for member rows; when the
+latest owner member version disappears with nothing in its place, its role is
+treated as unknown (not admin). This replaces the design's synthesized
+tombstone keys.
+
+**Migration.** The first complete verified round for a Space marks every key
+in it legacy (`batch 0`, `seen_ms = cutover_ms`) and writes `space_cutover` in
+the same transaction. Legacy rows keep main's order, tie-break and
+authorization; their `at` is only capped at the cutover. A partial or failed
+round never cuts over: the board waits (`503`, retryable).
+
+**Outage.** If the store can't be reached, new records stay pending, the board
+serves the last good round read-only, and writes get a retryable `503`.
+
+**Loss fails closed.** The object keeps a key-value marker
+`first-seen-epoch-v1`. If the tables are missing while the marker exists, they
+are recreated with a new epoch and `origin = recreated`. A Space this process
+has timed, or one the space index lists after a recreation, then gets
+`status: lost`: the board serves the last good state (or an error after a
+restart), writes are refused, and the owner sees "Board timing history is
+unavailable; an operator must restore or reset it". Nothing reinitializes on
+its own. Recover one of two ways:
+
+1. **Point-in-time recovery** (preferred; the object's storage keeps 30 days,
+   see [SQLite storage API: PITR](https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/)).
+   In [Data Studio](https://developers.cloudflare.com/durable-objects/observability/data-studio/)
+   (Workers Platform Admin or Editor; audit-logged), open the `ProjectsContainer`
+   object `project.crate.social` and run
+   `INSERT OR REPLACE INTO meta VALUES ('restore_to_ms', '<epoch ms before the loss>')`
+   (create `meta` first if it is missing). On the next timing request the
+   object calls `getBookmarkForTime`, logs the undo bookmark from
+   `getCurrentBookmark`, calls `onNextSessionRestoreBookmark` and
+   `ctx.abort()`; the request gets a retryable `503` and the next one sees the
+   restored tables. **This restores the whole object**: owner policy grants,
+   browser and connector sessions, the space index and the active image key all
+   roll back to that time. To undo, restore to the logged undo bookmark the same way.
+2. **Operator reset** (loses that Space's timing history). In Data Studio run
+   `INSERT OR REPLACE INTO space_cutover (space_id, cutover_ms, reset_ms, next_batch) VALUES ('<space-id>', NULL, <now ms>, 1)`.
+   The `<space-id>` is in the log line `timing history for <space> is unavailable (first-seen id …)`.
+   The next complete round replaces that Space's rows with the current records
+   as legacy and cuts over again; the owner then sees "timing history was reset on <date>".
