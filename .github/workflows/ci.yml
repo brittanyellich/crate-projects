@@ -12,4 +12,5 @@ jobs:
       - run: node --test tests/projects-policy-worker.mjs
       - run: node --test tests/deploy-workflow.mjs
       - run: node --test tests/people-panel.mjs
+      - run: node --test tests/appearance.mjs
       - run: node --test tests/board-layout.mjs

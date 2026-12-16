@@ -302,7 +302,7 @@
   [data-theme="dark"] .needs { background: #3a2a2d; }
   [data-theme="dark"] .segments button[aria-pressed="false"] { color: #e9e3f7; }
   .theme-options { display: flex; }
-  .theme-options button { flex: 1; }
+  #account .theme-options button { flex: 1; padding-inline: 4px; white-space: nowrap; min-width: 0; }
   .lane[data-drop-target] { outline: 2px dashed var(--dot, #645e75); outline-offset: -4px; }
   article[draggable=true] { cursor: grab; }
   .status-settings { padding: 12px; border: 1px solid #d9d5e6; border-radius: 10px; }
@@ -405,6 +405,18 @@
   [data-theme="dark"] .craft-body { background: #1f1c2b; }
   [data-theme="dark"] .craft-tags span { background: #3a3550; color: #efedf9; }
 </style>
+<script>
+  // appearance:start
+  (() => {
+    let choice = 'system';
+    try { choice = localStorage.getItem('projects-theme') || 'system'; } catch {}
+    if (!['system', 'light', 'dark'].includes(choice)) choice = 'system';
+    const dark = choice === 'dark' || (choice === 'system' && matchMedia('(prefers-color-scheme: dark)').matches);
+    document.documentElement.dataset.themeChoice = choice;
+    document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+  })();
+  // appearance:end
+</script>
 </head>
 <body>
 <!-- Lucide Static 0.468.0
@@ -553,8 +565,9 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
         <summary id="account-mark" aria-label="Account menu"></summary>
         <div>
           <div class="account-identity"><span id="account-avatar" class="account-avatar" aria-hidden="true" hidden></span><span><strong id="viewer"></strong><small id="viewer-handle" hidden></small></span></div>
-          <div class="segments theme-options" id="theme-options" role="group" aria-label="Color theme">
-            <button type="button" data-theme-choice="light" aria-pressed="true">Light</button>
+          <div class="segments theme-options" id="theme-options" role="group" aria-label="Appearance">
+            <button type="button" data-theme-choice="system" aria-pressed="true">System</button>
+            <button type="button" data-theme-choice="light" aria-pressed="false">Light</button>
             <button type="button" data-theme-choice="dark" aria-pressed="false">Dark</button>
           </div>
           <button id="agent-connect" type="button">Connect your agent</button>
@@ -957,14 +970,20 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
   }
 
   const themeButtons = element('theme-options').querySelectorAll('button');
+  const systemDark = matchMedia('(prefers-color-scheme: dark)');
+  let themeChoice = ['light', 'dark'].includes(preference('projects-theme')) ? preference('projects-theme') : 'system';
   function theme(choice) {
-    document.documentElement.dataset.theme = choice;
+    themeChoice = choice;
+    const dark = choice === 'dark' || (choice === 'system' && systemDark.matches);
+    document.documentElement.dataset.themeChoice = choice;
+    document.documentElement.dataset.theme = dark ? 'dark' : 'light';
     for (const button of themeButtons) {
       button.setAttribute('aria-pressed', String(button.dataset.themeChoice === choice));
     }
   }
 
-  theme(preference('projects-theme') === 'dark' ? 'dark' : 'light');
+  theme(themeChoice);
+  systemDark.addEventListener('change', () => theme(themeChoice));
   for (const button of themeButtons) {
     button.onclick = () => {
       theme(button.dataset.themeChoice);
