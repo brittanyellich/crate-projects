@@ -32,6 +32,9 @@ pub(crate) struct Member {
     pub label: String,
     pub role: Role,
     pub(crate) token: String,
+    /// The person an agent acts for: whoever added it to the Space.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub principal: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -469,6 +472,17 @@ struct Participant<'a> {
     did: &'a str,
     label: &'a str,
     role: Role,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    principal: Option<Principal<'a>>,
+}
+
+/// An agent's person. `member` is false once they leave the Space or lose
+/// access, so the board can say so instead of showing a stale name.
+#[derive(Serialize)]
+struct Principal<'a> {
+    did: &'a str,
+    label: Option<&'a str>,
+    member: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -1273,6 +1287,21 @@ impl State {
                     did: &member.did,
                     label: &member.label,
                     role: member.role,
+                    principal: member
+                        .principal
+                        .as_deref()
+                        .filter(|_| matches!(member.role, Role::Agent | Role::FutureAgent))
+                        .map(|did| {
+                            let person = self
+                                .members
+                                .iter()
+                                .find(|person| person.did == did && person.role == Role::Human);
+                            Principal {
+                                did,
+                                label: person.map(|person| person.label.as_str()),
+                                member: person.is_some(),
+                            }
+                        }),
                 })
                 .collect(),
             workstreams: board
@@ -1523,6 +1552,7 @@ impl Member {
             label: label.into(),
             role,
             token: URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>()),
+            principal: None,
         }
     }
 }

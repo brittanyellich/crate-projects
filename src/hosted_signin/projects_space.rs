@@ -493,6 +493,7 @@ impl ProjectsSpace {
                         label: profile.label.clone(),
                         role: profile.role,
                         token: did.clone(),
+                        principal: None,
                     },
                 )
             })
@@ -523,6 +524,7 @@ impl ProjectsSpace {
                 label: did.clone(),
                 role: Role::Agent,
                 token: did,
+                principal: Some(self.space.space_did.as_str().to_owned()),
             });
         }
         for (did, member) in self.effective(rows) {
@@ -530,6 +532,10 @@ impl ProjectsSpace {
                 label: member.label.unwrap_or_else(|| did.clone()),
                 role: board_role(member.role),
                 token: did.clone(),
+                // Whoever wrote an agent's member record added it, and it acts for them.
+                principal: member
+                    .granted_by
+                    .filter(|_| member.role == MemberRole::Agent),
                 did,
             });
         }
@@ -1329,6 +1335,7 @@ impl ProjectGrant {
                         label: recipient.into(),
                         token: recipient.into(),
                         role: Role::Agent,
+                        principal: Some(self.actor.as_str().to_owned()),
                     });
                 }
                 let revision = snapshot["revision"].as_u64().ok_or(BoardError::Storage)?;
