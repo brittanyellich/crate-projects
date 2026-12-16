@@ -332,6 +332,54 @@
   [data-theme="dark"] .menu-panel button:hover, [data-theme="dark"] .pill { background: #403b54; color: #efedf9; }
   [data-theme="dark"] .add-trigger { background: #efedf9; color: #1c1a29; }
   [data-theme="dark"] .menu-panel button > .ui-icon { color: #cac2dc; }
+  #board-view { margin-top: 20px; }
+  .board-surface { background: white; border: 1px solid #e4e2ec; border-radius: 18px; overflow: hidden; }
+  .board-surface > .toolbar { margin: 0; padding: 12px 14px; border-bottom: 1px solid #eceaf3; }
+  .toolbar-end { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+  #status-tabs { background: #f4f3f9; }
+  #status-tabs button { display: inline-flex; align-items: center; gap: 8px; font-weight: 500; color: #1c1a29; }
+  #status-tabs button[aria-pressed="true"] { font-weight: 600; box-shadow: 0 1px 3px #1b1a241f; }
+  #status-tabs i { width: 8px; height: 8px; border-radius: 50%; background: var(--dot, #6b6880); }
+  #status-tabs output { font-size: 12px; font-weight: 600; color: #5e5b6e; }
+  .filter-trigger { height: 40px !important; padding: 0 12px !important; font-size: 14px !important; font-weight: 400 !important; border: 1px solid #e4e2ec; border-radius: 10px !important; background: white; }
+  .filter-trigger .ui-icon { width: 16px; height: 16px; color: #5e5b6e; }
+  .filter-trigger .ui-icon.small { width: 14px; height: 14px; }
+  #filters { width: 220px; top: 48px; }
+  #filters button[aria-pressed="true"]::after { content: "✓"; margin-left: auto; color: #5b4bd6; font-weight: 700; }
+  #layouts { padding: 3px; border-radius: 10px; background: #f4f3f9; }
+  #layouts button { width: 40px; min-height: 34px; padding: 0; display: grid; place-items: center; border-radius: 8px; }
+  .board-surface .lanes { gap: 0; padding-bottom: 0; align-items: stretch; }
+  .board-surface .lane { border-radius: 0; border: 0; padding: 16px 14px 20px; background: #f8f7fc; min-height: 560px; }
+  .board-surface .lane + .lane { border-left: 1px solid #eceaf3; }
+  .board-surface .lane.needs { background: #fff7ee; }
+  .board-surface .lane-heading output { background: transparent; color: #5e5b6e; padding: 0; }
+  .lanes.single { grid-template-columns: minmax(0, 1fr) !important; }
+  .lanes.single .cards { grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); }
+  .lane.filtered-out { display: none; }
+  .lanes.list .lane { min-height: 0; }
+  .lanes.list .lane + .lane { border-left: 0; border-top: 1px solid #eceaf3; }
+  .cards .empty { margin: 0; padding: 16px 12px; border: 1px dashed #dad7e5; border-radius: 12px; text-align: center; }
+  .cards article { border-color: #e7e5ef; border-radius: 12px; }
+  .cards article .metadata { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; border-top-color: #f0eef6; font-size: 13px; }
+  .unassigned { display: inline-flex; align-items: center; gap: 8px; color: #5e5b6e; }
+  .unassigned::before { content: ""; width: 22px; height: 22px; border-radius: 50%; border: 1.5px dashed #a9a5ba; }
+  .craft-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .craft-chips span { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: #4a4760; background: #f0eef6; border-radius: 6px; padding: 4px 8px; }
+  .craft-chips span::before { content: ""; width: 9px; height: 11px; border: 1.6px solid currentColor; border-radius: 1px 3px 3px 1px; }
+  .card-reply { height: 36px; min-height: 36px; padding: 0 14px; background: #fff1e3; color: #8a3b07; border-color: #f5c9a0; border-radius: 9px; font-size: 13px; }
+  [data-theme="dark"] .board-surface { background: #211e2e; border-color: #403b54; }
+  [data-theme="dark"] .board-surface > .toolbar, [data-theme="dark"] .board-surface .lane + .lane { border-color: #403b54; }
+  [data-theme="dark"] #board-view .lane { background: #262335; }
+  [data-theme="dark"] #board-view .lane.needs { background: #3a2a2d; }
+  [data-theme="dark"] #board-view :is(#status-tabs, #layouts) button[aria-pressed="false"] { background: transparent; }
+  [data-theme="dark"] .cards article .metadata { border-color: #403b54; }
+  [data-theme="dark"] #board-view :is(#status-tabs, #layouts) { background: #1c1a29; }
+  [data-theme="dark"] #status-tabs button { color: #efedf9; }
+  [data-theme="dark"] :is(#status-tabs output, .board-surface .lane-heading output, .unassigned) { color: #cac2dc; }
+  [data-theme="dark"] .filter-trigger { background: #262335; border-color: #403b54; }
+  [data-theme="dark"] .craft-chips span { background: #3a3550; color: #efedf9; }
+  [data-theme="dark"] .card-reply { background: #4a3520; color: #f3d3a6; border-color: #75522d; }
+  [data-theme="dark"] .cards .empty { border-color: #403b54; }
   .sheet { width: min(420px, 100%); }
   .sheet-body { display: grid; gap: 16px; padding: 16px 24px 32px; }
   .sheet-body > p { margin: 0; padding: 0; font-size: 14px; line-height: 1.5; }
@@ -649,18 +697,32 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
     <button>Open board</button>
   </form>
   <div id="board-view" hidden>
+    <section class="board-surface" aria-label="Board">
     <div class="toolbar">
-      <nav id="filters" class="segments" aria-label="Filter cards">
-        <button type="button" data-filter="all" aria-pressed="true">All</button>
-        <button type="button" data-filter="mine" aria-pressed="false">Mine</button>
-        <button type="button" data-filter="unassigned" aria-pressed="false">Unassigned</button>
+      <nav id="status-tabs" class="segments" aria-label="Status">
+        <button type="button" data-status="all" aria-pressed="true">All <output></output></button>
+        <button type="button" data-status="queue" aria-pressed="false"><i></i><span>Needs you</span> <output></output></button>
+        <button type="button" data-status="future" aria-pressed="false"><i></i><span>Ideas</span> <output></output></button>
+        <button type="button" data-status="streams" aria-pressed="false"><i></i><span>In progress</span> <output></output></button>
+        <button type="button" data-status="blocked" aria-pressed="false"><i></i><span>Blocked</span> <output></output></button>
+        <button type="button" data-status="done" aria-pressed="false"><i></i><span>Done</span> <output></output></button>
       </nav>
-      <small id="board-progress"></small>
-      <label id="archive-toggle" hidden><input id="show-archived" type="checkbox" aria-controls="archived-cards"> Show archived</label>
-      <nav id="layouts" class="segments" aria-label="Board layout">
-        <button type="button" data-layout="board" aria-pressed="true">Board</button>
-        <button type="button" data-layout="list" aria-pressed="false">List</button>
-      </nav>
+      <div class="toolbar-end">
+        <small id="board-progress"></small>
+        <label id="archive-toggle" hidden><input id="show-archived" type="checkbox" aria-controls="archived-cards"> Show archived</label>
+        <details id="owner-menu" class="menu">
+          <summary class="filter-trigger"><svg class="ui-icon" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 5h18l-7 8v6l-4-2v-4Z"/></svg><span id="owner-label">All cards</span><svg class="ui-icon small" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><use href="#lucide-chevron-down"></use></svg></summary>
+          <div id="filters" class="menu-panel" role="group" aria-label="Filter cards">
+            <button type="button" data-filter="all" aria-pressed="true">All cards</button>
+            <button type="button" data-filter="mine" aria-pressed="false">Assigned to me</button>
+            <button type="button" data-filter="unassigned" aria-pressed="false">Unassigned</button>
+          </div>
+        </details>
+        <nav id="layouts" class="segments" aria-label="Board layout">
+          <button type="button" data-layout="board" aria-pressed="true" aria-label="Board view" title="Board view"><svg class="ui-icon" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="4" width="5" height="16" rx="1.5"/><rect x="10" y="4" width="5" height="10" rx="1.5"/><rect x="17" y="4" width="4" height="13" rx="1.5"/></svg></button>
+          <button type="button" data-layout="list" aria-pressed="false" aria-label="List view" title="List view"><svg class="ui-icon" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true" viewBox="0 0 24 24"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></svg></button>
+        </nav>
+      </div>
     </div>
     <div id="lanes" class="lanes">
       <section class="lane needs" aria-labelledby="queue-heading">
@@ -688,6 +750,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
         <div id="archived-list"></div>
       </section>
     </div>
+    </section>
   </div>
   <dialog id="crafts-sheet" class="sheet" aria-labelledby="crafts-heading">
     <header class="drawer-head">
@@ -1145,7 +1208,24 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
       for (const option of element('filters').querySelectorAll('button')) {
         option.setAttribute('aria-pressed', String(option === button));
       }
+      element('owner-label').textContent = button.textContent;
       if (snapshotForView) render(snapshotForView);
+    };
+  }
+  let statusFilter = 'all';
+  function showStatus() {
+    for (const section of document.querySelectorAll('#lanes > .lane:not(#archived-cards)')) {
+      section.classList.toggle('filtered-out', statusFilter !== 'all' && section.querySelector('.cards').id !== statusFilter);
+    }
+    element('lanes').classList.toggle('single', statusFilter !== 'all');
+    for (const button of element('status-tabs').querySelectorAll('button')) {
+      button.setAttribute('aria-pressed', String(button.dataset.status === statusFilter));
+    }
+  }
+  for (const button of element('status-tabs').querySelectorAll('button')) {
+    button.onclick = () => {
+      statusFilter = button.dataset.status;
+      showStatus();
     };
   }
   for (const button of element('layouts').querySelectorAll('button')) {
@@ -1485,11 +1565,19 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
     renderFuture(snapshot, viewer);
     renderCrafts(snapshot);
     element('add-menu').hidden = ['add-idea', 'add-workstream', 'add-craft'].every(id => element(id).hidden);
+    let allCount = 0;
     for (const lane of document.querySelectorAll('.cards')) {
       const count = lane.childElementCount;
+      allCount += count;
       lane.previousElementSibling.querySelector('output').textContent = count;
+      const tab = element('status-tabs').querySelector(`[data-status="${lane.id}"]`);
+      tab.querySelector('output').textContent = count;
+      tab.querySelector('span').textContent = lane.previousElementSibling.querySelector('h2').textContent;
+      tab.style.setProperty('--dot', getComputedStyle(lane.closest('.lane')).getPropertyValue('--dot'));
       if (!count) add(lane, 'p', 'No cards').className = 'empty';
     }
+    element('status-tabs').querySelector('[data-status="all"] output').textContent = allCount;
+    showStatus();
     if (drawer.open) {
       if (cardDetails.has(drawerKey)) openDetails(drawerKey);
       else drawer.close();
@@ -1584,7 +1672,14 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
       }, 'Craft linked.');
     }
     details.content.prepend(row);
-    if (names.length) add(details.card, 'small', 'Crafts: ' + names.join(', ')).className = 'craft-hint';
+    if (names.length) {
+      const chips = add(details.card, 'div');
+      chips.className = 'craft-chips';
+      chips.setAttribute('aria-label', 'Linked crafts');
+      for (const name of names) add(chips, 'span', name);
+      const footer = details.card.querySelector(':scope > .metadata');
+      if (footer) footer.before(chips);
+    }
   }
 
   function craftScope(craft) {
@@ -1749,7 +1844,8 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
   function ownerBadge(parent, snapshot, did) {
     const person = snapshot.participants.find(entry => entry.did === did);
     if (!person) {
-      add(parent, 'span', did ? labelFor(snapshot, did) : 'Unassigned');
+      const label = add(parent, 'span', did ? labelFor(snapshot, did) : 'Unassigned');
+      if (!did) label.className = 'unassigned';
       return;
     }
     const badge = add(parent, 'div');
