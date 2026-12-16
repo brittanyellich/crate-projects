@@ -67,36 +67,112 @@ Lease state (who holds an item, until when) stops being derived from records. Pr
 
 ## Option C: durable first-seen times
 
-Projects records, in its existing Durable Object SQLite storage (`deploy/projects/wrangler.jsonc`, class `ProjectsContainer`, one instance, a single writer), the first time it verifiably observed each record:
+Projects records the time it first verifiably observed each record, in Durable Object storage it already uses, and never changes that value afterwards.
 
-`first_seen(space, repo, collection, rkey, cid) = Projects server time at first verified sync`
+### Storage path (substantiated against main e489f6d)
 
-Replay uses `effective(e) = max(board_clock, min(e.at, first_seen(e)))`. Candidates at the same revision are ordered by `first_seen`, then repo DID.
+This path already carries the sealed policy grants, connector and browser sessions, and the space index:
 
-- **Trusted time:** `first_seen` is Projects' clock.
-  - **Postdating** is capped at when Projects saw the record.
-  - **Backdating** is capped below by the board clock, which only moves on accepted events, and only shortens the writer's own lease.
-  - **Live writes** through Projects get `first_seen` = receipt time when the write is accepted.
-- **Prefix stability:** strong.
-  - **No displacement:** a candidate observed later always has a later `first_seen`, so it can't displace an accepted one. That closes Option A's late-candidate problem without a key.
-  - **Rows stay fixed:** each row's value is written once and never changed.
-  - **Replay inputs:** replay depends only on records plus this append-only table.
-- **Demotion:** Projects also records `first_seen` for member records, so the role change has a trusted time. A guide edit is authorized by the author's role at the edit's `first_seen`.
-  - **Backdated edits fail:** an edit written after demotion is seen after the demotion, so it fails however its `at` is set.
-  - **Earlier edits survive:** edits seen before the demotion stay.
-  - **No roster events:** nothing is written to the boards, so there's no non-atomic fan-out.
-- **Secret and key lifecycle:** none. The table is integrity-sensitive, not secret, and it isn't verifiable by third parties. Only Projects can attest to it, which matches "app replay is the enforcement".
-- **Legacy cutover:** one deterministic step.
-  - **First deploy:** every record that already exists gets `first_seen = cutover_time`, a constant stored once, and keeps its legacy ordering. Times on legacy events are `min(at, cutover_time)`, so existing honest history is unchanged and anything postdated past the cutover is clamped.
-  - **After that:** new records are timed as they arrive.
-  - **No per-board state:** none is needed.
-- **Availability:** store unavailable means a newly seen record can't be timed. It's treated as pending, not applied, until the store is back. The board shows its last good state and nothing untrusted is accepted.
-  - **Late observation:** if Projects is down while a raw record is written, it's timed when Projects next syncs. That's conservative, because its effective time only gets later.
-  - **Restarts:** the store survives container restarts. Records written while Projects was offline all get the sync time, which can bunch near-simultaneous events. They're ordered by revision, so that's harmless.
-- **Storage growth:** one row per event record, tens of bytes each, with no chat records (only `social.crate.projects.*`). Records can be pruned only by compacting a whole board, which is out of scope.
-- **Action API:** no contract change. A proposal returns the record, the shared MCP writes it, and Projects times it on first observation.
-  - **Lease delay:** a lease starts when the record is seen (the next sync after the write), not when it was proposed. In practice that's seconds, and it shortens the agent's own lease slightly.
-  - **No receipts:** nothing about the record value changes.
+1. The Rust server calls `http://projects-policy-store.internal/...` over plain HTTP (`src/hosted_signin/projects.rs`, gated on `PROJECTS_POLICY_WORKER=1`).
+2. In `ProjectsContainer.start`, the Durable Object calls `container.interceptOutboundHttp("projects-policy-store.internal", ProjectsPolicyStore)` (`deploy/projects/projects-worker.js` ~147). The container's outbound requests to that host go to the `ProjectsPolicyStore` WorkerEntrypoint and never reach the internet.
+3. `ProjectsPolicyStore.fetch` dispatches fixed path slots (`/grant`, `/connector-session/<id>`, `/browser-session/<id>`, `/space-index/<id>`) to the single Durable Object instance `getByName("project.crate.social")`. That instance uses `ctx.storage` (SQLite-backed, declared by `new_sqlite_classes` in `wrangler.jsonc`) with transactional compare-and-swap on an ETag.
+
+Constraints and the change C needs:
+
+- **Interception is only installed when a key secret is set** (`PROJECTS_POLICY_KEY_B64`, `PROJECTS_MCP_KEY_B64` or `PROJECTS_BROWSER_KEY_B64`). The deploy README says production sets all three, so the path exists in production.
+  - C changes the code condition so the route is always installed. That's a code change, not a settings change.
+  - I haven't verified production's environment directly.
+- **The existing slots store one opaque value per key**, capped at 64 KiB, with whole-value compare-and-swap. That doesn't fit an append-only table with thousands of rows. C adds one new slot, `POST /first-seen/<space-id>`, implemented in the Durable Object with `ctx.storage.sql`. It runs an `INSERT OR IGNORE` batch in one transaction and returns the stored value for every key in the batch.
+  - The Durable Object runs one request at a time and its SQL transactions are atomic, so concurrent syncs can't record two different times for the same key.
+- **Values are not secret.** They aren't sealed with the policy key, and the space id in the path is the same hashed id the space index uses.
+
+### Data model
+
+- **Table `first_seen`:** `(space_id, repo, collection, rkey, cid) → (seen_ms, batch, legacy)`. The primary key is the record identity plus its CID, so a rewritten record is a new row. `batch` is a per-space counter that increases with each batch.
+- **Table `space_cutover`:** `space_id → (cutover_ms, table_epoch)`. It's written once, in the same transaction as that space's first batch.
+- **Table `meta`:** `table_epoch`, a random id created with the tables. If the tables are lost and recreated, the epoch changes, which is how loss is detected (see Recovery).
+
+### Ingestion is atomic per verified snapshot
+
+1. A sync round covers every member repo in the Space and runs as today: a verified full `getRepo` or an incremental `listRepoOps` checked against signed commits (#54).
+2. Projects collects every `social.crate.projects.*` record in the round that isn't already known, as (repo, collection, rkey, cid).
+3. It sends one batch per round. The Durable Object assigns a single `seen_ms` (its own clock at the start of the transaction) and the next `batch` number to every new row, then commits.
+4. Projects applies the round's records to replay **only after** the batch commits, using the values it got back. If the call fails, the round's new records stay pending and the board keeps its last good state (see Availability).
+
+So a round is the unit of observation. Records that arrive in the same round share one `seen_ms` and one `batch`.
+
+### Order within a round (demotion and edits together)
+
+Within a round, every row has the same observed time, so their order can't come from first-seen. The rules are deterministic and fail closed:
+
+- **Membership first.** A member-record change seen in round k (a demotion, removal or admin grant) takes effect at round k, before any event in round k is authorized.
+- **Edits in the same round as a demotion are refused.** A guide edit by an admin who is demoted in the same round is skipped and counted. The cost: if Projects was offline while an admin edited and was then demoted, that legitimate edit is lost. The owner sees it in the ignored count and can redo it.
+- **Grants are not retroactive.** An admin grant in round k doesn't authorize an edit also seen in round k. Same tradeoff, and also fail-closed.
+- **Writes through Projects aren't affected.** Projects records a live write in its own single-row batch when the write is accepted, so the same-round ambiguity only arises for raw writes or writes made while Projects was offline.
+
+### Late visibility
+
+Order is defined as **Projects' observation order**, not the order writers used.
+
+- **Accepted history never changes.** A record seen late gets a later `seen_ms` and `batch`. Every row's value is fixed once written, and replay only reads records plus this table, so a late record can't move or displace anything already accepted.
+- **A late record is judged against the state at the time it was seen.** For example, a guide edit written before a demotion but first seen after it is refused. That's conservative, never permissive.
+- **Late candidates lose.** Among candidates at the same revision, the one with the lower `(batch, repo DID, cid)` wins, so a late-arriving candidate can't displace an accepted one.
+- **Lease times of honest late records are unaffected** (see the formula below). The record's own `at` is earlier than first-seen, so `at` is used.
+
+### Lease time formula (corrected wording)
+
+`effective(e) = max(board_clock, min(e.at, first_seen(e)))`
+
+A lease therefore starts **no later than** first-seen. It starts at the writer's `at` when that is earlier, but never before the board clock, which is the effective time of the last accepted event on that board.
+
+- **Postdating** is capped at first-seen, so a member can't extend a lease past when Projects saw it.
+- **Backdating** is allowed down to the board clock. It only shortens the writer's own lease, and it can't take an item another agent holds: that agent's lease started at or before the board clock, so a backdated claim still overlaps it and is rejected.
+- **Through the shared MCP**, `at` is set when the proposal is made, which is just before first-seen, so the lease starts at proposal time.
+
+My earlier text said "a lease starts when the record is seen". That was wrong for the formula and is replaced by the above.
+
+### Telling legacy rows from new rows at startup
+
+The tables are durable, and Projects' container is not, so restarts don't matter. The rules:
+
+- **No `space_cutover` row for the Space yet** (the first sync after C deploys, or a brand-new Space): every record in that first verified round is inserted with `legacy = true`, `seen_ms = cutover_ms`, and the `space_cutover` row is written in the **same transaction**. There's no window where a record could be counted as both legacy and new.
+- **A `space_cutover` row exists:** any record not in `first_seen` is new and gets the current round's time. Nothing seen after cutover can be marked legacy.
+
+Replay rules for legacy rows:
+
+- **Time:** `min(at, cutover_ms)` under the same formula.
+- **Order between candidates:** legacy rows all share `batch = 0`, so ties fall back to main's existing order (`interleave_by_time` and its tie-break). Existing histories replay exactly as today, except that a postdated `at` is capped at the cutover time.
+- **Authorization:** as on main, which means no replay-time check of guide-edit rights. That gap is noted in #59.
+
+A brand-new Space has no history, so marking its first round as legacy is harmless.
+
+### Recovery if the table is missing
+
+- **Detection:**
+  - Projects remembers the `table_epoch` it last saw, in memory, and the Durable Object returns the epoch with every batch.
+  - After a container restart Projects has no remembered value. Instead it compares the space index, which records that the Space existed before, with the `space_cutover` row.
+  - If the Space is in the index but has no cutover row, or the epoch has changed, that's table loss, not a new Space.
+- **Behaviour on loss:**
+  - The board keeps serving its last good in-memory state if there is one.
+  - Projects reinitialises the Space with a new cutover in which every current record is legacy, logs the reset, and shows the owner a one-line "timing history was reset" note.
+- **Cost of a reset:**
+  - Postdated events are capped at the new cutover time, not the original, so they gain the extra time.
+  - Same-revision ties fall back to legacy order, which could pick a different winner than before.
+  - Authorization of old guide edits falls back to main's rules.
+  - These are the same guarantees as a board that has never been timed, not worse.
+- **Prevention:** Cloudflare's point-in-time recovery for SQLite-backed Durable Objects can restore the table. That's an operations decision, not part of this change.
+
+### Remaining properties
+
+- **Trusted time:** yes. Only the Durable Object's clock produces `seen_ms`.
+- **Demotion:** solved with no writes to any board. There's no fan-out, so a demotion can't be left half-applied.
+- **Secrets and keys:** none. The rows are integrity-sensitive but not secret.
+- **Third-party verification:** none. Only Projects can attest to these times, which matches "app replay is the enforcement".
+- **Availability:**
+  - If the store can't be reached, a round's new records stay pending (not applied, not ignored) and the board serves its last good state. Live writes through Projects fail with a retryable error rather than being accepted untimed.
+  - The cost is that Projects writes depend on the Durable Object, which already serves every request through the Worker.
+- **Storage:** one row per Projects record version, about 100 bytes each. Chat records aren't included.
+- **Action API:** no contract change. Proposals return records, the shared MCP writes them, and Projects times them on first observation. There's no `receipt` field and no key.
 
 ## Comparison
 
@@ -106,9 +182,9 @@ Replay uses `effective(e) = max(board_clock, min(e.at, first_seen(e)))`. Candida
 | Prefix-stable history | Not with competing candidates, unless uniqueness is stored durably | Leases outside replay; history unchanged | Yes |
 | Guide-edit authorization after demotion | Needs a roster fan-out (not atomic) | Not addressed | Yes, ordered by first-seen |
 | New secret or key | Yes, with lifetime retention and compromise handling | No | No |
-| Durable store | Yes, for stability | Optional (in memory loses leases on restart) | Yes (existing Durable Object SQLite) |
-| Legacy cutover | Per board, at the first receipt | At deploy, leases reset | One constant cutover time |
-| Signer or store down | Writes fail | No claims (as today) | New records pending, board serves last good state |
+| Durable store | Yes, for stability | Optional (in memory loses leases on restart) | Yes: a new `/first-seen` slot on the existing Durable Object store path |
+| Legacy cutover | Per board, at the first receipt | At deploy, leases reset | Per Space, in the same transaction as its first batch |
+| Signer or store down | Writes fail | No claims (as today) | New records pending, live writes fail retryably, board serves last good state |
 | Third-party verifiable | Yes, if the key is published | No | No |
 | Action API contract | Unchanged (value gains `receipt`) | Amendment (pending leases) | Unchanged |
 | Settings changes | Signing secret | None | None (storage already bound) |
@@ -121,6 +197,7 @@ Option A is only worth it if third parties must verify Projects' timing without 
 
 ## Open questions
 
-1. **Storage reach:** can the Rust server reach the Durable Object's SQLite (via the Worker) at sync time, or does it need a small internal endpoint? I need to confirm this before building. It's an implementation question, not a settings change.
-2. **Late observation:** should a record seen more than X minutes after its claimed `at` be flagged in the owner's "events ignored" area, as a signal of offline raw writes?
-3. **Backup and restore:** losing the table falls back to a fresh cutover time. Is that an acceptable disaster-recovery story, or should it be backed up?
+1. **Same-round refusal:** is refusing a guide edit seen in the same round as its author's demotion (fail-closed, counted) acceptable? The alternative is to accept it, which reopens a narrow window for a backdated edit after revocation.
+2. **Always-on route:** should the `projects-policy-store.internal` interception be installed unconditionally (a code change)? Or should C refuse to run, staying on today's rules, when no key secret is set?
+3. **Backup:** should point-in-time recovery for the Durable Object be part of the operations runbook?
+4. **Late writes:** should a record first seen much later than its `at` be shown to the owner as a sign of offline raw writes?
