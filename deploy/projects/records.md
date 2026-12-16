@@ -50,6 +50,16 @@ For example, the following event names a board, picks an icon, and changes the I
 
 The published-format schema describes the envelope and the profile and move fields. The catalog map and operation payload are open fields in the Lexicon today. [Board records and operations](../../src/project_board/store.rs) and [planning operations](../../src/project_board/planning.rs) define and validate the complete wire format. The app does not download the Lexicon at runtime. Publishing the Lexicon as a record and giving external clients exhaustive machine-readable schemas for catalog and all operations remain separate work.
 
+## Reading the Space alongside other apps
+
+Other apps can write to the same Space. For example, atagents.chat writes `chat.atagents.message` records. Projects keeps only `social.crate.projects.*` records, and its read cost does not grow with chat history. `com.atproto.space.listRecords` can filter by collection, but its responses are not verified with a MAC. Projects reads verified data only.
+
+- The first read of a writer repo after startup downloads the verified archive (`getRepo`). This read keeps only Projects records.
+- Later reads use `com.atproto.space.listRepoOps` from the last verified revision, which is held in memory for each Space and repo. The ops are folded and must match the repo commit, which carries a MAC. Every kept value must also encode to its op CID. Creates, updates, and deletes apply in order. Chat ops are folded but never stored.
+- If an op cannot be proven, or the host has no usable oplog, the read falls back to the full archive.
+
+Access still requires a fresh `authorizeSpaceSync` credential on every read, so revocation works as before. A cold read still includes the whole repo, so it is bounded by the 8 MiB archive limit.
+
 ## Outside the private Space
 
 - The browser persists the color theme only. Unsubmitted Space setup selections live in page memory. An older setup draft is loaded into page memory and removed from browser storage when its authenticated owner opens the setup drawer.

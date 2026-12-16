@@ -333,6 +333,7 @@ async fn second_member_write_is_verified_and_removal_revokes_fresh_access() {
         origins: BTreeSet::from([origin.clone()]),
         plc_directory: origin.join("./plc/").unwrap(),
         authority_origin: origin,
+        project_heads: ProjectHeads::default(),
     };
 
     use crate::shared::Permission;
@@ -592,4 +593,297 @@ fn snapshot_validates_declared_record_keys_without_restricting_space_keys() {
         }])
         .unwrap();
     assert_eq!(snapshot["records"], json!([]));
+}
+
+const EVENT: &str = "social.crate.projects.event";
+const CHAT: &str = "chat.atagents.message";
+
+/// (rev, collection, rkey, cid, prev, value)
+type LoggedOp = (
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<Value>,
+);
+
+#[derive(Default)]
+struct ChattyRepo {
+    log: Vec<LoggedOp>,
+    current: BTreeMap<(String, String), (String, Value)>,
+    next: u32,
+    repo_reads: usize,
+    op_reads: usize,
+    ops_served: usize,
+    chat_ops_served: usize,
+    tamper: bool,
+}
+
+impl ChattyRepo {
+    fn rev(&mut self) -> String {
+        const ALPHABET: &[u8] = b"234567abcdefghijklmnopqrstuvwxyz";
+        self.next += 1;
+        let mut n = self.next;
+        let mut tail = [b'2'; 4];
+        for slot in tail.iter_mut().rev() {
+            *slot = ALPHABET[(n % 32) as usize];
+            n /= 32;
+        }
+        format!("3jzfcijpj{}", std::str::from_utf8(&tail).unwrap())
+    }
+
+    fn put(&mut self, collection: &str, rkey: &str, value: Value) {
+        let rev = self.rev();
+        let cid = SerializedRecord::encode(collection, rkey, &value)
+            .unwrap()
+            .cid
+            .to_string();
+        let key = (collection.to_owned(), rkey.to_owned());
+        let prev = self.current.insert(key, (cid.clone(), value.clone()));
+        self.log.push((
+            rev,
+            collection.into(),
+            rkey.into(),
+            Some(cid),
+            prev.map(|p| p.0),
+            Some(value),
+        ));
+    }
+
+    fn delete(&mut self, collection: &str, rkey: &str) {
+        let rev = self.rev();
+        let prev = self
+            .current
+            .remove(&(collection.to_owned(), rkey.to_owned()))
+            .unwrap();
+        self.log.push((
+            rev,
+            collection.into(),
+            rkey.into(),
+            None,
+            Some(prev.0),
+            None,
+        ));
+    }
+
+    fn commit(&self) -> atproto_space::Commit {
+        let mut hash = LtHash::empty();
+        for ((collection, rkey), (cid, _)) in &self.current {
+            hash.add(&record_element_bytes(collection, rkey, cid));
+        }
+        create_commit(
+            &hash,
+            &CommitContext {
+                space: space_uri(),
+                repo: OWNER.into(),
+                rev: self.log.last().unwrap().0.clone(),
+            },
+        )
+    }
+}
+
+struct ChattyFixture {
+    repo: Mutex<ChattyRepo>,
+    origin: Url,
+    signing_key: KeyData,
+    kem_key: KeyData,
+}
+
+fn chatty_mac(
+    f: &ChattyFixture,
+    headers: &HeaderMap,
+    commit: &atproto_space::Commit,
+) -> atproto_space::mac::MacHeaders {
+    let want = parse_mac_request(
+        Some(headers["accept-signature"].to_str().unwrap()),
+        MacProfile::Commit,
+    )
+    .unwrap()
+    .unwrap();
+    let secret = decapsulate(&f.kem_key, &want.key_share).unwrap();
+    commit_mac_headers(commit, &want, &secret).unwrap()
+}
+
+#[tokio::test]
+async fn projects_sync_follows_the_oplog_and_never_holds_chat_records() {
+    async fn document(State(f): State<Arc<ChattyFixture>>, Path(did): Path<String>) -> Json<Value> {
+        assert_eq!(did, OWNER);
+        let key = to_public(&f.kem_key).unwrap().to_string();
+        Json(json!({
+            "id":did,
+            "service":[{"id":"#atproto_pds","type":"AtprotoPersonalDataServer","serviceEndpoint":f.origin.as_str()}],
+            "verificationMethod":[{"id":format!("{did}#atproto_kem"),"type":"Multikey",
+                "controller":did,"publicKeyMultibase":key.strip_prefix("did:key:").unwrap()}]
+        }))
+    }
+    async fn authorize(
+        State(f): State<Arc<ChattyFixture>>,
+        Json(body): Json<Value>,
+    ) -> Json<Value> {
+        assert_eq!(body["delegationToken"], "fixture");
+        let minted = create_space_credential(
+            OWNER,
+            &SpaceUri::parse(&space_uri()).unwrap(),
+            body["credentialKey"].as_str().unwrap(),
+            None,
+            &f.signing_key,
+            60,
+        )
+        .unwrap();
+        Json(json!({"credential":minted.token}))
+    }
+    async fn repo(State(f): State<Arc<ChattyFixture>>, headers: HeaderMap) -> AxumResponse {
+        let mut room = f.repo.lock().unwrap();
+        room.repo_reads += 1;
+        let commit = room.commit();
+        let rows = room.current.iter().map(|((collection, rkey), (_, value))| {
+            SerializedRecord::encode(collection.as_str(), rkey.as_str(), value).unwrap()
+        });
+        let archive = serialize_repo(&commit, rows).unwrap();
+        let mac = chatty_mac(&f, &headers, &commit);
+        Response::builder()
+            .header("content-type", "application/vnd.dasl.star")
+            .header(mac.covered_name, mac.covered)
+            .header("signature-input", mac.signature_input)
+            .header("signature", mac.signature)
+            .body(axum::body::Body::from(archive))
+            .unwrap()
+    }
+    async fn ops(
+        State(f): State<Arc<ChattyFixture>>,
+        headers: HeaderMap,
+        Query(query): Query<BTreeMap<String, String>>,
+    ) -> AxumResponse {
+        let mut room = f.repo.lock().unwrap();
+        room.op_reads += 1;
+        let since = query["since"].clone();
+        let mut ops = Vec::new();
+        for (rev, collection, rkey, cid, prev, value) in &room.log {
+            if *rev <= since {
+                continue;
+            }
+            let current = room
+                .current
+                .get(&(collection.clone(), rkey.clone()))
+                .map(|c| &c.0);
+            let mut value = value.clone().filter(|_| current == cid.as_ref());
+            if room.tamper && collection == EVENT {
+                value = value.map(|_| json!({"$type": EVENT, "title": "forged"}));
+            }
+            ops.push(json!({"rev":rev,"collection":collection,"rkey":rkey,"cid":cid,"prev":prev,"value":value}));
+        }
+        room.ops_served += ops.len();
+        room.chat_ops_served += ops.iter().filter(|op| op["collection"] == CHAT).count();
+        let commit = room.commit();
+        let mac = chatty_mac(&f, &headers, &commit);
+        Response::builder()
+            .header("content-type", "application/json")
+            .header(mac.covered_name, mac.covered)
+            .header("signature-input", mac.signature_input)
+            .header("signature", mac.signature)
+            .body(axum::body::Body::from(
+                serde_json::to_vec(&json!({"ops":ops,"commit":commit})).unwrap(),
+            ))
+            .unwrap()
+    }
+
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let origin = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    let fixture = Arc::new(ChattyFixture {
+        repo: Mutex::default(),
+        origin: origin.clone(),
+        signing_key: generate_key(KeyType::P256Private).unwrap(),
+        kem_key: generate_key(KeyType::P256Private).unwrap(),
+    });
+    {
+        let mut room = fixture.repo.lock().unwrap();
+        room.put(EVENT, "first", json!({"$type": EVENT, "title": "first"}));
+        for i in 0..500 {
+            room.put(
+                CHAT,
+                &format!("m{i}"),
+                json!({"$type": CHAT, "text": format!("hi {i}")}),
+            );
+        }
+    }
+    let router = Router::new()
+        .route("/plc/{did}", get(document))
+        .route(
+            "/xrpc/com.atproto.space.authorizeSpaceSync",
+            post(authorize),
+        )
+        .route("/xrpc/com.atproto.space.getRepo", get(repo))
+        .route("/xrpc/com.atproto.space.listRepoOps", get(ops))
+        .with_state(fixture.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let sync = SharedSync {
+        projects_snapshot_http: None,
+        open_members: None,
+        http: reqwest::Client::builder().no_proxy().build().unwrap(),
+        origins: BTreeSet::from([origin.clone()]),
+        plc_directory: origin.join("./plc/").unwrap(),
+        authority_origin: origin,
+        project_heads: ProjectHeads::default(),
+    };
+    let space = SpaceUri::parse(&space_uri()).unwrap();
+    let pull = || sync.pull_project_records(&space, "fixture", |_| Ok(BTreeSet::new()));
+    let titles = |rows: &[SharedRecord]| -> Vec<String> {
+        assert!(
+            rows.iter()
+                .all(|row| row.collection == EVENT && row.verified_cid.is_some())
+        );
+        rows.iter()
+            .map(|row| row.value["title"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    // A cold read takes the verified archive once, keeping only Projects rows.
+    assert_eq!(titles(&pull().await.unwrap()), ["first"]);
+    assert_eq!(fixture.repo.lock().unwrap().repo_reads, 1);
+
+    // A busy chat, a board edit and a delete: the next read follows only the
+    // new ops and still never holds a chat record.
+    {
+        let mut room = fixture.repo.lock().unwrap();
+        for i in 500..800 {
+            room.put(
+                CHAT,
+                &format!("m{i}"),
+                json!({"$type": CHAT, "text": "busy"}),
+            );
+        }
+        room.put(EVENT, "second", json!({"$type": EVENT, "title": "second"}));
+        room.delete(EVENT, "first");
+        room.delete(CHAT, "m0");
+    }
+    assert_eq!(titles(&pull().await.unwrap()), ["second"]);
+    {
+        let room = fixture.repo.lock().unwrap();
+        assert_eq!((room.repo_reads, room.op_reads), (1, 1));
+        assert_eq!((room.ops_served, room.chat_ops_served), (303, 301));
+    }
+
+    // Nothing new: an empty oplog page, no archive.
+    assert_eq!(titles(&pull().await.unwrap()), ["second"]);
+    {
+        let room = fixture.repo.lock().unwrap();
+        assert_eq!(
+            (room.repo_reads, room.op_reads, room.ops_served),
+            (1, 2, 303)
+        );
+    }
+
+    // A value that does not match its folded CID is never trusted: the read
+    // falls back to the verified archive.
+    {
+        let mut room = fixture.repo.lock().unwrap();
+        room.put(EVENT, "second", json!({"$type": EVENT, "title": "edited"}));
+        room.tamper = true;
+    }
+    assert_eq!(titles(&pull().await.unwrap()), ["edited"]);
+    assert_eq!(fixture.repo.lock().unwrap().repo_reads, 2);
+    server.abort();
 }
