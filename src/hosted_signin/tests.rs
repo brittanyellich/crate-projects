@@ -37,6 +37,7 @@ struct Consent {
     expired_tokens: std::collections::HashSet<String>,
     wrong_subject: bool,
     scope_override: Option<String>,
+    authorization_server: Option<&'static str>,
     normalize_space_scope: bool,
     pending_apps: HashMap<String, (String, String, String)>,
     approved_apps: HashMap<String, String>,
@@ -74,17 +75,21 @@ impl HttpClient for SyntheticPds {
                 };
                 json!({"did":did})
             }
-            "/.well-known/oauth-protected-resource" => json!({
-                "resource":PDS,"authorization_servers":[PDS],"scopes_supported":["atproto"]
-            }),
-            "/.well-known/oauth-authorization-server" => json!({
-                "issuer":PDS,"authorization_endpoint":format!("{PDS}/authorize"),
-                "token_endpoint":format!("{PDS}/token"),"pushed_authorization_request_endpoint":format!("{PDS}/par"),
+            "/.well-known/oauth-protected-resource" => {
+                let server = self.0.lock().unwrap().authorization_server.unwrap_or(PDS);
+                json!({"resource":PDS,"authorization_servers":[server],"scopes_supported":["atproto"]})
+            }
+            "/.well-known/oauth-authorization-server" => {
+                let server = self.0.lock().unwrap().authorization_server.unwrap_or(PDS);
+                json!({
+                "issuer":server,"authorization_endpoint":format!("{server}/authorize"),
+                "token_endpoint":format!("{server}/token"),"pushed_authorization_request_endpoint":format!("{server}/par"),
                 "require_pushed_authorization_requests":true,"authorization_response_iss_parameter_supported":true,
                 "dpop_signing_alg_values_supported":["ES256"],"scopes_supported":["atproto"],
                 "response_types_supported":["code"],"token_endpoint_auth_methods_supported":["private_key_jwt"],
                 "token_endpoint_auth_signing_alg_values_supported":["ES256"]
-            }),
+                })
+            }
             route @ ("/par" | "/token") => {
                 let form: std::collections::BTreeMap<_, _> =
                     url::form_urlencoded::parse(request.body()).collect();
@@ -758,6 +763,35 @@ async fn projects_pds_prefills_only_a_handle_that_resolves_to_the_selected_did()
         pds.0.lock().unwrap().handle_aliases = aliases.into_iter().map(str::to_owned).collect();
         upstream.clone().begin_projects_session().await.unwrap();
         assert_eq!(pds.0.lock().unwrap().pending_apps[&client_id].2, expected);
+    }
+}
+
+#[tokio::test]
+async fn projects_sign_in_starts_at_the_entryway_a_pds_names() {
+    // bsky.network PDSes name the bsky.social entryway as their authorization server.
+    let key = fixture_key();
+    let pds = SyntheticPds::default();
+    let upstream = pds::PdsLogin::new(ISSUER, DID, PDS, key.path().to_str().unwrap())
+        .unwrap()
+        .with_transport(pds.clone());
+    pds.0.lock().unwrap().authorization_server = Some("https://entryway.example.com");
+    let txn = upstream.clone().begin_projects_session().await.unwrap();
+    assert!(
+        txn.authorize
+            .starts_with("https://entryway.example.com/authorize?")
+    );
+    assert_eq!(txn.issuer, "https://entryway.example.com");
+
+    for unsafe_server in [
+        "http://entryway.example.com",
+        "https://127.0.0.1",
+        "https://pds.internal",
+    ] {
+        pds.0.lock().unwrap().authorization_server = Some(unsafe_server);
+        assert!(
+            upstream.clone().begin_projects_session().await.is_err(),
+            "{unsafe_server}"
+        );
     }
 }
 

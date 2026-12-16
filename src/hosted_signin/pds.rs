@@ -775,6 +775,13 @@ impl<T: HttpClient + Clone + Send + Sync + 'static> PdsLogin<T> {
         }
         // A member on another PDS is checked against that PDS from here on.
         self.pds = self.member_origin(doc.get_pds_endpoint())?;
+        let authority = self.authorization_server().await.map_err(|problem| {
+            eprintln!(
+                "projects: sign-in for {} couldn't find {}'s authorization server: {problem}",
+                self.did.as_str(),
+                self.pds
+            );
+        })?;
         let mut handle = None;
         if use_handle {
             for alias in doc.also_known_as.iter().flatten() {
@@ -824,12 +831,21 @@ impl<T: HttpClient + Clone + Send + Sync + 'static> PdsLogin<T> {
                 },
             )
             .await
-            .map_err(|_| ())?;
+            .map_err(|error| {
+                eprintln!(
+                    "projects: authorization request for {} at {authority} failed: {error}",
+                    self.did.as_str()
+                );
+            })?;
         let target = Url::parse(&authorize).map_err(|_| ())?;
-        if target.origin() != self.pds.origin()
+        if target.origin() != authority.origin()
             || !target.username().is_empty()
             || target.password().is_some()
         {
+            eprintln!(
+                "projects: authorization URL for {} is not on {authority}",
+                self.did.as_str()
+            );
             return Err(());
         }
         let (state, issuer) = transaction
@@ -839,7 +855,11 @@ impl<T: HttpClient + Clone + Send + Sync + 'static> PdsLogin<T> {
             .as_ref()
             .map(|(state, payload)| (state.clone(), payload.iss.clone()))
             .ok_or(())?;
-        if Url::parse(&issuer).ok().as_ref() != Some(&self.pds) {
+        if Url::parse(&issuer).ok().as_ref() != Some(&authority) {
+            eprintln!(
+                "projects: OAuth issuer {issuer} for {} is not {authority}",
+                self.did.as_str()
+            );
             return Err(());
         }
         let did = self.did;
@@ -887,7 +907,7 @@ impl<T: HttpClient + Clone + Send + Sync + 'static> PdsLogin<T> {
                         return Err(());
                     }
                     if serde_json::to_value(&grant.token_set.token_type).ok() != Some(json!("DPoP"))
-                        || Url::parse(&grant.token_set.iss).ok().as_ref() != Some(&pds)
+                        || Url::parse(&grant.token_set.iss).ok().as_ref() != Some(&authority)
                         || Url::parse(&grant.token_set.aud).ok().as_ref() != Some(&pds)
                     {
                         return Err(());
@@ -1318,6 +1338,53 @@ impl<T: HttpClient + Sync> PdsLogin<T> {
         let normalized = account.trim_start_matches('@').to_ascii_lowercase();
         let handle = Handle::new(normalized).map_err(|_| ())?;
         self.resolve_handle(&handle).await
+    }
+
+    /// The authorization server the PDS advertises. Self-hosted PDSes name
+    /// themselves; bsky.network PDSes name the bsky.social entryway.
+    async fn authorization_server(&self) -> Result<Url, String> {
+        let endpoint = self
+            .pds
+            .join("/.well-known/oauth-protected-resource")
+            .map_err(|error| error.to_string())?;
+        let request = atrium_xrpc::http::Request::get(endpoint.as_str())
+            .body(Vec::new())
+            .map_err(|error| error.to_string())?;
+        let response = self
+            .transport
+            .send_http(request)
+            .await
+            .map_err(|error| error.to_string())?;
+        if !response.status().is_success() {
+            return Err(format!(
+                "protected resource metadata returned {}",
+                response.status()
+            ));
+        }
+        let body: Value =
+            serde_json::from_slice(response.body()).map_err(|error| error.to_string())?;
+        if body["resource"]
+            .as_str()
+            .and_then(|uri| Url::parse(uri).ok())
+            .as_ref()
+            != Some(&self.pds)
+        {
+            return Err("protected resource metadata names another resource".into());
+        }
+        let server = body["authorization_servers"][0]
+            .as_str()
+            .and_then(|uri| Url::parse(uri).ok())
+            .ok_or("protected resource metadata names no authorization server")?;
+        if server != self.pds
+            && (server.scheme() != "https"
+                || server.path() != "/"
+                || crate_projects::net_guard::public_origin(server.as_str()).is_err())
+        {
+            return Err(format!(
+                "authorization server {server} is not a public https origin"
+            ));
+        }
+        Ok(server)
     }
 
     async fn resolve_handle(&self, handle: &Handle) -> Result<Did, ()> {
