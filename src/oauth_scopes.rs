@@ -24,6 +24,8 @@ pub(crate) fn same_scopes<'a>(
                 }
                 authority = Some(if value == "self" {
                     did.to_owned()
+                } else if value == "*" {
+                    "*".to_owned()
                 } else {
                     atrium_api::types::string::Did::new(value.into_owned())
                         .ok()?
@@ -49,7 +51,7 @@ pub(crate) fn same_scopes<'a>(
             .collect::<Option<BTreeSet<_>>>()
     };
     match (
-        normalize(expected.collect()),
+        normalize(expected.flat_map(str::split_ascii_whitespace).collect()),
         normalize(granted.split_ascii_whitespace().collect()),
     ) {
         (Some(expected), Some(granted)) => expected == granted,
@@ -93,5 +95,21 @@ fn explicit_space_authorities_must_match_even_when_the_actor_is_a_member() {
         [expected].into_iter(),
         "space:social.crate.projects.boardSpace?skey=projects&action=read",
         member,
+    ));
+}
+
+#[cfg(test)]
+#[test]
+fn wildcard_authority_matches_only_itself() {
+    let did = "did:plc:abcdefghijklmnopqrstuvwx";
+    let expected = "space:a.b.c?authority=*&action=read space:a.b.c?skey=k&action=read";
+    let granted = format!(
+        "space:a.b.c?skey=k&action=read&authority={did} space:a.b.c?authority=*&action=read"
+    );
+    assert!(same_scopes([expected].into_iter(), &granted, did));
+    assert!(!same_scopes(
+        [expected].into_iter(),
+        &granted.replace("authority=*", &format!("authority={did}")),
+        did
     ));
 }

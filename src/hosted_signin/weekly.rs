@@ -3,6 +3,11 @@ use std::{collections::BTreeSet, time::SystemTime};
 use atrium_xrpc::XrpcClient;
 use axum::{body::Body, http::request::Parts};
 use chrono::{DateTime, Datelike, Utc};
+use crate_projects::{
+    TemplatePackage,
+    personal::{PersonalSpace, WriteAction},
+    planner::{REFLECTION, SPACE_TYPE},
+};
 use rmcp::{
     ErrorData as McpError, RoleServer, ServerHandler,
     model::{
@@ -13,11 +18,6 @@ use rmcp::{
     transport::streamable_http_server::{
         StreamableHttpServerConfig, StreamableHttpService, session::never::NeverSessionManager,
     },
-};
-use crate_projects::{
-    TemplatePackage,
-    personal::{PersonalSpace, WriteAction},
-    planner::{REFLECTION, SPACE_TYPE},
 };
 
 use super::{goal_page::escape, *};

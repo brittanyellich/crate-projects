@@ -5,12 +5,12 @@ use std::{collections::BTreeSet, fs, io::Write};
 
 use atrium_oauth::CallbackParams;
 use atrium_xrpc::XrpcClient;
-use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use crate_projects::{
     TemplatePackage,
     personal::{PersonalSpace, RecordWrite, WriteAction},
     planner::GOAL,
 };
+use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 
 use crate::mcp_account::tests::{fixture_backup_account, invoke};
 

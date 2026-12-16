@@ -60,9 +60,9 @@ pub(crate) mod projects;
 mod projects_connector;
 mod projects_sessions;
 mod projects_space;
-mod space_index;
 mod rhythm_agent;
 mod rhythms;
+mod space_index;
 mod weekly;
 
 const CHATGPT_PUBLIC_CLIENT: &str = "https://chatgpt.com/oauth/client.json";
@@ -775,6 +775,9 @@ async fn start_flow(
         _ => return error(StatusCode::BAD_REQUEST, "invalid_request"),
     };
     let Ok(flow) = flow else {
+        if broker.scope == projects::SCOPE {
+            return projects::sign_in_unavailable(request.browser_goal.is_some());
+        }
         return error(StatusCode::BAD_GATEWAY, "temporarily_unavailable");
     };
     let browser_goal = request.browser_goal.is_some();

@@ -199,6 +199,16 @@ impl ProjectsSpace {
         use super::space_index::{Entry, Status};
         let owner = self.space.space_did.as_str();
         let space = self.space.to_string();
+        let catalog = rows
+            .iter()
+            .find(|row| row.repo == owner && row.collection == COLLECTION && row.rkey == "catalog")
+            .map(|row| &row.value["catalog"]["crate"]);
+        let title = catalog
+            .and_then(|board| board["title"].as_str())
+            .map(str::to_owned);
+        let icon = catalog
+            .and_then(|board| board["icon"].as_str())
+            .map(str::to_owned);
         let members = self.effective(rows);
         let removed: BTreeSet<&String> = members
             .iter()
@@ -216,6 +226,8 @@ impl ProjectsSpace {
                     status: Status::Member,
                     board: None,
                     invitation: None,
+                    title: title.clone(),
+                    icon: icon.clone(),
                 };
                 (did, entry)
             })
@@ -240,6 +252,8 @@ impl ProjectsSpace {
                     status: Status::Invited,
                     board: Some(invitation.board.clone()),
                     invitation: Some(invitation.locator().to_owned()),
+                    title: title.clone(),
+                    icon: icon.clone(),
                 },
             );
         }
@@ -305,8 +319,10 @@ impl ProjectsSpace {
 
     pub(super) fn scope(&self) -> String {
         format!(
-            "space:{SPACE_TYPE}?authority={}&skey={}&action=read&action=read_self&action=create&action=delete&collection={COLLECTION}&collection={MEMBER_COLLECTION}",
-            self.space.space_did, self.space.space_key
+            "space:{SPACE_TYPE}?authority={}&skey={}&action=read&action=read_self&action=create&action=delete&collection={COLLECTION}&collection={MEMBER_COLLECTION} {}",
+            self.space.space_did,
+            self.space.space_key,
+            Self::member_scope()
         )
     }
 
@@ -316,8 +332,18 @@ impl ProjectsSpace {
 
     pub(super) fn agent_scope_for(space: &SpaceUri) -> String {
         format!(
-            "space:{SPACE_TYPE}?authority={}&skey={}&action=read&action=read_self&action=create&collection={COLLECTION}&collection={ACCEPTANCE_COLLECTION}",
-            space.space_did, space.space_key
+            "space:{SPACE_TYPE}?authority={}&skey={}&action=read&action=read_self&action=create&collection={COLLECTION}&collection={ACCEPTANCE_COLLECTION} {}",
+            space.space_did,
+            space.space_key,
+            Self::member_scope()
+        )
+    }
+
+    /// Every Projects Space this account is a member of. The owner's PDS
+    /// still checks membership of each Space on every request.
+    pub(super) fn member_scope() -> String {
+        format!(
+            "space:{SPACE_TYPE}?authority=*&skey=*&action=read&action=read_self&action=create&collection={COLLECTION}&collection={ACCEPTANCE_COLLECTION}"
         )
     }
 
@@ -583,7 +609,127 @@ impl ProjectGrant {
             .flatten()
     }
 
+    /// Board selector for a Space another owner added this account to.
+    pub(super) const SHARED_PREFIX: &str = "shared:";
+
+    pub(super) fn parse_shared(selector: &str) -> Option<(&str, &str)> {
+        let (owner, key) = selector
+            .strip_prefix(Self::SHARED_PREFIX)?
+            .rsplit_once(':')?;
+        (member_records::member_did(owner)
+            && key.starts_with(Self::OWNED_PREFIX)
+            && key_is_safe(key))
+        .then_some((owner, key))
+    }
+
+    /// A grant for a Space someone else owns, using this account's own
+    /// session. The PDS checks this account's membership of that Space on
+    /// every call, so removal there ends access at once.
+    pub(super) async fn shared_space(&self, owner: &str, key: &str) -> Result<Self, BoardError> {
+        if self.setup || owner == self.actor || !key.starts_with(Self::OWNED_PREFIX) {
+            return Err(BoardError::Forbidden);
+        }
+        #[cfg(test)]
+        let fixture = TEST_SPACES
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|space| {
+                space.space.space_did.as_str() == owner && space.space.space_key.as_str() == key
+            })
+            .cloned();
+        #[cfg(not(test))]
+        let fixture: Option<Arc<ProjectsSpace>> = None;
+        let space = match fixture {
+            Some(space) => space,
+            None => self
+                .space
+                .sibling(owner, key, &self.space.pds, owner.into())
+                .map_err(|_| BoardError::Invalid)?,
+        };
+        let mut grant = space.grant(self.actor.clone(), Role::Agent, false, self.call.clone());
+        grant.role = grant.record_role().await?.unwrap_or(Role::Agent);
+        Ok(grant)
+    }
+
+    /// Spaces this account was added to (as boards) and invited into.
+    pub(super) async fn shared_listing(&self) -> Result<(Vec<Value>, Vec<Value>), BoardError> {
+        let Some(index) = self.space.index() else {
+            return Ok(Default::default());
+        };
+        let entries = index
+            .spaces_for(&self.actor)
+            .await
+            .map_err(crate::storage_error!())?;
+        let (mut boards, mut invitations) = (Vec::new(), Vec::new());
+        for entry in entries {
+            let Ok(uri) = SpaceUri::parse(&entry.space) else {
+                continue;
+            };
+            if uri == self.space.space || entry.owner == self.actor {
+                continue;
+            }
+            let id = format!("{}{}:{}", Self::SHARED_PREFIX, uri.space_did, uri.space_key);
+            let title = entry.title.clone().unwrap_or_else(|| "Shared Space".into());
+            match entry.status {
+                super::space_index::Status::Member => boards.push(json!({
+                    "id": id, "title": title, "icon": entry.icon, "shared": true, "owner": entry.owner,
+                })),
+                super::space_index::Status::Invited => invitations.push(json!({
+                    "space": id, "title": title, "icon": entry.icon, "owner": entry.owner,
+                    "board": entry.board, "invitation": entry.invitation,
+                })),
+            }
+        }
+        Ok((boards, invitations))
+    }
+
+    /// Accept an invitation for this grant's Space or any other Space.
+    pub(super) async fn accept_any_invitation(&self, locator: &str) -> Result<Value, BoardError> {
+        let address = Self::invitation_address(locator)?;
+        if address.space == self.space.space {
+            return self.accept_invitation(locator).await;
+        }
+        let grant = self
+            .shared_space(
+                address.space.space_did.as_str(),
+                address.space.space_key.as_str(),
+            )
+            .await?;
+        let mut receipt = grant.accept_invitation(locator).await?;
+        receipt["board"] = json!(format!(
+            "{}{}:{}",
+            Self::SHARED_PREFIX,
+            address.space.space_did,
+            address.space.space_key
+        ));
+        Ok(receipt)
+    }
+
     pub(super) async fn browser_access(
+        &self,
+        board: &str,
+        change: Option<Change>,
+    ) -> Result<Value, BoardError> {
+        if let Some((owner, key)) = Self::parse_shared(board) {
+            let grant = self.shared_space(owner, key).await?;
+            let mut view = grant.access("crate", change).await?;
+            view["id"] = json!(board);
+            return Ok(view);
+        }
+        let mut listing = self.own_browser_access(board, change).await;
+        if board.is_empty()
+            && let Ok(listing) = &mut listing
+            && let Ok((shared, invitations)) = self.shared_listing().await
+            && let Some(boards) = listing["boards"].as_array_mut()
+        {
+            boards.extend(shared);
+            listing["invitations"] = json!(invitations);
+        }
+        listing
+    }
+
+    async fn own_browser_access(
         &self,
         board: &str,
         change: Option<Change>,
@@ -1703,6 +1849,12 @@ fn space_error(error: String) -> BoardError {
     }
 }
 
+/// Spaces with fixture records that `shared_space` uses instead of building
+/// a sibling that would contact a PDS.
+#[cfg(test)]
+pub(super) static TEST_SPACES: std::sync::Mutex<Vec<Arc<ProjectsSpace>>> =
+    std::sync::Mutex::new(Vec::new());
+
 fn key_is_safe(key: &str) -> bool {
     !key.is_empty()
         && key.len() <= 48
@@ -2454,7 +2606,7 @@ mod tests {
         if owner.workspace_key().is_some() {
             *space.owner_policy.lock().await = None;
         }
-        let grant = space.bind_call(agent.into(), false, call).unwrap();
+        let grant = space.bind_call(agent.into(), false, call.clone()).unwrap();
         let statuses = || async {
             index
                 .spaces_for(agent)
@@ -2500,10 +2652,63 @@ mod tests {
                 .contains("isn't a Projects invitation")
         );
         assert!(grant.verify_selected_invitation(&locator).await.is_ok());
-        assert_eq!(
-            grant.accept_invitation(&locator).await.unwrap(),
-            json!({"board":"crate","accepted":true})
-        );
+        let shared_id = format!("shared:{}:{space_key}", authority());
+        let mut home_grant = None;
+        let accepted = if space_key == "projects" {
+            grant.accept_invitation(&locator).await.unwrap()
+        } else {
+            // The agent accepts from a session for a different Space.
+            TEST_SPACES.lock().unwrap().push(space.clone());
+            let home_owner = "did:plc:cccccccccccccccccccccccc";
+            let home = ProjectsSpace::new(
+                home_owner,
+                "projects",
+                "https://pds.example",
+                BTreeMap::from([
+                    (
+                        home_owner.into(),
+                        Profile {
+                            label: "Home".into(),
+                            role: Role::Human,
+                        },
+                    ),
+                    (
+                        agent.into(),
+                        Profile {
+                            label: "Agent".into(),
+                            role: Role::Agent,
+                        },
+                    ),
+                ]),
+            )
+            .unwrap();
+            home.set_index(index.clone());
+            let home = home.bind_call(agent.into(), false, call.clone()).unwrap();
+            let (boards, invitations) = home.shared_listing().await.unwrap();
+            assert!(boards.is_empty());
+            assert_eq!(invitations.len(), 1);
+            assert_eq!(invitations[0]["space"], shared_id);
+            assert_eq!(invitations[0]["invitation"], locator);
+            assert_eq!(invitations[0]["title"], "Shared board");
+            let mut receipt = home.accept_any_invitation(&locator).await.unwrap();
+            assert_eq!(receipt["board"], shared_id);
+            let (boards, invitations) = home.shared_listing().await.unwrap();
+            assert!(invitations.is_empty());
+            assert_eq!(boards[0]["id"], shared_id);
+            assert_eq!(
+                home.browser_access(&shared_id, None).await.unwrap()["id"],
+                shared_id
+            );
+            // A selector naming the agent's own DID or a non-workspace key is refused.
+            assert!(
+                ProjectGrant::parse_shared(&format!("shared:{}:projects", authority())).is_none()
+            );
+            assert!(ProjectGrant::parse_shared("shared:nonsense").is_none());
+            home_grant = Some(home);
+            receipt["board"] = json!("crate");
+            receipt
+        };
+        assert_eq!(accepted, json!({"board":"crate","accepted":true}));
         assert_eq!(
             statuses().await,
             vec![(super::super::space_index::Status::Member, None)]
@@ -2547,6 +2752,10 @@ mod tests {
             grant.accept_invitation(&locator).await,
             Err(BoardError::Forbidden)
         ));
+        if let Some(home) = &home_grant {
+            // Losing access at that Space's PDS ends the shared board at once.
+            assert!(home.browser_access(&shared_id, None).await.is_err());
+        }
         assert!(matches!(
             grant.access("crate", None).await,
             Err(BoardError::Forbidden)

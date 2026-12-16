@@ -53,3 +53,11 @@ test('one People panel with Add someone, no invitation history and a separate Pe
     assert.ok(page.includes(action), action);
   }
 });
+
+test('board picker lists invited Spaces with an Accept button that posts to /spaces/accept', () => {
+  const block = page.slice(page.indexOf('// shared-invitations:start'), page.indexOf('// shared-invitations:end'));
+  assert.ok(block.includes("'Invited'"));
+  assert.ok(block.includes("'Accept'"));
+  assert.ok(block.includes("postJson('/spaces/accept', {invitation: invite.invitation}"));
+  assert.ok(page.includes("'Shared with you'"));
+});
