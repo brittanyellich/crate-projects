@@ -67,6 +67,9 @@ mod weekly;
 const CHATGPT_PUBLIC_CLIENT: &str = "https://chatgpt.com/oauth/client.json";
 const CHATGPT_REDIRECT: &str = "https://chatgpt.com/connector_platform_oauth_redirect";
 const CODEX_PUBLIC_CLIENT: &str = "https://chatgpt.com/oauth/codex/client.json";
+// OpenCode's published client metadata document: a native public client
+// (`token_endpoint_auth_method: none`) with loopback callbacks on any port.
+const OPENCODE_PUBLIC_CLIENT: &str = "https://opencode.ai/oauth/opencode/client.json";
 const CLAUDE_PUBLIC_CLIENT: &str = "https://claude.ai/oauth/mcp-oauth-client-metadata";
 const CLAUDE_REDIRECT: &str = "https://claude.ai/api/mcp/auth_callback";
 const MUSE_METADATA: &str = "/.well-known/muse-client.json";
@@ -338,7 +341,10 @@ impl Broker {
     }
 
     fn is_public_client(&self, id: &str) -> bool {
-        if matches!(id, CODEX_PUBLIC_CLIENT | CHATGPT_PUBLIC_CLIENT) {
+        if matches!(
+            id,
+            CODEX_PUBLIC_CLIENT | CHATGPT_PUBLIC_CLIENT | OPENCODE_PUBLIC_CLIENT
+        ) {
             return self.supports_openai_connectors();
         }
         if id == CLAUDE_PUBLIC_CLIENT {
@@ -353,6 +359,9 @@ impl Broker {
         }
         if id == CODEX_PUBLIC_CLIENT {
             return self.supports_openai_connectors() && codex_loopback(redirect);
+        }
+        if id == OPENCODE_PUBLIC_CLIENT {
+            return self.supports_openai_connectors() && opencode_loopback(redirect);
         }
         if self.is_muse_client(id) {
             return redirect == MUSE_REDIRECT;
@@ -389,6 +398,17 @@ fn codex_loopback(redirect: &str) -> bool {
         && port
             .parse::<u16>()
             .is_ok_and(|number| number > 0 && port == number.to_string())
+}
+
+// OpenCode's document lists `http://127.0.0.1/callback`,
+// `http://localhost/callback` and `http://127.0.0.1/mcp/oauth/callback`; per
+// RFC 8252 section 7.3 any loopback port matches.
+fn opencode_loopback(redirect: &str) -> bool {
+    codex_loopback(redirect)
+        || redirect
+            .strip_suffix("/mcp/oauth/callback")
+            .and_then(|origin| codex_loopback(&format!("{origin}/callback")).then_some(origin))
+            .is_some_and(|origin| origin.starts_with("http://127.0.0.1:"))
 }
 
 #[derive(Deserialize)]
@@ -470,6 +490,13 @@ fn error(status: StatusCode, code: &str) -> Response {
     no_store(response)
 }
 
+fn invalid_authorize(description: &str) -> Response {
+    let mut response =
+        json_response(json!({"error":"invalid_request","error_description":description}));
+    *response.status_mut() = StatusCode::BAD_REQUEST;
+    no_store(response)
+}
+
 fn invalid_client() -> Response {
     let mut response = error(StatusCode::UNAUTHORIZED, "invalid_client");
     response.headers_mut().insert(
@@ -535,28 +562,15 @@ async fn authorize(State(broker): State<Arc<Broker>>, RawQuery(raw): RawQuery) -
         .filter(|q| q.len() <= 4096)
         .and_then(|q| parse_authorize(&broker, &q))
     else {
-        return error(StatusCode::BAD_REQUEST, "invalid_request");
+        return invalid_authorize(
+            "The authorization request is missing a required parameter or repeats one (needs response_type, client_id, redirect_uri, resource, state, code_challenge and code_challenge_method).",
+        );
     };
     if request.project_invitation.as_deref() == Some("") {
         request.project_invitation = None;
     }
-    if request
-        .project_invitation
-        .as_ref()
-        .is_some_and(|invite| broker.scope != projects::SCOPE || invite.len() > 512)
-        || request.response_type != "code"
-        || !broker.allows_redirect(&request.client_id, &request.redirect_uri)
-        || request.resource != broker.resource.as_str()
-        || request
-            .scope
-            .as_deref()
-            .is_some_and(|scope| scope != broker.scope)
-        || request.state.is_empty()
-        || request.state.len() > 512
-        || request.code_challenge_method != "S256"
-        || !opaque(&request.code_challenge)
-    {
-        return error(StatusCode::BAD_REQUEST, "invalid_request");
+    if let Some(problem) = authorize_problem(&broker, &request) {
+        return invalid_authorize(&problem);
     }
     if broker.upstream.selects_account() && request.account.is_none() {
         return if broker.scope == projects::SCOPE {
@@ -566,6 +580,53 @@ async fn authorize(State(broker): State<Arc<Broker>>, RawQuery(raw): RawQuery) -
         };
     }
     start_authorization(&broker, request).await
+}
+
+fn authorize_problem(broker: &Broker, request: &Authorize) -> Option<String> {
+    if request
+        .project_invitation
+        .as_ref()
+        .is_some_and(|invite| broker.scope != projects::SCOPE || invite.len() > 512)
+    {
+        return Some("project_invitation is not valid here.".into());
+    }
+    if request.response_type != "code" {
+        return Some("response_type must be code.".into());
+    }
+    if !broker.knows_client(&request.client_id) {
+        return Some(format!(
+            "Unknown client_id {}. This server accepts only its pinned client metadata documents and does not support dynamic client registration.",
+            request.client_id
+        ));
+    }
+    if !broker.allows_redirect(&request.client_id, &request.redirect_uri) {
+        return Some(format!(
+            "redirect_uri {} is not registered for this client.",
+            request.redirect_uri
+        ));
+    }
+    if request.resource != broker.resource.as_str() {
+        return Some(format!("resource must be {}.", broker.resource));
+    }
+    if request
+        .scope
+        .as_deref()
+        .is_some_and(|scope| scope != broker.scope)
+    {
+        return Some(format!(
+            "scope must be omitted or exactly {}.",
+            broker.scope
+        ));
+    }
+    if request.state.is_empty() || request.state.len() > 512 {
+        return Some("state is required and must be at most 512 characters.".into());
+    }
+    if request.code_challenge_method != "S256" || !opaque(&request.code_challenge) {
+        return Some(
+            "PKCE requires code_challenge_method S256 and a 43-character code_challenge.".into(),
+        );
+    }
+    None
 }
 
 fn parse_authorize(broker: &Broker, query: &str) -> Option<Authorize> {
