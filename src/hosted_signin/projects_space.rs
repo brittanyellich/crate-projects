@@ -47,6 +47,7 @@ pub(super) struct ProjectsSpace {
     owner_policy: tokio::sync::Mutex<Option<(Instant, PolicyCheck)>>,
     pub(super) durable_policy: std::sync::OnceLock<PolicyCheck>,
     saved_policy: Arc<std::sync::OnceLock<SavedPolicy>>,
+    index: Arc<std::sync::OnceLock<Arc<super::space_index::SpaceIndex>>>,
 }
 
 /// Reattaches an owner's saved policy grant to a personal Space rebuilt after a restart.
@@ -107,7 +108,16 @@ impl ProjectsSpace {
         if let Some(capability) = capability {
             sync = sync.with_projects_snapshot_ingress(capability)?;
         }
-        Self::new_with_transport(authority, key, pds, roster, plc, sync, Default::default())
+        Self::new_with_transport(
+            authority,
+            key,
+            pds,
+            roster,
+            plc,
+            sync,
+            Default::default(),
+            Default::default(),
+        )
     }
 
     fn new_with_transport(
@@ -118,6 +128,7 @@ impl ProjectsSpace {
         plc: Option<Url>,
         sync: SharedSync,
         saved_policy: Arc<std::sync::OnceLock<SavedPolicy>>,
+        index: Arc<std::sync::OnceLock<Arc<super::space_index::SpaceIndex>>>,
     ) -> Result<Arc<Self>, String> {
         let space = SpaceUri::parse(&format!("at:space/{authority}/{SPACE_TYPE}/{key}"))
             .map_err(|_| "invalid Projects Space URI")?;
@@ -148,11 +159,91 @@ impl ProjectsSpace {
             owner_policy: Default::default(),
             durable_policy: Default::default(),
             saved_policy,
+            index,
         }))
     }
 
     pub(super) fn set_saved_policy(&self, restore: SavedPolicy) {
         let _ = self.saved_policy.set(restore);
+    }
+
+    /// Shared with every sibling Space built from this one.
+    pub(super) fn set_index(&self, index: Arc<super::space_index::SpaceIndex>) {
+        let _ = self.index.set(index);
+    }
+
+    pub(super) fn index(&self) -> Option<&Arc<super::space_index::SpaceIndex>> {
+        self.index.get()
+    }
+
+    /// Rewrite this Space's index entries. The index only steers listings, so
+    /// a failure is logged rather than failing the change that triggered it.
+    pub(super) async fn reindex(&self, rows: &[crate_projects::shared::SharedRecord]) {
+        let Some(index) = self.index() else { return };
+        if let Err(error) = index
+            .replace_space(&self.space.to_string(), self.index_entries(rows))
+            .await
+        {
+            eprintln!(
+                "could not update the Projects Space index for {}: {error}",
+                self.space
+            );
+        }
+    }
+
+    /// Who this Space's records say was added or invited, for the index.
+    pub(super) fn index_entries(
+        &self,
+        rows: &[crate_projects::shared::SharedRecord],
+    ) -> BTreeMap<String, super::space_index::Entry> {
+        use super::space_index::{Entry, Status};
+        let owner = self.space.space_did.as_str();
+        let space = self.space.to_string();
+        let members = self.effective(rows);
+        let removed: BTreeSet<&String> = members
+            .iter()
+            .filter(|(_, member)| member.role == MemberRole::Removed)
+            .map(|(did, _)| did)
+            .collect();
+        let mut entries: BTreeMap<String, Entry> = members
+            .iter()
+            .filter(|(did, member)| did.as_str() != owner && member.role != MemberRole::Removed)
+            .map(|(did, _)| {
+                let did = did.clone();
+                let entry = Entry {
+                    space: space.clone(),
+                    owner: owner.into(),
+                    status: Status::Member,
+                    board: None,
+                    invitation: None,
+                };
+                (did, entry)
+            })
+            .collect();
+        for invitation in rows
+            .iter()
+            .filter_map(|row| owner_invitation(&self.space, row))
+        {
+            let recipient = invitation.recipient().to_owned();
+            if rows.iter().any(|row| invitation.matches_acceptance(row))
+                || removed.contains(&recipient)
+                || recipient == owner
+            {
+                // Accepted, or the recipient has since been removed.
+                continue;
+            }
+            entries.insert(
+                recipient,
+                Entry {
+                    space: space.clone(),
+                    owner: owner.into(),
+                    status: Status::Invited,
+                    board: Some(invitation.board.clone()),
+                    invitation: Some(invitation.locator().to_owned()),
+                },
+            );
+        }
+        entries
     }
 
     pub(super) fn sibling(
@@ -179,6 +270,7 @@ impl ProjectsSpace {
             self.plc.clone(),
             self.sync.clone().without_projects_snapshot_ingress(),
             self.saved_policy.clone(),
+            self.index.clone(),
         )
         .inspect(|space| {
             if key.starts_with(ProjectGrant::OWNED_PREFIX)
@@ -881,7 +973,7 @@ impl ProjectGrant {
         if address.space != self.space.space {
             return Err(BoardError::Forbidden);
         }
-        tokio::time::timeout(Duration::from_secs(25), async {
+        let result = tokio::time::timeout(Duration::from_secs(25), async {
             let _transaction = self.space.transaction().lock().await;
             let rows = self.checked_records().await?;
             let find_invitation = |rows: &[crate_projects::shared::SharedRecord]| {
@@ -923,7 +1015,9 @@ impl ProjectGrant {
             Ok(json!({"board": invitation.board, "accepted": true}))
         })
         .await
-        .map_err(crate::storage_error!())?
+        .map_err(crate::storage_error!())??;
+        self.refresh_index().await;
+        Ok(result)
     }
 
     /// Resolve a browser board selector against the Space covered by this grant.
@@ -961,7 +1055,7 @@ impl ProjectGrant {
         {
             return Err(BoardError::Forbidden);
         }
-        tokio::time::timeout(Duration::from_secs(25), async {
+        let result = tokio::time::timeout(Duration::from_secs(25), async {
             let _transaction = self.space.transaction().lock().await;
             if self.managed_workspace_key().is_some() {
                 let policy = self
@@ -1079,7 +1173,9 @@ impl ProjectGrant {
             Ok(json!({"invitation":locator}))
         })
         .await
-        .map_err(crate::storage_error!())?
+        .map_err(crate::storage_error!())??;
+        self.refresh_index().await;
+        Ok(result)
     }
 
     fn replay_records(
@@ -1263,11 +1359,38 @@ impl ProjectGrant {
             .map(|member| board_role(member.role)))
     }
 
+    /// Spaces other owners added or invited this account to. Opening one still
+    /// checks access against that owner's Space.
+    pub(super) async fn my_spaces(&self) -> Result<Value, BoardError> {
+        let Some(index) = self.space.index() else {
+            return Ok(json!({"spaces": []}));
+        };
+        let entries = index
+            .spaces_for(&self.actor)
+            .await
+            .map_err(crate::storage_error!())?;
+        Ok(json!({"spaces": entries}))
+    }
+
+    /// Bring this Space's index entries up to date after a membership change.
+    async fn refresh_index(&self) {
+        if self.space.index().is_some()
+            && let Ok(rows) = self.checked_records().await
+        {
+            self.space.reindex(&rows).await;
+        }
+    }
+
     pub(super) async fn list_members(&self) -> Result<Value, BoardError> {
         if self.setup {
             return Err(BoardError::Forbidden);
         }
         let rows = self.checked_records().await?;
+        if self.is_owner() {
+            // Owners open the People panel, which also backfills people added
+            // before the index existed or changed outside Projects.
+            self.space.reindex(&rows).await;
+        }
         let members = self.space.effective(&rows);
         if !self.is_owner() && !members.contains_key(&self.actor) {
             return Err(BoardError::Forbidden);
@@ -1307,7 +1430,7 @@ impl ProjectGrant {
         {
             return Err(BoardError::Invalid);
         }
-        tokio::time::timeout(Duration::from_secs(25), async {
+        let result = tokio::time::timeout(Duration::from_secs(25), async {
             let _transaction = self.space.transaction().lock().await;
             let rows = self.checked_records().await?;
             let members = self.space.effective(&rows);
@@ -1344,7 +1467,9 @@ impl ProjectGrant {
                 "space_membership": if applied { "applied" } else { "pending_owner" }}))
         })
         .await
-        .map_err(crate::storage_error!())?
+        .map_err(crate::storage_error!())??;
+        self.refresh_index().await;
+        Ok(result)
     }
 
     /// Owner-only: copy the legacy roster into owner member records, so the
@@ -1354,7 +1479,7 @@ impl ProjectGrant {
         if self.setup || !self.is_owner() {
             return Err(BoardError::Forbidden);
         }
-        tokio::time::timeout(Duration::from_secs(25), async {
+        let result = tokio::time::timeout(Duration::from_secs(25), async {
             let _transaction = self.space.transaction().lock().await;
             let rows = self.checked_records().await?;
             let owner = self.space.space.space_did.as_str();
@@ -1395,14 +1520,16 @@ impl ProjectGrant {
             Ok(json!({"imported": imported}))
         })
         .await
-        .map_err(crate::storage_error!())?
+        .map_err(crate::storage_error!())??;
+        self.refresh_index().await;
+        Ok(result)
     }
 
     pub(super) async fn remove_member(&self, did: &str) -> Result<Value, BoardError> {
         if self.setup || did == self.space.space.space_did.as_str() {
             return Err(BoardError::Forbidden);
         }
-        tokio::time::timeout(Duration::from_secs(25), async {
+        let result = tokio::time::timeout(Duration::from_secs(25), async {
             let _transaction = self.space.transaction().lock().await;
             let rows = self.checked_records().await?;
             let members = self.space.effective(&rows);
@@ -1445,7 +1572,9 @@ impl ProjectGrant {
                 "space_membership": if applied { "applied" } else { "pending_owner" }}))
         })
         .await
-        .map_err(crate::storage_error!())?
+        .map_err(crate::storage_error!())??;
+        self.refresh_index().await;
+        Ok(result)
     }
 
     async fn delete_record(
@@ -1775,6 +1904,86 @@ mod tests {
         assert!(contains_agent(std::slice::from_ref(&addition)));
         addition.verified_cid = None;
         assert!(!contains_agent(&[invitation, addition]));
+    }
+
+    #[tokio::test]
+    async fn space_index_follows_member_changes_per_space() {
+        use super::super::space_index::{Status, temp_index};
+        use crate_projects::shared::SharedRecord;
+        let member = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb";
+        let (_dir, index) = temp_index();
+        let index = Arc::new(index);
+        let mut owners = Vec::new();
+        for key in ["projects", "other"] {
+            let space = ProjectsSpace::new(
+                authority(),
+                key,
+                "https://pds.example",
+                profile(Role::Human),
+            )
+            .unwrap();
+            space.set_index(index.clone());
+            let uri = space.space.to_string();
+            *space.fixture_records.lock().unwrap() = Some(vec![SharedRecord {
+                repo: authority().into(),
+                collection: COLLECTION.into(),
+                rkey: "catalog".into(),
+                verified_cid: None,
+                value: catalog_record(authority(), "Test board", None),
+            }]);
+            let owner_policy = policy(json!({"space":uri,
+                "policy":{"$type":"com.atproto.memberspace.policy","publicRead":false,"publicWrite":false,
+                "publishPolicy":false,"publishMembers":false}}));
+            let call: Call = Arc::new(move |nsid, method, body| match nsid {
+                "com.atproto.space.getDelegationToken" => {
+                    Box::pin(async { Ok(json!({"token":"fixture"})) })
+                }
+                "com.atproto.memberspace.putMembers" | "com.atproto.memberspace.removeMembers" => {
+                    Box::pin(async { Ok(Value::Null) })
+                }
+                _ => owner_policy(nsid, method, body),
+            });
+            let mut owner = space.bind_call(authority().into(), false, call).unwrap();
+            owner.activate_owner().await.unwrap();
+            owner.manage_members = true;
+            owners.push((uri, owner));
+        }
+        let listed = |did: &'static str| {
+            let index = index.clone();
+            async move {
+                index
+                    .spaces_for(did)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|entry| (entry.space, entry.status))
+                    .collect::<Vec<_>>()
+            }
+        };
+        let (first, first_owner) = &owners[0];
+        let (second, second_owner) = &owners[1];
+        first_owner
+            .put_member(member, MemberRole::Human, Some("Ada"))
+            .await
+            .unwrap();
+        assert_eq!(listed(member).await, vec![(first.clone(), Status::Member)]);
+        second_owner
+            .put_member(member, MemberRole::Human, Some("Ada"))
+            .await
+            .unwrap();
+        assert_eq!(listed(member).await.len(), 2);
+        // Removal from one Space leaves the other listed.
+        first_owner.remove_member(member).await.unwrap();
+        assert_eq!(listed(member).await, vec![(second.clone(), Status::Member)]);
+        assert!(listed(authority()).await.is_empty());
+        // The owner's People panel rebuilds entries from the Space records.
+        index
+            .replace_space(second, Default::default())
+            .await
+            .unwrap();
+        assert!(listed(member).await.is_empty());
+        second_owner.list_members().await.unwrap();
+        assert_eq!(listed(member).await, vec![(second.clone(), Status::Member)]);
     }
 
     #[tokio::test]
@@ -2122,6 +2331,9 @@ mod tests {
         );
         let space =
             ProjectsSpace::new(authority(), space_key, "https://pds.example", roster).unwrap();
+        let (_index_dir, index) = super::super::space_index::temp_index();
+        let index = Arc::new(index);
+        space.set_index(index.clone());
         let uri = space.space.to_string();
         let key = "3222222222222";
         let locator = format!("{uri}/{}/{INVITATION_COLLECTION}/{key}", authority());
@@ -2203,6 +2415,22 @@ mod tests {
             *space.owner_policy.lock().await = None;
         }
         let grant = space.bind_call(agent.into(), false, call).unwrap();
+        let statuses = || async {
+            index
+                .spaces_for(agent)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|entry| (entry.status, entry.invitation))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            statuses().await,
+            vec![(
+                super::super::space_index::Status::Invited,
+                Some(locator.clone())
+            )]
+        );
         assert_eq!(grant.invitation_problem(&locator), None);
         let mut parts: Vec<&str> = locator.split('/').collect();
         parts[3] = if space_key == "projects" {
@@ -2235,6 +2463,10 @@ mod tests {
         assert_eq!(
             grant.accept_invitation(&locator).await.unwrap(),
             json!({"board":"crate","accepted":true})
+        );
+        assert_eq!(
+            statuses().await,
+            vec![(super::super::space_index::Status::Member, None)]
         );
         {
             let mut snapshot = space.fixture_records.lock().unwrap();

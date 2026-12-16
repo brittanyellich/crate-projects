@@ -15,6 +15,7 @@ use rmcp::{
     },
 };
 
+use super::space_index::SpaceIndex;
 use super::{
     projects_sessions::{BrowserSessions, Slot},
     projects_space::{Call, Profile, ProjectGrant, ProjectsSpace, owner_policy_check, xrpc},
@@ -1818,6 +1819,14 @@ async fn issue_invitation(
     web_result(result).into_response()
 }
 
+async fn my_spaces(State(broker): State<Arc<Broker>>, headers: HeaderMap) -> Response {
+    let result = match session(&broker, &headers).await {
+        Ok(grant) => grant.my_spaces().await,
+        Err(error) => Err(error),
+    };
+    web_result(result).into_response()
+}
+
 async fn list_members(State(broker): State<Arc<Broker>>, headers: HeaderMap) -> Response {
     let result = match session(&broker, &headers).await {
         Ok(grant) => grant.list_members().await,
@@ -1990,6 +1999,7 @@ pub(super) fn browser_router(broker: Arc<Broker>) -> Router {
         .route("/boards/{board}", get(board).post(write))
         .route("/boards/{board}/invitations", post(issue_invitation))
         .route("/members", get(list_members).post(put_member))
+        .route("/spaces/mine", get(my_spaces))
         .route("/members/remove", post(remove_member))
         .route("/members/import-roster", post(import_roster))
         .layer(DefaultBodyLimit::max(64 * 1024))
@@ -2260,6 +2270,16 @@ pub(crate) async fn run() -> Result<(), String> {
     } else {
         None
     };
+    let index_directory = env::var_os("PROJECTS_SPACE_INDEX_DIR");
+    if policy_worker || index_directory.is_some() {
+        let key = PathBuf::from(setting("PROJECTS_POLICY_SESSION_KEY_PATH")?);
+        let index = match index_directory {
+            Some(directory) => SpaceIndex::open_directory(directory.into(), key),
+            None => SpaceIndex::open_worker(key),
+        }
+        .map_err(|error| format!("could not open the Projects Space index: {error}"))?;
+        space.set_index(Arc::new(index));
+    }
     if workspace_policy_enabled() {
         let upstream = upstream.clone();
         space.set_saved_policy(Arc::new(move |space| {
