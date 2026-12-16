@@ -51,6 +51,9 @@ pub(crate) struct Board {
     title: String,
     #[serde(default)]
     pub(crate) icon: Option<String>,
+    /// The Space's atagents.chat room, if it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) chat: Option<ChatLink>,
     #[serde(default)]
     pub(crate) statuses: BTreeMap<String, StatusStyle>,
     pub(crate) members: Vec<String>,
@@ -419,12 +422,40 @@ pub(super) enum FutureChange {
     },
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ChatLink {
+    pub(crate) url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) room: Option<String>,
+}
+
+impl ChatLink {
+    /// Only links into atagents.chat itself, so a board can't carry a lookalike.
+    fn valid(&self) -> bool {
+        self.url.len() <= 2048
+            && url::Url::parse(&self.url).is_ok_and(|url| {
+                url.scheme() == "https"
+                    && url.host_str() == Some("atagents.chat")
+                    && url.port().is_none()
+                    && url.username().is_empty()
+                    && url.password().is_none()
+            })
+            && self.room.as_deref().is_none_or(|room| {
+                room.starts_with("at://")
+                    && room.len() <= 512
+                    && !room.chars().any(|c| c.is_control() || c.is_whitespace())
+            })
+    }
+}
+
 #[derive(Serialize)]
 pub(super) struct Snapshot<'a> {
     viewer: &'a str,
     viewer_label: &'a str,
     title: &'a str,
     icon: Option<&'a str>,
+    chat: Option<&'a ChatLink>,
     statuses: &'a BTreeMap<String, StatusStyle>,
     can_edit_profile: bool,
     archived_cards: Vec<ArchivedCard<'a>>,
@@ -502,6 +533,7 @@ impl Change {
             self.operation,
             Action::AddAgent { .. }
                 | Action::SetProfile { .. }
+                | Action::SetChat { .. }
                 | Action::MoveItem { .. }
                 | Action::EditCard { .. }
         )
@@ -549,6 +581,9 @@ pub(super) enum Action {
     MoveItem {
         item: String,
         status: FutureStatus,
+    },
+    SetChat {
+        chat: Option<ChatLink>,
     },
     AddAgent {
         did: String,
@@ -937,6 +972,14 @@ impl State {
                     board.title = title.trim().into();
                     board.icon = icon;
                 }
+                Action::SetChat { chat } => {
+                    if !change.workstream.is_empty()
+                        || chat.as_ref().is_some_and(|chat| !chat.valid())
+                    {
+                        return Err(Error::Invalid);
+                    }
+                    board.chat = chat;
+                }
                 Action::MoveItem { item, status } => {
                     if !change.workstream.is_empty() {
                         return Err(Error::Invalid);
@@ -1212,6 +1255,7 @@ impl State {
                         Action::CreateWorkstream { .. }
                         | Action::EditCard { .. }
                         | Action::SetProfile { .. }
+                        | Action::SetChat { .. }
                         | Action::MoveItem { .. }
                         | Action::AddAgent { .. }
                         | Action::Future { .. }
@@ -1249,6 +1293,7 @@ impl State {
             viewer_label: &member.label,
             title: &board.title,
             icon: board.icon.as_deref(),
+            chat: board.chat.as_ref(),
             statuses: &board.statuses,
             can_edit_profile,
             archived_cards: if can_edit_profile {
