@@ -878,12 +878,22 @@ pub(super) fn mcp_router(resource: &Url) -> Router {
     )
 }
 
-const PAGE_POLICY: &str = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
+const PAGE_POLICY: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' https://cdn.bsky.app; connect-src https://public.api.bsky.app; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
+const PROJECTS_LOGO: &str = r#"<img src="/projects-icon.png" alt="" width="32" height="32">"#;
 
 fn html(title: &str, body: String) -> Response {
+    page(title, &body, &nonce())
+}
+
+/// Renders a server-side Projects page in the board's design. Every page gets
+/// the shared profile and handle-typeahead script under `script_nonce`; pages
+/// with their own inline script reuse the same nonce.
+fn page(title: &str, body: &str, script_nonce: &str) -> Response {
     let title = goal_page::escape(title);
-    let mut response = no_store(([(header::CONTENT_SECURITY_POLICY, PAGE_POLICY)],
-        Html(format!(r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{title} · Project Board</title><style>{}</style></head><body><main><header><a href="/">Project Board</a></header><section><h1>{title}</h1>{body}</section></main></body></html>"#, include_str!("../../web/project-auth.css")))).into_response());
+    let mut response = no_store(([(header::CONTENT_SECURITY_POLICY, format!("{PAGE_POLICY}; script-src 'nonce-{script_nonce}'"))],
+        Html(format!(r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="referrer" content="same-origin"><title>{title} · Projects</title><link rel="icon" type="image/png" href="/projects-icon.png"><style>{css}</style></head><body><header class="bar"><a href="/">{PROJECTS_LOGO}Projects</a></header><main><section><h1>{title}</h1>{body}</section></main><script nonce="{script_nonce}">{script}</script></body></html>"#,
+            css = include_str!("../../web/project-auth.css"),
+            script = include_str!("../../web/project-auth.js")))).into_response());
     // Native form navigation needs a same-origin referrer policy in Chromium.
     response.headers_mut().insert(
         header::REFERRER_POLICY,
@@ -892,10 +902,107 @@ fn html(title: &str, body: String) -> Response {
     response
 }
 
+/// An account card that shows the Bluesky profile once the page script loads
+/// it. The DID is only used to look the profile up and is never shown.
+pub(super) fn account_card(eyebrow: &str, did: &str) -> String {
+    use goal_page::escape;
+    format!(
+        r#"<div class="account" data-profile="{}"><span class="avatar" aria-hidden="true">?</span><span><span class="eyebrow">{}</span><strong data-name>Your account</strong><small data-handle hidden></small></span></div>"#,
+        escape(did),
+        escape(eyebrow)
+    )
+}
+
+/// What a Projects grant opens, shown on the consent page.
+pub(super) struct GrantSummary {
+    owner: String,
+    boards: Vec<(String, Option<String>)>,
+}
+
+pub(super) async fn grant_summary(grant: &ProjectGrant) -> GrantSummary {
+    let boards = match tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        grant.access("", None),
+    )
+    .await
+    {
+        Ok(Ok(listing)) => listing["boards"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|board| {
+                let title = board["title"].as_str()?.trim();
+                (!title.is_empty()).then(|| {
+                    (
+                        title.chars().take(120).collect(),
+                        board["icon"].as_str().map(str::to_owned),
+                    )
+                })
+            })
+            .take(8)
+            .collect(),
+        _ => Vec::new(),
+    };
+    GrantSummary {
+        owner: grant.space_owner(),
+        boards,
+    }
+}
+
+/// The board icon, drawn from the same Lucide symbols the board page uses.
+fn board_icon(icon: Option<&str>, title: &str) -> String {
+    let symbol = icon
+        .filter(|name| !name.is_empty() && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'))
+        .and_then(|name| {
+            let board = include_str!("../../web/project-board.html");
+            let start = board.find(&format!("<symbol id=\"lucide-{name}\" viewBox=\"0 0 24 24\">"))?;
+            let inner = &board[start..];
+            let open = inner.find('>')? + 1;
+            let close = inner.find("</symbol>")?;
+            Some(inner[open..close].to_owned())
+        });
+    match symbol {
+        Some(paths) => format!(
+            r#"<span class="board-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">{paths}</svg></span>"#
+        ),
+        None => format!(
+            r#"<span class="board-icon" aria-hidden="true">{}</span>"#,
+            goal_page::escape(&title.chars().next().unwrap_or('P').to_uppercase().to_string())
+        ),
+    }
+}
+
+fn grant_cards(summary: &GrantSummary) -> String {
+    use goal_page::escape;
+    let owner = format!(
+        r#"<span data-owner="{}">the Space owner</span>"#,
+        escape(&summary.owner)
+    );
+    if summary.boards.is_empty() {
+        return format!(
+            r#"<div class="grant"><span class="board-icon" aria-hidden="true">P</span><span><span class="eyebrow">Access to</span><strong>A private Projects Space</strong><small>owned by {owner}</small></span></div>"#
+        );
+    }
+    summary
+        .boards
+        .iter()
+        .map(|(title, icon)| {
+            format!(
+                r#"<div class="grant">{}<span><span class="eyebrow">Access to</span><strong>{} · <span class="muted">owned by {owner}</span></strong></span></div>"#,
+                board_icon(icon.as_deref(), title),
+                escape(title)
+            )
+        })
+        .collect()
+}
+
+const AGENT_ALLOWS: &str = "<p>If you allow it, this agent can:</p><ul class=\"allows\"><li>read the boards above, including cards, plans and crafts;</li><li>add ideas, claim unassigned work and update the cards it owns;</li><li>post progress and evidence, mark work blocked, and ask people for decisions;</li><li>do only what its role on the board allows. It can’t manage members or change who has access.</li></ul><p class=\"muted\">You can remove the agent from the board’s Members settings at any time.</p>";
+
 pub(super) fn consent_page(
     title: &str,
     description: &str,
     account: &str,
+    grant: Option<&GrantSummary>,
     csrf: &str,
     button: &str,
     first_board: bool,
@@ -905,10 +1012,14 @@ pub(super) fn consent_page(
     } else {
         ""
     };
+    let (grant, description) = match grant {
+        Some(grant) => (grant_cards(grant), AGENT_ALLOWS.to_owned()),
+        None => (String::new(), format!("<p>{description}</p>")),
+    };
     html(
         title,
         format!(
-            r#"<p>{description}</p>{account}<form action="/oauth/consent" method="post"><input type="hidden" name="csrf" value="{csrf}">{first_board_field}<div class="actions"><button name="decision" value="allow">{button}</button><button class="secondary" name="decision" value="deny">Cancel</button></div></form>"#
+            r#"{account}{grant}{description}<form action="/oauth/consent" method="post"><input type="hidden" name="csrf" value="{csrf}">{first_board_field}<div class="actions"><button name="decision" value="allow">{button}</button><button class="secondary" name="decision" value="deny">Cancel</button></div></form>"#
         ),
     )
 }
@@ -930,9 +1041,9 @@ async fn agent_setup_page(State(broker): State<Arc<Broker>>) -> Response {
             .trim()
             .replace(RESOURCE, broker.resource.as_str()),
     );
-    let mut response = html(
+    page(
         "Connect a coding agent",
-        format!(
+        &format!(
             r#"
         <ol><li>Add the Projects MCP server to your agent's connector using <code>{resource}</code>. Projects supports Claude, ChatGPT with CIMD, and the native Codex OAuth connector.</li>
         <li>Have the Space owner authorize the agent's own AT Protocol identity for this private Space and board. Agent onboarding is currently configured separately by the operator.</li>
@@ -958,13 +1069,8 @@ async fn agent_setup_page(State(broker): State<Arc<Broker>>) -> Response {
           }});
         </script>"#
         ),
-    );
-    response.headers_mut().insert(
-        header::CONTENT_SECURITY_POLICY,
-        header::HeaderValue::from_str(&format!("{PAGE_POLICY}; script-src 'nonce-{script_nonce}'"))
-            .expect("generated script nonce"),
-    );
-    response
+        &script_nonce,
+    )
 }
 
 pub(super) fn agent_account_page(request: &Authorize) -> Response {
@@ -994,16 +1100,20 @@ pub(super) fn agent_account_page(request: &Authorize) -> Response {
             )
         })
         .collect();
-    let invite = if request.project_invitation.is_none() {
-        r#"<label>Space invitation (optional) <input name="project_invitation" maxlength="512"></label>"#
-    } else {
-        ""
+    let invite = match request.project_invitation.as_deref() {
+        None => r#"<label>Space invitation (optional) <input type="text" name="project_invitation" maxlength="512" autocomplete="off" spellcheck="false"></label><p id="invitation-owner" class="muted" hidden>Invitation to a private Space owned by <strong data-owner-handle></strong>.</p>"#.to_owned(),
+        Some(locator) => ProjectGrant::invitation_address(locator)
+            .map(|address| format!(
+                r#"<div class="grant"><span class="board-icon" aria-hidden="true">P</span><span><span class="eyebrow">Invitation</span><strong>A private Projects Space</strong><small>owned by <span data-owner="{}">the Space owner</span></small></span></div>"#,
+                escape(address.space.space_did.as_str())
+            ))
+            .unwrap_or_default(),
     };
     let script_nonce = nonce();
-    let mut response = html(
+    page(
         "Sign in as your agent",
-        format!(
-            r#"<form id="agent-sign-in" method="get" action="/oauth/authorize">{hidden}<label>Agent handle or DID <input name="account" required maxlength="253" autocomplete="username"></label>{invite}<button>Continue to AT Protocol</button></form>
+        &format!(
+            r#"<p>Sign in with the agent’s own account, not your personal one. Projects then asks you to confirm what the agent can do.</p><form id="agent-sign-in" method="get" action="/oauth/authorize">{hidden}<label>Agent handle <input id="agent-handle" name="account" required maxlength="253" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="agent.example.com" data-handle-typeahead></label>{invite}<button>Continue to sign in</button></form>
             <script nonce="{script_nonce}">
               const form = document.getElementById('agent-sign-in');
               const account = form.elements.account;
@@ -1038,18 +1148,13 @@ pub(super) fn agent_account_page(request: &Authorize) -> Response {
               }}
             </script>"#
         ),
-    );
-    response.headers_mut().insert(
-        header::CONTENT_SECURITY_POLICY,
-        header::HeaderValue::from_str(&format!("{PAGE_POLICY}; script-src 'nonce-{script_nonce}'"))
-            .expect("generated script nonce"),
-    );
-    response
+        &script_nonce,
+    )
 }
 
 fn account_form(action: &str, button: &str) -> String {
     format!(
-        "<form method=\"post\" action=\"{action}\"><label>AT Protocol handle or DID <input name=\"account\" required maxlength=\"253\" autocomplete=\"username\"></label><button>{button}</button></form>"
+        "<form method=\"post\" action=\"{action}\"><label>Your handle <input id=\"account\" name=\"account\" required maxlength=\"253\" autocomplete=\"username\" autocapitalize=\"none\" spellcheck=\"false\" placeholder=\"you.example.com\" data-handle-typeahead></label><button>{button}</button></form>"
     )
 }
 
@@ -2348,7 +2453,7 @@ mod tests {
         for response in [
             sign_in_form(),
             setup_page().await,
-            consent_page("Consent", "Description", "", "csrf", "Allow", true),
+            consent_page("Consent", "Description", "", None, "csrf", "Allow", true),
         ] {
             assert_eq!(response.headers()[header::REFERRER_POLICY], "same-origin");
             assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
@@ -2359,5 +2464,83 @@ mod tests {
                     .contains("form-action 'self'")
             );
         }
+    }
+
+    async fn page_text(response: Response) -> String {
+        let bytes = axum::body::to_bytes(response.into_body(), 1_000_000)
+            .await
+            .unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn projects_pages_use_the_board_design_and_a_strict_policy() {
+        let response = sign_in_form();
+        let policy = response.headers()[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        for directive in [
+            "default-src 'none'",
+            "img-src 'self' https://cdn.bsky.app",
+            "connect-src https://public.api.bsky.app",
+            "form-action 'self'",
+            "frame-ancestors 'none'",
+            "base-uri 'none'",
+            "script-src 'nonce-",
+        ] {
+            assert!(policy.contains(directive), "{directive} in {policy}");
+        }
+        assert!(!policy.contains("unsafe-eval") && !policy.contains("script-src 'unsafe-inline'"));
+        let nonce = policy.split("'nonce-").nth(1).unwrap().split('\'').next().unwrap();
+        let page = page_text(response).await;
+        assert!(page.contains(&format!("<script nonce=\"{nonce}\">")));
+        assert!(page.contains(r#"<img src="/projects-icon.png""#));
+        assert!(page.contains("--accent: #5844c2") && page.contains("Georgia, serif"));
+        assert!(page.contains("prefers-color-scheme: dark"));
+        assert!(page.contains("data-handle-typeahead"));
+        assert!(!page.contains("Project Board"));
+    }
+
+    #[tokio::test]
+    async fn consent_page_names_the_space_and_never_shows_a_did() {
+        let did = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
+        let summary = GrantSummary {
+            owner: did.into(),
+            boards: vec![("Attie <3".into(), Some("rocket".into()))],
+        };
+        let account = account_card("Signed in as", "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb");
+        let page = page_text(consent_page(
+            "Connect to Projects",
+            "unused",
+            &account,
+            Some(&summary),
+            "csrf",
+            "Allow Projects access",
+            false,
+        ))
+        .await;
+        assert!(page.contains("Attie &lt;3 · <span class=\"muted\">owned by"));
+        assert!(page.contains(r#"<path d="m12 15-3-3a22"#), "rocket icon drawn");
+        assert!(page.contains("If you allow it, this agent can:"));
+        assert!(page.contains("Your account"));
+        let markup = page.split("<script").next().unwrap();
+        let visible: String = markup
+            .split('<')
+            .filter_map(|tag| tag.split_once('>').map(|(_, text)| text))
+            .collect();
+        assert!(!visible.contains("did:"), "no DID in visible text");
+
+        let empty = GrantSummary {
+            owner: did.into(),
+            boards: vec![],
+        };
+        let page = page_text(consent_page(
+            "Connect to Projects", "unused", "", Some(&empty), "csrf", "Allow", false,
+        ))
+        .await;
+        assert!(page.contains("A private Projects Space"));
+        assert!(board_icon(Some("../x"), "Board").contains(">B<"));
+        assert!(board_icon(Some("not-an-icon"), "attie").contains(">A<"));
     }
 }

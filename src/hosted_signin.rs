@@ -988,6 +988,19 @@ async fn callback(
     if broker.scope == projects::SCOPE && projects_policy {
         return projects::complete_policy(&broker, login, true).await;
     }
+    let projects_account = projects::account_card("Signed in as", &login.did);
+    let projects_grant = match login.project.as_ref() {
+        Some(grant)
+            if broker.scope == projects::SCOPE
+                && !setup
+                && !projects_policy
+                && !manage_projects_members
+                && pending.request.browser_goal.is_none() =>
+        {
+            Some(projects::grant_summary(grant).await)
+        }
+        _ => None,
+    };
     let mut store = broker.store.lock().await;
     store.prune();
     if store.approvals.len() >= LIMIT {
@@ -1086,7 +1099,15 @@ async fn callback(
         "Connect Claude to Planner"
     };
     if broker.scope == projects::SCOPE {
-        return projects::consent_page(title, description, &account, &csrf, button, projects_owner);
+        return projects::consent_page(
+            title,
+            description,
+            &projects_account,
+            projects_grant.as_ref(),
+            &csrf,
+            button,
+            projects_owner,
+        );
     }
     if matches!(broker.scope, weekly::SCOPE | rhythm_agent::SCOPE) {
         return weekly::consent_page(title, description, &account, &csrf, button);

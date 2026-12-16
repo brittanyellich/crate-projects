@@ -484,7 +484,8 @@ async fn authorize_selected_client(
     let response = if let Some(account) = account {
         let chooser = start().send().await.unwrap();
         assert_eq!(chooser.status(), StatusCode::OK);
-        assert!(chooser.text().await.unwrap().contains("handle or DID"));
+        let chooser = chooser.text().await.unwrap();
+        assert!(chooser.contains("handle or DID") || chooser.contains("Agent handle"));
         start().query(&[("account", account)]).send().await.unwrap()
     } else {
         start().send().await.unwrap()
