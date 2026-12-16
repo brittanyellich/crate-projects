@@ -104,6 +104,7 @@ pub(in crate::project_board) fn state(human: Member, agent: Member, outsider: Me
             "crate".into(),
             Board {
                 icon: None,
+                chat: None,
                 statuses: Default::default(),
                 title: "Crate projects".into(),
                 members: vec![human.did.clone(), agent.did.clone()],
@@ -117,6 +118,7 @@ pub(in crate::project_board) fn state(human: Member, agent: Member, outsider: Me
             "sandbox".into(),
             Board {
                 icon: None,
+                chat: None,
                 statuses: Default::default(),
                 title: "Shared practice board".into(),
                 members: vec![human.did.clone(), agent.did.clone()],
@@ -130,6 +132,7 @@ pub(in crate::project_board) fn state(human: Member, agent: Member, outsider: Me
             "other".into(),
             Board {
                 icon: None,
+                chat: None,
                 statuses: Default::default(),
                 title: "Other board".into(),
                 members: vec![outsider.did.clone()],
@@ -266,6 +269,7 @@ pub(in crate::project_board) fn daily(
         "crate".into(),
         Board {
             icon: None,
+            chat: None,
             statuses: Default::default(),
             title: "Crate".into(),
             members: members.iter().map(|member| member.did.clone()).collect(),

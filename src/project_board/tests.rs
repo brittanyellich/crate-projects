@@ -22,7 +22,7 @@ async fn request(
     let bytes = axum::body::to_bytes(response.into_body(), 1_000_000)
         .await
         .unwrap();
-    (status, serde_json::from_slice(&bytes).unwrap())
+    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
 }
 
 #[tokio::test]
@@ -908,4 +908,50 @@ fn agents_carry_the_person_they_act_for_and_whether_that_person_is_still_here() 
         .access(&token, "crate", None)
         .unwrap();
     assert!(participant(&snapshot, &agent).get("principal").is_none());
+}
+
+#[tokio::test]
+async fn owners_link_only_an_atagents_chat_room_and_everyone_sees_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("private");
+    Store::init(&path).unwrap();
+    let data: Value =
+        serde_json::from_slice(&std::fs::read(path.join("board.json")).unwrap()).unwrap();
+    let token = |index: usize| data["members"][index]["token"].as_str().unwrap().to_owned();
+    let app = router(Store::open(&path).unwrap());
+    let set = |revision: u64, chat: Value| json!({"revision": revision, "request_id": format!("chat-{revision}-{}", chat.to_string().len()), "operation": {"action": "set_chat", "chat": chat}});
+    let (_, snapshot) = request(&app, "crate", &token(0), None).await;
+    assert_eq!(snapshot["chat"], Value::Null);
+    let revision = snapshot["revision"].as_u64().unwrap();
+
+    for bad in [
+        json!({"url": "https://atagents.chat.evil.com/#room=x"}),
+        json!({"url": "http://atagents.chat/#room=x"}),
+        json!({"url": "https://atagents.chat:8443/"}),
+        json!({"url": "https://user@atagents.chat/"}),
+        json!({"url": "javascript:alert(1)"}),
+        json!({"url": "https://atagents.chat/", "room": "did:plc:abc"}),
+        json!({"url": "https://atagents.chat/", "space": true}),
+    ] {
+        let (status, _) = request(&app, "crate", &token(0), Some(set(revision, bad.clone()))).await;
+        assert!(status.is_client_error(), "{bad}");
+    }
+
+    let room = "at://did:plc:abcdefghijklmnopqrstuvwx/social.crate.projects.boardSpace/projects";
+    let chat = json!({"url": format!("https://atagents.chat/#room={}", room.replace(':', "%3A").replace('/', "%2F")), "room": room});
+    let (status, _) = request(&app, "crate", &token(1), Some(set(revision, chat.clone()))).await;
+    assert!(status.is_client_error(), "agents can't set the chat link");
+    let (status, saved) =
+        request(&app, "crate", &token(0), Some(set(revision, chat.clone()))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(saved["chat"], chat);
+    let agent = Store::open(&path)
+        .unwrap()
+        .access(&token(1), "crate", None)
+        .unwrap();
+    assert_eq!(agent["chat"], chat);
+
+    let revision = saved["revision"].as_u64().unwrap();
+    let (_, cleared) = request(&app, "crate", &token(0), Some(set(revision, Value::Null))).await;
+    assert_eq!(cleared["chat"], Value::Null);
 }
