@@ -909,6 +909,9 @@ async fn callback(
                 "We couldn’t verify your Planner Space. Try signing in again.",
             );
         }
+        if broker.scope == projects::SCOPE {
+            return projects::sign_in_failed();
+        }
         return error(StatusCode::BAD_REQUEST, "invalid_grant");
     };
     let workspace = pending.request.browser_goal.as_deref() == Some(rhythms::TARGET);
@@ -1422,10 +1425,21 @@ async fn renew_connector(broker: &Broker, client: String, token: Option<String>)
                 .map_err(|_| invalid())?;
         let slot = refresh.slot(broker, &client).map_err(|_| unavailable())?;
         let _lock = slot.lock().await;
+        // A connection saved under different scopes (an older release) can't
+        // be decrypted any more; the client must sign in again, not retry.
         let did = slot
             .connector_subject(&refresh.secret)
             .await
-            .map_err(|_| unavailable())?
+            .map_err(|error| {
+                if error.kind() == std::io::ErrorKind::InvalidData {
+                    eprintln!(
+                        "projects: saved connector has outdated scopes; asking to sign in again"
+                    );
+                    invalid()
+                } else {
+                    unavailable()
+                }
+            })?
             .ok_or_else(invalid)?;
         if !broker.permits_account(did.as_str()) {
             return Err(invalid());

@@ -411,8 +411,14 @@ impl ProjectsSpace {
         if !allow_invitee || !member_records::member_did(&grant.actor) {
             return Err(());
         }
-        grant.check_invitee_login().await.map_err(|_| ())?;
-        Ok(grant)
+        if grant.check_invitee_login().await.is_ok() || grant.belongs_elsewhere().await {
+            return Ok(grant);
+        }
+        eprintln!(
+            "projects: {} isn't a member of {} and has no other Projects Space",
+            grant.actor, self.space
+        );
+        Err(())
     }
 
     pub(super) fn bind_call(
@@ -652,6 +658,15 @@ impl ProjectGrant {
         Ok(grant)
     }
 
+    /// Whether the index lists another Space this account was added to or
+    /// invited into. Such an agent may connect here without access to this
+    /// Space; each Space's PDS still checks every request.
+    pub(super) async fn belongs_elsewhere(&self) -> bool {
+        self.shared_listing()
+            .await
+            .is_ok_and(|(boards, invitations)| !boards.is_empty() || !invitations.is_empty())
+    }
+
     /// Spaces this account was added to (as boards) and invited into.
     pub(super) async fn shared_listing(&self) -> Result<(Vec<Value>, Vec<Value>), BoardError> {
         let Some(index) = self.space.index() else {
@@ -718,9 +733,20 @@ impl ProjectGrant {
             return Ok(view);
         }
         let mut listing = self.own_browser_access(board, change).await;
-        if board.is_empty()
-            && let Ok(listing) = &mut listing
-            && let Ok((shared, invitations)) = self.shared_listing().await
+        if !board.is_empty() {
+            return listing;
+        }
+        let Ok((shared, invitations)) = self.shared_listing().await else {
+            return listing;
+        };
+        if let Err(BoardError::Forbidden | BoardError::Unauthorized | BoardError::OwnerRequired) =
+            listing
+            && (!shared.is_empty() || !invitations.is_empty())
+        {
+            // Not a member of this connection's own Space: list the others.
+            listing = Ok(json!({"boards": [], "revision": 0}));
+        }
+        if let Ok(listing) = &mut listing
             && let Some(boards) = listing["boards"].as_array_mut()
         {
             boards.extend(shared);
@@ -2107,6 +2133,56 @@ mod tests {
         assert!(contains_agent(std::slice::from_ref(&addition)));
         addition.verified_cid = None;
         assert!(!contains_agent(&[invitation, addition]));
+    }
+
+    #[tokio::test]
+    async fn agent_outside_the_main_space_lists_only_its_other_spaces() {
+        use super::super::space_index::{Entry, Status, temp_index};
+        let agent = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb";
+        let main = ProjectsSpace::new(
+            authority(),
+            "projects",
+            "https://pds.example",
+            profile(Role::Human),
+        )
+        .unwrap();
+        let (_dir, index) = temp_index();
+        let index = Arc::new(index);
+        main.set_index(index.clone());
+        // The main Space's PDS refuses this agent.
+        let call: Call = Arc::new(|_, _, _| Box::pin(async { Err(BoardError::Forbidden) }));
+        let grant = main.grant(agent.into(), Role::Agent, false, call);
+        assert!(!grant.belongs_elsewhere().await);
+        assert!(grant.browser_access("", None).await.is_err());
+
+        let other = "did:plc:cccccccccccccccccccccccc";
+        let space =
+            format!("at:space/{other}/{SPACE_TYPE}/workspace-0123456789abcdef0123456789abcdef");
+        index
+            .replace_space(
+                &space,
+                BTreeMap::from([(
+                    agent.to_owned(),
+                    Entry {
+                        space: space.clone(),
+                        owner: other.into(),
+                        status: Status::Member,
+                        board: None,
+                        invitation: None,
+                        title: Some("Attie".into()),
+                        icon: None,
+                    },
+                )]),
+            )
+            .await
+            .unwrap();
+        assert!(grant.belongs_elsewhere().await);
+        let listing = grant.browser_access("", None).await.unwrap();
+        let boards = listing["boards"].as_array().unwrap();
+        assert_eq!(boards.len(), 1);
+        assert_eq!(boards[0]["title"], "Attie");
+        // The main board itself stays closed.
+        assert!(grant.browser_access("crate", None).await.is_err());
     }
 
     #[tokio::test]

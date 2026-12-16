@@ -1022,6 +1022,17 @@ const AGENT_ALLOWS: &str = "<p>If you allow it, this agent can:</p><ul class=\"a
 /// support private Spaces, which rejects the Projects permission outright.
 pub(super) const SPACES_UNSUPPORTED: &str = "Sign-in couldn’t start. Projects keeps boards in private atproto Spaces, so your account’s server (PDS) must support Spaces. If it does, try again in a minute; if your server doesn’t support Spaces yet, Projects can’t use this account until it does.";
 
+/// The PDS approved the sign-in but Projects couldn't finish it. This page
+/// is what the person's browser shows at the end of the OAuth redirect.
+pub(super) fn sign_in_failed() -> Response {
+    let mut response = html(
+        "Projects couldn’t finish signing you in",
+        "<p>Your account’s server approved the sign-in, but Projects couldn’t use it. The usual reasons:</p><ul><li><strong>This account isn’t in any Projects Space yet.</strong> Ask a Space owner to add or invite it (Settings › People), then sign in again.</li><li><strong>The approval didn’t include everything Projects asked for</strong>, for example if a permission was unticked. Sign in again and approve all of them.</li><li><strong>The sign-in took too long or was used twice.</strong> Start again from your app or from Projects.</li></ul><p><a href=\"/\">Back to Projects</a></p>".into(),
+    );
+    *response.status_mut() = StatusCode::BAD_REQUEST;
+    response
+}
+
 pub(super) fn sign_in_unavailable(browser: bool) -> Response {
     let mut response = if browser {
         html(

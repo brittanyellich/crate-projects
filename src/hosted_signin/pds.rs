@@ -856,7 +856,9 @@ impl<T: HttpClient + Clone + Send + Sync + 'static> PdsLogin<T> {
                     let result = tokio::spawn(async move { client.callback(params).await })
                         .await
                         .map_err(|_| ())?;
-                    let (session, _) = result.map_err(|_| ())?;
+                    let (session, _) = result.map_err(|error| {
+                        eprintln!("projects: PDS rejected the code exchange: {error}");
+                    })?;
                     if session.did().await.as_ref() != Some(&did)
                         || Url::parse(&session.base_uri()).ok().as_ref() != Some(&pds)
                     {
@@ -864,12 +866,19 @@ impl<T: HttpClient + Clone + Send + Sync + 'static> PdsLogin<T> {
                     }
                     // Atrium verifies the token subject's issuer during exchange.
                     let grant = sessions.get(&did).await.map_err(|_| ())?.ok_or(())?;
+                    let granted = grant.token_set.scope.as_deref().unwrap_or_default();
+                    let requested: Vec<&str> = scopes.iter().map(AsRef::as_ref).collect();
                     if !crate::oauth_scopes::same_scopes(
-                        scopes.iter().map(AsRef::as_ref),
-                        grant.token_set.scope.as_deref().unwrap_or_default(),
+                        requested.iter().copied(),
+                        granted,
                         did.as_str(),
-                    ) || serde_json::to_value(&grant.token_set.token_type).ok()
-                        != Some(json!("DPoP"))
+                    ) {
+                        eprintln!(
+                            "projects: granted scope differs from the request: requested {requested:?}, granted {granted:?}"
+                        );
+                        return Err(());
+                    }
+                    if serde_json::to_value(&grant.token_set.token_type).ok() != Some(json!("DPoP"))
                         || Url::parse(&grant.token_set.iss).ok().as_ref() != Some(&pds)
                         || Url::parse(&grant.token_set.aud).ok().as_ref() != Some(&pds)
                     {
