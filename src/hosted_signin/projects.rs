@@ -1022,12 +1022,64 @@ const AGENT_ALLOWS: &str = "<p>If you allow it, this agent can:</p><ul class=\"a
 /// support private Spaces, which rejects the Projects permission outright.
 pub(super) const SPACES_UNSUPPORTED: &str = "Sign-in couldn’t start. Projects keeps boards in private atproto Spaces, so your account’s server (PDS) must support Spaces. If it does, try again in a minute; if your server doesn’t support Spaces yet, Projects can’t use this account until it does.";
 
+/// Why a Projects sign-in failed after the PDS redirect, kept briefly per
+/// account so the callback page can say which one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SignInFailure {
+    CodeRejected,
+    ScopeMismatch,
+    NoSpace,
+}
+
+static FAILURES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, (SignInFailure, std::time::Instant)>>,
+> = std::sync::LazyLock::new(Default::default);
+
+pub(super) fn record_failure(did: &str, reason: SignInFailure) {
+    let mut failures = FAILURES.lock().unwrap();
+    failures.retain(|_, (_, at)| at.elapsed() < std::time::Duration::from_secs(300));
+    if failures.len() < 1024 {
+        failures.insert(did.to_owned(), (reason, std::time::Instant::now()));
+    }
+}
+
+pub(super) fn take_failure(did: &str) -> Option<SignInFailure> {
+    FAILURES
+        .lock()
+        .unwrap()
+        .remove(did)
+        .filter(|(_, at)| at.elapsed() < std::time::Duration::from_secs(300))
+        .map(|(reason, _)| reason)
+}
+
+pub(super) fn failure_message(reason: Option<SignInFailure>) -> &'static str {
+    match reason {
+        Some(SignInFailure::NoSpace) => {
+            "<p><strong>This account isn’t in any Projects Space yet.</strong> Your server approved the sign-in, but no Projects Space lists this account as a member or invitee. Ask a Space owner to add or invite it (Settings › People), then sign in again.</p>"
+        }
+        Some(SignInFailure::ScopeMismatch) => {
+            "<p><strong>The approval didn’t include everything Projects asked for.</strong> A permission may have been unticked, or your server granted different access. Sign in again and approve all of them.</p>"
+        }
+        Some(SignInFailure::CodeRejected) => {
+            "<p><strong>Your server didn’t accept this sign-in’s approval code.</strong> The sign-in may have expired or been used twice. Start again from your app or from Projects.</p>"
+        }
+        None => {
+            "<p><strong>Projects couldn’t confirm this sign-in.</strong> It may have expired or been used twice. Start again from your app or from Projects.</p>"
+        }
+    }
+}
+
 /// The PDS approved the sign-in but Projects couldn't finish it. This page
 /// is what the person's browser shows at the end of the OAuth redirect.
-pub(super) fn sign_in_failed() -> Response {
+pub(super) fn sign_in_failed(did: &str) -> Response {
+    let reason = take_failure(did);
+    eprintln!("projects: sign-in for {did} failed after the PDS redirect: {reason:?}");
     let mut response = html(
         "Projects couldn’t finish signing you in",
-        "<p>Your account’s server approved the sign-in, but Projects couldn’t use it. The usual reasons:</p><ul><li><strong>This account isn’t in any Projects Space yet.</strong> Ask a Space owner to add or invite it (Settings › People), then sign in again.</li><li><strong>The approval didn’t include everything Projects asked for</strong>, for example if a permission was unticked. Sign in again and approve all of them.</li><li><strong>The sign-in took too long or was used twice.</strong> Start again from your app or from Projects.</li></ul><p><a href=\"/\">Back to Projects</a></p>".into(),
+        format!(
+            "{}<p><a href=\"/\">Back to Projects</a></p>",
+            failure_message(reason)
+        ),
     );
     *response.status_mut() = StatusCode::BAD_REQUEST;
     response
@@ -2494,6 +2546,19 @@ pub(crate) async fn run() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sign_in_failure_page_names_the_recorded_reason_once() {
+        let did = "did:plc:failurefailurefailurefa";
+        record_failure(did, SignInFailure::NoSpace);
+        assert_eq!(take_failure(did), Some(SignInFailure::NoSpace));
+        assert_eq!(take_failure(did), None);
+        assert!(
+            failure_message(Some(SignInFailure::NoSpace)).contains("isn’t in any Projects Space")
+        );
+        assert!(failure_message(Some(SignInFailure::ScopeMismatch)).contains("unticked"));
+        assert!(failure_message(None).contains("couldn’t confirm"));
+    }
 
     #[test]
     fn missing_roster_setting_configures_only_the_owner() {

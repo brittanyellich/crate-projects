@@ -910,7 +910,7 @@ async fn callback(
             );
         }
         if broker.scope == projects::SCOPE {
-            return projects::sign_in_failed();
+            return projects::sign_in_failed(&pending.upstream_did);
         }
         return error(StatusCode::BAD_REQUEST, "invalid_grant");
     };

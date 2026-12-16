@@ -858,6 +858,10 @@ impl<T: HttpClient + Clone + Send + Sync + 'static> PdsLogin<T> {
                         .map_err(|_| ())?;
                     let (session, _) = result.map_err(|error| {
                         eprintln!("projects: PDS rejected the code exchange: {error}");
+                        super::projects::record_failure(
+                            did.as_str(),
+                            super::projects::SignInFailure::CodeRejected,
+                        );
                     })?;
                     if session.did().await.as_ref() != Some(&did)
                         || Url::parse(&session.base_uri()).ok().as_ref() != Some(&pds)
@@ -875,6 +879,10 @@ impl<T: HttpClient + Clone + Send + Sync + 'static> PdsLogin<T> {
                     ) {
                         eprintln!(
                             "projects: granted scope differs from the request: requested {requested:?}, granted {granted:?}"
+                        );
+                        super::projects::record_failure(
+                            did.as_str(),
+                            super::projects::SignInFailure::ScopeMismatch,
                         );
                         return Err(());
                     }

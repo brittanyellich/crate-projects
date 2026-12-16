@@ -179,16 +179,37 @@ impl ProjectsSpace {
     /// Rewrite this Space's index entries. The index only steers listings, so
     /// a failure is logged rather than failing the change that triggered it.
     pub(super) async fn reindex(&self, rows: &[crate_projects::shared::SharedRecord]) {
+        self.write_index(rows, true).await;
+    }
+
+    /// Backfill on a read: skip the write when this process already wrote
+    /// the same people for this Space.
+    pub(super) async fn reindex_on_read(&self, rows: &[crate_projects::shared::SharedRecord]) {
+        self.write_index(rows, false).await;
+    }
+
+    async fn write_index(&self, rows: &[crate_projects::shared::SharedRecord], force: bool) {
         let Some(index) = self.index() else { return };
-        if let Err(error) = index
-            .replace_space(&self.space.to_string(), self.index_entries(rows))
-            .await
-        {
+        let entries = self.index_entries(rows);
+        let cache_key = format!("{:p}|{}", Arc::as_ptr(index), self.space);
+        let digest = {
+            let mut hash = DefaultHasher::new();
+            serde_json::to_string(&entries)
+                .unwrap_or_default()
+                .hash(&mut hash);
+            hash.finish()
+        };
+        if !force && INDEXED.lock().unwrap().get(&cache_key) == Some(&digest) {
+            return;
+        }
+        if let Err(error) = index.replace_space(&self.space.to_string(), entries).await {
             eprintln!(
                 "could not update the Projects Space index for {}: {error}",
                 self.space
             );
+            return;
         }
+        INDEXED.lock().unwrap().insert(cache_key, digest);
     }
 
     /// Who this Space's records say was added or invited, for the index.
@@ -237,11 +258,21 @@ impl ProjectsSpace {
             .filter_map(|row| owner_invitation(&self.space, row))
         {
             let recipient = invitation.recipient().to_owned();
-            if rows.iter().any(|row| invitation.matches_acceptance(row))
-                || removed.contains(&recipient)
-                || recipient == owner
-            {
-                // Accepted, or the recipient has since been removed.
+            if removed.contains(&recipient) || recipient == owner {
+                continue;
+            }
+            // An agent's membership is its invitation plus its acceptance.
+            let accepted = rows.iter().any(|row| invitation.matches_acceptance(row));
+            if accepted {
+                entries.entry(recipient).or_insert_with(|| Entry {
+                    space: space.clone(),
+                    owner: owner.into(),
+                    status: Status::Member,
+                    board: Some(invitation.board.clone()),
+                    invitation: None,
+                    title: title.clone(),
+                    icon: icon.clone(),
+                });
                 continue;
             }
             entries.insert(
@@ -418,6 +449,7 @@ impl ProjectsSpace {
             "projects: {} isn't a member of {} and has no other Projects Space",
             grant.actor, self.space
         );
+        super::projects::record_failure(&grant.actor, super::projects::SignInFailure::NoSpace);
         Err(())
     }
 
@@ -1433,6 +1465,9 @@ impl ProjectGrant {
         change: Option<Change>,
         rows: Vec<crate_projects::shared::SharedRecord>,
     ) -> Result<Value, BoardError> {
+        // Every read backfills the index, so people added before it existed,
+        // or outside Projects, show up once anyone opens the Space.
+        self.space.reindex_on_read(&rows).await;
         let space = &self.space.space;
         let uri = space.to_string();
         let invitations = if self.is_owner() && !self.setup && !board.is_empty() {
@@ -1885,6 +1920,11 @@ fn space_error(error: String) -> BoardError {
         BoardError::Storage
     }
 }
+
+/// What this process last wrote to the index for each Space, so reading a
+/// Space only writes the index when its people changed.
+static INDEXED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, u64>>> =
+    std::sync::LazyLock::new(Default::default);
 
 /// Spaces with fixture records that `shared_space` uses instead of building
 /// a sibling that would contact a PDS.
@@ -2894,6 +2934,21 @@ mod tests {
                 .unwrap()
                 .len(),
             3
+        );
+        // An agent added only by invitation and acceptance (not on the
+        // roster) is indexed as a member, so it can find this Space.
+        let unrostered = ProjectsSpace::new(
+            authority(),
+            space_key,
+            "https://pds.example",
+            profile(Role::Human),
+        )
+        .unwrap();
+        let rows = space.fixture_records.lock().unwrap().clone().unwrap();
+        let entries = unrostered.index_entries(&rows);
+        assert_eq!(
+            entries.get(agent).map(|entry| entry.status),
+            Some(super::super::space_index::Status::Member)
         );
         assert!(grant.access("crate", None).await.is_ok());
         allowed.store(false, std::sync::atomic::Ordering::Relaxed);
