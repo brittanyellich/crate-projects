@@ -367,7 +367,9 @@
   .cards article :is(.metadata, .card-footer) { display: flex; align-items: center; flex-wrap: nowrap; gap: 8px; border-top: 1px solid #f0eef6; padding-top: 8px; margin-top: 8px; font-size: 13px; }
   .cards article :is(.metadata, .card-footer) > small { flex: none; margin: 0; }
   .cards article :is(.metadata, .card-footer) .owner-badge { flex: 1 1 auto; }
-  .cards article .card-reply { flex: none; margin-left: auto; }
+  .cards article :is(.metadata, .card-footer):has(.card-reply) { flex-wrap: wrap; }
+  .owner-badge .agent-tag { flex: none; white-space: nowrap; }
+  .cards article .card-reply { flex: 1 0 100%; width: 100%; margin: 2px 0 0; }
   .unassigned { display: inline-flex; align-items: center; gap: 8px; color: #5e5b6e; }
   .unassigned::before { content: ""; width: 22px; height: 22px; border-radius: 50%; border: 1.5px dashed #a9a5ba; }
   .craft-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
@@ -385,7 +387,7 @@
   [data-theme="dark"] :is(#status-tabs output, .board-surface .lane-heading output, .unassigned) { color: #cac2dc; }
   [data-theme="dark"] .filter-trigger { background: #262335; border-color: #403b54; }
   [data-theme="dark"] .craft-chips span { background: #3a3550; color: #efedf9; }
-  [data-theme="dark"] .card-reply { background: #4a3520; color: #f3d3a6; border-color: #75522d; }
+  [data-theme="dark"] #board-view .card-reply { background: #4a3520; color: #f3d3a6; border-color: #75522d; }
   [data-theme="dark"] .cards .empty { border-color: #403b54; }
   .sheet { width: min(420px, 100%); }
   .sheet-body { display: grid; gap: 16px; padding: 16px 24px 32px; }
