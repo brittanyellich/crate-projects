@@ -13,3 +13,4 @@ jobs:
       - run: node --test tests/deploy-workflow.mjs
       - run: node --test tests/people-panel.mjs
       - run: node --test tests/board-layout.mjs
+      - run: node --test tests/owner-identity.mjs
