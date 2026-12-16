@@ -155,6 +155,7 @@ mod tests {
         .to_string();
         let mut record = SharedRecord {
             repo: owner.into(),
+            committed_rev: None,
             collection: INVITATION_COLLECTION.into(),
             rkey: key.into(),
             verified_cid: Some(
@@ -215,6 +216,7 @@ mod tests {
             collection: ACCEPTANCE_COLLECTION.into(),
             rkey: "3222222222223".into(),
             verified_cid: Some(different_cid.clone()),
+            committed_rev: None,
             value: json!({
                 "$type": ACCEPTANCE_COLLECTION,
                 "invitation": {"uri": locator, "cid": cid},

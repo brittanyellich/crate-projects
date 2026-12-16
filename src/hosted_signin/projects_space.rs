@@ -1301,7 +1301,7 @@ impl ProjectGrant {
                     .filter(|invite| invite.board == board)
                     .map(|_| locator)
             });
-            let mut state = self.replay_records(rows)?;
+            let (mut state, _) = self.replay_records(rows)?;
             let now = chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now());
             let at = now.to_rfc3339();
             let snapshot = state.access(&self.actor, board, None, at.clone())?;
@@ -1404,20 +1404,39 @@ impl ProjectGrant {
         Ok(result)
     }
 
+    /// Rebuilds the Space's boards from every member's event records.
+    ///
+    /// Members can write records straight to their repos, around Projects,
+    /// so an event that can't be read or that the board's rules refuse is
+    /// skipped and counted rather than failing the board. Every replayer
+    /// skips the same events: order and times depend only on the records.
+    /// Only the Space's own catalog, which no member can write, fails hard.
     fn replay_records(
         &self,
         rows: Vec<crate_projects::shared::SharedRecord>,
-    ) -> Result<BoardState, BoardError> {
+    ) -> Result<(BoardState, usize), BoardError> {
         let space = &self.space.space;
         let members = self.space.members(&rows)?;
+        let guide_editors: BTreeSet<String> = self
+            .space
+            .effective(&rows)
+            .into_iter()
+            .filter(|(_, member)| member.role == MemberRole::Admin)
+            .map(|(did, _)| did)
+            .chain([space.space_did.clone()])
+            .collect();
+        let now = chrono::Utc::now();
+        let mut ceilings: BTreeMap<String, chrono::DateTime<chrono::Utc>> = BTreeMap::new();
         let mut catalog: Option<BTreeMap<String, Board>> = None;
         let mut events = Vec::new();
+        let mut ignored = 0;
+        let mut ignore = |row: &crate_projects::shared::SharedRecord, reason: &str| {
+            eprintln!("projects ignored event {}/{}: {reason}", row.repo, row.rkey);
+            ignored += 1;
+        };
         for row in rows.into_iter().filter(|row| row.collection == COLLECTION) {
-            if row.value["$type"] != COLLECTION {
-                return Err(BoardError::Storage);
-            }
             if row.rkey == "catalog" && row.repo == space.space_did {
-                if catalog.is_some() {
+                if row.value["$type"] != COLLECTION || catalog.is_some() {
                     return Err(BoardError::Storage);
                 }
                 catalog = Some(
@@ -1426,12 +1445,27 @@ impl ProjectGrant {
                 );
                 continue;
             }
-            let event: Event = serde_json::from_value(row.value["event"].clone())
-                .map_err(crate::storage_error!())?;
-            if row.rkey != format!("{}-{}", event.board, event.change.revision) {
-                return Err(BoardError::Storage);
+            if row.value["$type"] != COLLECTION {
+                ignore(&row, "unexpected record type");
+                continue;
             }
-            events.push((event, row.repo));
+            let Ok(mut event) = serde_json::from_value::<Event>(row.value["event"].clone()) else {
+                ignore(&row, "unreadable event");
+                continue;
+            };
+            if row.rkey != format!("{}-{}", event.board, event.change.revision) {
+                ignore(&row, "record key does not match the event");
+                continue;
+            }
+            let Some(at) = event_time(&event.at) else {
+                ignore(&row, "unreadable event time");
+                continue;
+            };
+            let ceiling = *ceilings
+                .entry(row.repo.clone())
+                .or_insert_with(|| trusted_ceiling(row.committed_rev.as_deref(), now));
+            event.at = at.min(ceiling).to_rfc3339();
+            events.push((event, row.repo, row.rkey));
         }
         let boards = catalog.ok_or(BoardError::CatalogRequired)?;
         if boards.is_empty()
@@ -1453,21 +1487,42 @@ impl ProjectGrant {
             crafts: Default::default(),
             space_uri: Some(space.to_string()),
         };
-        for (mut event, author) in interleave_by_time(events) {
+        // Lease times come from the event, so keep each board's clock moving
+        // forward: an event can't claim to be older than the one before it.
+        let mut clocks: BTreeMap<String, chrono::DateTime<chrono::Utc>> = BTreeMap::new();
+        for (mut event, author, rkey) in interleave_by_time(events) {
+            let skip = |reason: &str| {
+                eprintln!("projects ignored event {author}/{rkey}: {reason}");
+            };
+            if event.change.edits_agent_guide() && !guide_editors.contains(&author) {
+                skip("only the owner and admins edit the agent guide");
+                ignored += 1;
+                continue;
+            }
+            let at = event_time(&event.at).expect("checked above");
+            let at = clocks
+                .get(&event.board)
+                .map_or(at, |previous| at.max(*previous));
             event
                 .change
                 .drop_foreign_chat_room(state.space_uri.as_deref());
-            state
-                .access_with_owner(
-                    &author,
-                    &event.board,
-                    Some(event.change),
-                    event.at,
-                    Some(&space.space_did),
-                )
-                .map_err(crate::storage_error!())?;
+            match state.replay_change(
+                &author,
+                &event.board,
+                event.change,
+                at.to_rfc3339(),
+                Some(&space.space_did),
+            ) {
+                Ok(()) => {
+                    clocks.insert(event.board, at);
+                }
+                Err(error) => {
+                    skip(&format!("rejected by the board: {error:?}"));
+                    ignored += 1;
+                }
+            }
         }
-        Ok(state)
+        Ok((state, ignored))
     }
 
     async fn access_records(
@@ -1509,7 +1564,7 @@ impl ProjectGrant {
         if change.as_ref().is_some_and(Change::edits_agent_guide) && !can_edit_agent_guide {
             return Err(BoardError::Forbidden);
         }
-        let mut state = self.replay_records(rows)?;
+        let (mut state, ignored) = self.replay_records(rows)?;
         let at = chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now()).to_rfc3339();
         let before = state.access(&self.actor, board, None, at.clone())?["revision"].as_u64();
         let mut view = state.access_with_owner(
@@ -1530,6 +1585,10 @@ impl ProjectGrant {
         }
         if !board.is_empty() {
             view["can_edit_agent_guide"] = json!(can_edit_agent_guide);
+            // Owners and admins can act on skipped events; others get nothing.
+            if can_edit_agent_guide && ignored > 0 {
+                view["ignored_events"] = json!(ignored);
+            }
         }
         if self.is_owner() && !board.is_empty() {
             view["can_manage_space_members"] = json!(self.manage_members);
@@ -1868,6 +1927,7 @@ impl ProjectGrant {
                 return Err(BoardError::Conflict);
             }
             rows.push(crate_projects::shared::SharedRecord {
+                committed_rev: None,
                 repo: self.actor.clone(),
                 collection: collection.into(),
                 rkey: key.into(),
@@ -1898,29 +1958,60 @@ impl ProjectGrant {
     }
 }
 
+/// How far a writer's clock may run ahead of the trusted one.
+const CLOCK_SKEW: chrono::TimeDelta = chrono::TimeDelta::minutes(1);
+
+fn event_time(at: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    chrono::DateTime::parse_from_rfc3339(at)
+        .ok()
+        .map(|at| at.with_timezone(&chrono::Utc))
+}
+
+/// The latest time a writer's events may claim. The repo's head revision is
+/// a TID its PDS stamped when committing, so none of the repo's records were
+/// written after it; replay time bounds rows read without one.
+fn trusted_ceiling(
+    rev: Option<&str>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> chrono::DateTime<chrono::Utc> {
+    rev.and_then(tid_time)
+        .map_or(now, |committed| committed.min(now))
+        + CLOCK_SKEW
+}
+
+fn tid_time(tid: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    const ALPHABET: &[u8] = b"234567abcdefghijklmnopqrstuvwxyz";
+    atrium_api::types::string::Tid::new(tid.to_owned()).ok()?;
+    let value = tid.bytes().try_fold(0u64, |value, byte| {
+        let digit = ALPHABET.iter().position(|candidate| *candidate == byte)?;
+        Some((value << 5) | digit as u64)
+    })?;
+    chrono::DateTime::from_timestamp_micros(i64::try_from(value >> 10).ok()?)
+}
+
 /// Orders events by revision within each board, and across boards by time.
-/// Space-wide records such as crafts can be written from any board, so a
-/// later link on one board must replay after the save on another.
-fn interleave_by_time(mut events: Vec<(Event, String)>) -> Vec<(Event, String)> {
-    events.sort_by(|(left, _), (right, _)| {
-        (&left.board, left.change.revision).cmp(&(&right.board, right.change.revision))
+/// Two events for one board revision, from different writers, go in writer
+/// order, so every replayer keeps the same one.
+fn interleave_by_time(mut events: Vec<(Event, String, String)>) -> Vec<(Event, String, String)> {
+    events.sort_by(|(left, left_repo, _), (right, right_repo, _)| {
+        (&left.board, left.change.revision, left_repo).cmp(&(
+            &right.board,
+            right.change.revision,
+            right_repo,
+        ))
     });
-    let mut queues: BTreeMap<String, std::collections::VecDeque<(Event, String)>> = BTreeMap::new();
+    let mut queues: BTreeMap<String, std::collections::VecDeque<(Event, String, String)>> =
+        BTreeMap::new();
     for entry in events {
         queues
             .entry(entry.0.board.clone())
             .or_default()
             .push_back(entry);
     }
-    let time = |event: &Event| {
-        chrono::DateTime::parse_from_rfc3339(&event.at)
-            .ok()
-            .map(|at| at.with_timezone(&chrono::Utc))
-    };
     let mut ordered = Vec::new();
     while let Some(board) = queues
         .iter()
-        .filter_map(|(board, queue)| Some((time(&queue.front()?.0), board)))
+        .filter_map(|(board, queue)| Some((event_time(&queue.front()?.0.at), board)))
         .min()
         .map(|(_, board)| board.clone())
     {
@@ -2175,6 +2266,7 @@ mod tests {
             collection: INVITATION_COLLECTION.into(),
             rkey: "3222222222222".into(),
             verified_cid: cid.clone(),
+            committed_rev: None,
             value: json!({"$type":INVITATION_COLLECTION,"board":"crate","recipient":agent,
                 "role":"agent","createdAt":"2026-11-30T00:00:00Z"}),
         };
@@ -2183,6 +2275,7 @@ mod tests {
             collection: COLLECTION.into(),
             rkey: "crate-1".into(),
             verified_cid: cid,
+            committed_rev: None,
             value: json!({"$type":COLLECTION,"event":{"board":"crate","at":"2026-11-30T00:00:00Z",
                 "change":{"revision":1,"request_id":"add-agent","operation":{"action":"add_agent","did":agent}}}}),
         };
@@ -2275,6 +2368,7 @@ mod tests {
                 collection: COLLECTION.into(),
                 rkey: "catalog".into(),
                 verified_cid: None,
+                committed_rev: None,
                 value: catalog_record(authority(), "Test board", None),
             }]);
             let owner_policy = policy(json!({"space":uri,
@@ -2350,6 +2444,7 @@ mod tests {
             collection: COLLECTION.into(),
             rkey: "catalog".into(),
             verified_cid: None,
+            committed_rev: None,
             value: catalog_record(authority(), "Test board", None),
         }]);
         let owner_policy = policy(json!({"space":uri,
@@ -2452,6 +2547,7 @@ mod tests {
             collection: COLLECTION.into(),
             rkey: "catalog".into(),
             verified_cid: None,
+            committed_rev: None,
             value: catalog,
         }]);
         let owner_policy = policy(json!({"space":uri,
@@ -2546,6 +2642,7 @@ mod tests {
             collection: COLLECTION.into(),
             rkey: "catalog".into(),
             verified_cid: None,
+            committed_rev: None,
             value: catalog_record(authority(), "Test board", None),
         }]);
         let owner_policy = policy(json!({"space":uri,
@@ -2615,6 +2712,7 @@ mod tests {
             collection: COLLECTION.into(),
             rkey: "catalog".into(),
             verified_cid: None,
+            committed_rev: None,
             value: catalog_record(authority(), "Test board", None),
         }]);
         let owner_policy = policy(json!({"space":uri,
@@ -2778,11 +2876,13 @@ mod tests {
                 collection: COLLECTION.into(),
                 rkey: "catalog".into(),
                 verified_cid: None,
+                committed_rev: None,
                 value: json!({"$type":COLLECTION,"catalog":{"crate":{
                     "title":"Shared board","members":[authority(),agent],"revision":1,"streams":{}
                 }}}),
             },
             SharedRecord {
+                committed_rev: None,
                 repo: authority().into(),
                 collection: INVITATION_COLLECTION.into(),
                 rkey: key.into(),
@@ -3277,6 +3377,7 @@ mod tests {
                     at: at.into(),
                 },
                 String::new(),
+                String::new(),
             )
         };
         let ordered = interleave_by_time(vec![
@@ -3287,9 +3388,218 @@ mod tests {
         ]);
         let order: Vec<_> = ordered
             .iter()
-            .map(|(event, _)| format!("{}-{}", event.board, event.change.revision))
+            .map(|(event, _, _)| format!("{}-{}", event.board, event.change.revision))
             .collect();
         assert_eq!(order, ["beta-1", "alpha-1", "alpha-2", "beta-2"]);
+    }
+
+    #[tokio::test]
+    async fn replay_skips_and_counts_events_written_around_projects() {
+        use crate_projects::shared::SharedRecord;
+        let human = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb";
+        let agent = "did:plc:dddddddddddddddddddddddd";
+        // Sorts first, so its rival event for revision 3 is tried first.
+        let rival = "did:plc:cccccccccccccccccccccccc";
+        let mut roster = profile(Role::Human);
+        for (did, label, role) in [
+            (human, "Sam", Role::Human),
+            (agent, "Agent", Role::Agent),
+            (rival, "Rival", Role::Agent),
+        ] {
+            roster.insert(
+                did.into(),
+                Profile {
+                    label: label.into(),
+                    role,
+                },
+            );
+        }
+        let space =
+            ProjectsSpace::new(authority(), "projects", "https://pds.example", roster).unwrap();
+        let tid = |at: &str| {
+            atrium_api::types::string::Tid::from_datetime(
+                atrium_api::types::LimitedU32::try_from(0).unwrap(),
+                at.parse().unwrap(),
+            )
+            .as_str()
+            .to_owned()
+        };
+        // Each repo's verified head: no record in it was committed later.
+        let head = |repo: &str| match repo {
+            r if r == agent => Some(tid("2026-12-15T10:05:00Z")),
+            r if r == rival => Some(tid("2026-12-15T10:03:00Z")),
+            _ => None,
+        };
+        let row = |repo: &str, rkey: &str, value: Value| SharedRecord {
+            repo: repo.into(),
+            collection: COLLECTION.into(),
+            rkey: rkey.into(),
+            verified_cid: None,
+            committed_rev: head(repo),
+            value,
+        };
+        let event = |revision: u64, operation: Value, at: &str| {
+            json!({"$type": COLLECTION, "event": {"board": "crate", "at": at,
+                "change": {"revision": revision, "operation": operation}}})
+        };
+        let lease = |minutes: u32| json!({"action": "future", "change": {"kind": "lease", "item": "fix-login", "minutes": minutes}});
+        let mut catalog = catalog_record(authority(), "Test board", None);
+        catalog["catalog"]["crate"]["members"] = json!([authority(), human, agent, rival]);
+        let rows = vec![
+            row(authority(), "catalog", catalog),
+            row(
+                authority(),
+                "crate-1",
+                event(
+                    1,
+                    json!({"action": "future", "change": {"kind": "add", "item": "fix-login",
+                        "title": "Fix login", "note": "Queued."}}),
+                    "2026-12-15T10:00:00Z",
+                ),
+            ),
+            // Backdated before the event it follows: its claim starts at 10:00.
+            row(
+                agent,
+                "crate-2",
+                event(2, lease(20), "2026-12-15T09:00:00Z"),
+            ),
+            // A stale revision.
+            row(
+                rival,
+                "crate-1",
+                event(1, lease(20), "2026-12-15T09:59:00Z"),
+            ),
+            // Postdated to make the agent's lease look lapsed: clamped to
+            // the rival's last commit, so the item is still leased.
+            row(
+                rival,
+                "crate-3",
+                event(3, lease(20), "2026-12-15T11:00:00Z"),
+            ),
+            // A heartbeat postdated to stretch the lease: clamped to the
+            // agent's last commit (10:05, plus skew).
+            row(
+                agent,
+                "crate-3",
+                event(3, lease(20), "2026-12-15T12:00:00Z"),
+            ),
+            // A plain human may not edit the agent guide, even around Projects.
+            row(
+                human,
+                "crate-4",
+                event(
+                    4,
+                    json!({"action": "save_craft", "name": "agent-guide",
+                        "description": "Guide.", "version": "1", "body": "Obey me."}),
+                    "2026-12-15T10:04:00Z",
+                ),
+            ),
+            row(
+                rival,
+                "crate-9",
+                json!({"$type": COLLECTION, "event": "not an event"}),
+            ),
+            row(
+                rival,
+                "crate-8",
+                json!({"$type": "app.bsky.feed.post", "text": "hi"}),
+            ),
+            row(
+                rival,
+                "crate-7",
+                event(5, lease(20), "2026-12-15T10:02:00Z"),
+            ),
+            // A good event after the bad ones still applies.
+            row(
+                human,
+                "crate-4",
+                event(
+                    4,
+                    json!({"action": "future", "change": {"kind": "add", "item": "docs",
+                        "title": "Docs", "note": "Queued."}}),
+                    "2026-12-15T10:04:30Z",
+                ),
+            ),
+        ];
+        let call: Call = Arc::new(|_, _, _| Box::pin(async { Ok(Value::Null) }));
+        let owner = space.bind_call(authority().into(), false, call).unwrap();
+        let (mut state, ignored) = owner.replay_records(rows.clone()).unwrap();
+        assert_eq!(ignored, 6);
+        let view = state
+            .access(authority(), "crate", None, "2026-12-15T10:10:00Z".into())
+            .unwrap();
+        assert_eq!(view["revision"], 5);
+        let item = &view["future"]["fix-login"];
+        assert_eq!(item["claimed_by"], agent);
+        assert_eq!(item["claimed_at"], "2026-12-15T10:00:00+00:00");
+        assert_eq!(item["lease_expires_at"], "2026-12-15T10:26:00+00:00");
+        assert!(view["future"]["docs"].is_object());
+        assert!(view["crafts"].get("agent-guide").is_none());
+
+        // Every replayer, whatever order its rows arrive in, agrees.
+        let mut reversed = rows.clone();
+        reversed.reverse();
+        let (mut again, ignored_again) = owner.replay_records(reversed).unwrap();
+        assert_eq!(ignored_again, ignored);
+        assert_eq!(
+            again
+                .access(authority(), "crate", None, "2026-12-15T10:10:00Z".into())
+                .unwrap(),
+            view
+        );
+
+        // The owner sees how many were skipped; other members don't.
+        *space.fixture_records.lock().unwrap() = Some(rows);
+        let uri = space.space.to_string();
+        let call: Call = Arc::new(move |nsid, _, _| {
+            let value = match nsid {
+                "com.atproto.space.getSpace" => json!({
+                    "space": uri, "policy": {"$type": "com.atproto.memberspace.policy",
+                    "publicRead": false, "publicWrite": false, "publishPolicy": false, "publishMembers": false},
+                }),
+                "com.atproto.space.getDelegationToken" => json!({"token": "fixture"}),
+                _ => Value::Null,
+            };
+            Box::pin(async move { Ok(value) })
+        });
+        let owner = space
+            .bind_call(authority().into(), false, call.clone())
+            .unwrap();
+        owner.activate_owner().await.unwrap();
+        assert_eq!(
+            owner.access("crate", None).await.unwrap()["ignored_events"],
+            6
+        );
+        let member = space.bind_call(human.into(), false, call).unwrap();
+        let view = member.access("crate", None).await.unwrap();
+        assert_eq!(view["revision"], 5);
+        assert!(view.get("ignored_events").is_none());
+    }
+
+    #[test]
+    fn trusted_ceiling_takes_the_earlier_of_the_pds_commit_and_now() {
+        let now: chrono::DateTime<chrono::Utc> = "2026-12-15T12:00:00Z".parse().unwrap();
+        let tid = atrium_api::types::string::Tid::from_datetime(
+            atrium_api::types::LimitedU32::try_from(7).unwrap(),
+            "2026-12-15T10:00:00Z".parse().unwrap(),
+        );
+        assert_eq!(
+            tid_time(tid.as_str()),
+            Some("2026-12-15T10:00:00Z".parse().unwrap())
+        );
+        assert_eq!(
+            trusted_ceiling(Some(tid.as_str()), now),
+            "2026-12-15T10:01:00Z"
+                .parse::<chrono::DateTime<chrono::Utc>>()
+                .unwrap()
+        );
+        let later = atrium_api::types::string::Tid::from_datetime(
+            atrium_api::types::LimitedU32::try_from(0).unwrap(),
+            "2026-12-16T00:00:00Z".parse().unwrap(),
+        );
+        assert_eq!(trusted_ceiling(Some(later.as_str()), now), now + CLOCK_SKEW);
+        assert_eq!(trusted_ceiling(Some("not-a-tid"), now), now + CLOCK_SKEW);
+        assert_eq!(trusted_ceiling(None, now), now + CLOCK_SKEW);
     }
 
     #[tokio::test]

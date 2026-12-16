@@ -49,7 +49,7 @@ pub(crate) struct State {
     pub(crate) space_uri: Option<String>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Board {
     #[serde(default)]
     title: String,
@@ -76,12 +76,12 @@ pub(crate) struct Board {
 ///
 /// Writes arrive as events on any board, so the current state is folded from
 /// the revision log in time order rather than in application order.
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub(crate) struct Craft {
     revisions: Vec<CraftRevision>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct CraftRevision {
     #[serde(flatten)]
     edit: CraftEdit,
@@ -93,7 +93,7 @@ struct CraftRevision {
     attribution: Attribution,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum CraftEdit {
     Save {
@@ -264,7 +264,7 @@ fn normalize_repos(repos: Vec<String>) -> Option<Vec<String>> {
     Some(normalized)
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(from = "WorkstreamData")]
 pub(super) struct Workstream {
     pub title: String,
@@ -316,7 +316,7 @@ impl From<WorkstreamData> for Workstream {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct TimelineEntry {
     text: String,
     evidence: Vec<String>,
@@ -324,7 +324,7 @@ pub(super) struct TimelineEntry {
     attribution: Attribution,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Task {
     title: String,
     done: bool,
@@ -332,13 +332,13 @@ pub(super) struct Task {
     attribution: Attribution,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Attribution {
     pub author: String,
     pub at: String,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Milestone {
     pub progress: Progress,
     #[serde(flatten)]
@@ -353,7 +353,7 @@ pub(super) struct Progress {
     pub next_step: String,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Decision {
     pub question: String,
     pub addressed_to: String,
@@ -361,7 +361,7 @@ pub(super) struct Decision {
     pub answer: Option<Answer>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Answer {
     pub text: String,
     #[serde(flatten)]
@@ -384,7 +384,7 @@ pub(crate) struct StatusStyle {
     color: String,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct FutureItem {
     title: String,
     #[serde(default)]
@@ -410,7 +410,7 @@ struct FutureItem {
     blocker: Option<Blocker>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Blocker {
     reason: String,
     needs: Needs,
@@ -431,7 +431,7 @@ pub(super) enum Needs {
 pub(super) const DEFAULT_LEASE_MINUTES: u32 = 30;
 pub(super) const MAX_LEASE_MINUTES: u32 = 240;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct FutureUpdate {
     note: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -986,6 +986,36 @@ impl State {
         at: String,
     ) -> Result<serde_json::Value, Error> {
         self.access_with_owner(token, board_id, change, at, None)
+    }
+
+    /// Applies one replayed change all or nothing. A rejected change may
+    /// already have touched the board (lapsed leases, a status set before a
+    /// later check), so on any error the board, and the Space's crafts when
+    /// the change could edit them, go back to how they were.
+    pub(crate) fn replay_change(
+        &mut self,
+        token: &str,
+        board_id: &str,
+        change: Change,
+        at: String,
+        owner: Option<&str>,
+    ) -> Result<(), Error> {
+        let board = self.boards.get(board_id).cloned();
+        let crafts = matches!(
+            change.operation,
+            Action::SaveCraft { .. } | Action::ArchiveCraft { .. }
+        )
+        .then(|| self.crafts.clone());
+        let result = self.access_with_owner(token, board_id, Some(change), at, owner);
+        if result.is_err() {
+            if let Some(board) = board {
+                self.boards.insert(board_id.to_owned(), board);
+            }
+            if let Some(crafts) = crafts {
+                self.crafts = crafts;
+            }
+        }
+        result.map(drop)
     }
 
     pub(crate) fn access_with_owner(

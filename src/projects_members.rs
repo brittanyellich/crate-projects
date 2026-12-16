@@ -223,6 +223,7 @@ mod tests {
             collection: MEMBER_COLLECTION.into(),
             rkey: did.into(),
             verified_cid: Some(CID.parse().unwrap()),
+            committed_rev: None,
             value: json!({"$type":MEMBER_COLLECTION,"member":did,"role":role,
                 "createdAt":"2026-12-15T00:00:00Z"}),
         }
@@ -279,6 +280,7 @@ mod tests {
             collection: ACCEPTANCE_COLLECTION.into(),
             rkey: "3l2abc".into(),
             verified_cid: Some(CID.parse().unwrap()),
+            committed_rev: None,
             value: json!({"invitation":{"uri":uri,"cid":CID},"acceptedAt":"2026-12-15T00:00:00Z"}),
         };
         let members = effective_members(&space(), &[invited, acceptance], &BTreeMap::new());

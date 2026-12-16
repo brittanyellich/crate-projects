@@ -1740,3 +1740,41 @@ async fn agents_work_the_claim_loop_through_mcp_tools() {
         viewer
     );
 }
+
+#[test]
+fn a_rejected_replayed_change_leaves_the_board_untouched() {
+    let mut crew = crew();
+    let agent = crew.agent.clone();
+    queue(&mut crew, "fix-login", "2026-12-15T10:00:00Z");
+    future(
+        &mut crew.state,
+        &agent,
+        json!({"kind": "lease", "item": "fix-login", "minutes": 20}),
+        "2026-12-15T10:00:00Z",
+    )
+    .unwrap();
+    let before = crew
+        .state
+        .access(&agent, "crate", None, "2026-12-15T10:10:00Z".into())
+        .unwrap();
+    // Reading at 11:00 lapses the lease before the stale revision is refused.
+    let stale = serde_json::from_value::<Change>(json!({
+        "revision": 1, "operation": {"action": "future",
+            "change": {"kind": "lease", "item": "fix-login"}}
+    }))
+    .unwrap();
+    assert_eq!(
+        crew.state
+            .replay_change(&agent, "crate", stale, "2026-12-15T11:00:00Z".into(), None),
+        Err(Error::Conflict)
+    );
+    let after = crew
+        .state
+        .access(&agent, "crate", None, "2026-12-15T10:10:00Z".into())
+        .unwrap();
+    assert_eq!(after, before);
+    assert_eq!(
+        after["future"]["fix-login"]["claimed_by"],
+        crew.agent_did.as_str()
+    );
+}

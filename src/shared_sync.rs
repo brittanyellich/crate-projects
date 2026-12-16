@@ -477,7 +477,9 @@ impl SharedSync {
                 if output.total_bytes > MAX_SNAPSHOT_BYTES || output.rows.len() >= 10_000 {
                     return Err("household snapshot exceeded the application limit".into());
                 }
-                output.rows.push(row.clone());
+                let mut row = row.clone();
+                row.committed_rev = Some(current.head.rev.clone());
+                output.rows.push(row);
             }
             let mut heads = self.project_heads.lock().unwrap();
             if heads.len() >= MAX_CACHED_REPOS && !heads.contains_key(&key) {
@@ -539,6 +541,7 @@ impl SharedSync {
                     collection: record.collection,
                     rkey: record.rkey,
                     verified_cid: Some(atrium_api::types::string::Cid::new(*record.cid)),
+                    committed_rev: None,
                     value: serde_json::to_value(value)
                         .map_err(|_| "could not decode verified household record")?,
                 });
@@ -582,6 +585,7 @@ fn project_rows(
                 collection: record.collection,
                 rkey: record.rkey,
                 verified_cid: Some(atrium_api::types::string::Cid::new(*record.cid)),
+                committed_rev: None,
                 value: serde_json::to_value(value)
                     .map_err(|_| "could not decode verified household record")?,
             },
@@ -629,6 +633,7 @@ fn apply_project_ops(
                 collection: op.collection.clone(),
                 rkey: op.rkey.clone(),
                 verified_cid: Some(atrium_api::types::string::Cid::new(*encoded.cid)),
+                committed_rev: None,
                 value: value.clone(),
             },
         );

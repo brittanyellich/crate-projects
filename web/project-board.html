@@ -317,6 +317,10 @@
   .chat-link[hidden] { display: none; }
   .form-error { color: #a03434; }
   [data-theme="dark"] .chat-link { background: #262335; border-color: #403b54; color: #e7e2f6; }
+  .ignored-note { display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 999px; font-size: 12px; color: #6b6585; background: #efedf6; cursor: help; white-space: nowrap; }
+  .ignored-note .ui-icon { width: 14px; height: 14px; }
+  .ignored-note:focus-visible { outline: 2px solid #6d5bd0; outline-offset: 2px; }
+  [data-theme="dark"] .ignored-note { color: #b4aecb; background: #2a2639; }
   [data-theme="dark"] .form-error { color: #f0a6a6; }
   .agent-tag { padding: 2px 6px; border-radius: 6px; background: #e9e4fc; color: #413383; font-size: .75rem; }
   .metadata { border-top: 1px solid #efedf5; padding-top: 9px; margin-top: 10px; }
@@ -622,6 +626,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
       </div>
     </div>
     <div id="board-actions" class="actions" hidden>
+      <span id="ignored-events" class="ignored-note" tabindex="0" hidden title="Changes written outside Projects that broke the board’s rules were skipped."><svg class="ui-icon small" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 8v5M12 16h.01"/></svg><span></span></span>
       <a id="open-chat" class="chat-link" target="_blank" rel="noopener noreferrer" hidden><svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12Z"/></svg>Open chat</a>
       <details id="add-menu" class="menu" hidden>
         <summary class="add-trigger"><svg class="ui-icon" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><use href="#lucide-plus"></use></svg>Add<svg class="ui-icon small" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><use href="#lucide-chevron-down"></use></svg></summary>
@@ -1377,6 +1382,13 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
     for (const lane of document.querySelectorAll('.cards')) lane.replaceChildren();
     element('project-picker').hidden = false;
     element('board-actions').hidden = false;
+    const ignored = element('ignored-events');
+    ignored.hidden = !(snapshot.ignored_events > 0);
+    if (!ignored.hidden) {
+      const label = snapshot.ignored_events + (snapshot.ignored_events === 1 ? ' event ignored' : ' events ignored');
+      ignored.lastElementChild.textContent = label;
+      ignored.setAttribute('aria-label', label + '. ' + ignored.title);
+    }
     const canCreate = snapshot.participants.some(member => member.did === snapshot.viewer && member.role === 'human');
     element('add-workstream').hidden = !canCreate;
     if (canCreate) {

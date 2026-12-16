@@ -572,6 +572,7 @@ fn snapshot_validates_declared_record_keys_without_restricting_space_keys() {
             collection: collection.into(),
             rkey: rkey.into(),
             verified_cid: None,
+            committed_rev: None,
             value: value.clone(),
         };
         assert_eq!(
@@ -589,6 +590,7 @@ fn snapshot_validates_declared_record_keys_without_restricting_space_keys() {
             collection: "com.example.other".into(),
             rkey: "named-record".into(),
             verified_cid: None,
+            committed_rev: None,
             value: json!({"$type":"com.example.other"}),
         }])
         .unwrap();
