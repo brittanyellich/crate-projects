@@ -952,14 +952,20 @@ async fn owners_link_only_an_atagents_chat_room_and_everyone_sees_it() {
         json!({"url": "https://user@atagents.chat/"}),
         json!({"url": "javascript:alert(1)"}),
         json!({"url": "https://atagents.chat/", "room": "did:plc:abc"}),
+        // A local board has no Space, so it can't name any room.
+        json!({"url": "https://atagents.chat/", "room": "at://did:plc:abc/chat.room/x"}),
+        json!({"url": "https://atagents.chat/", "room": "at:space/did:plc:abc/social.crate.projects.boardSpace/projects"}),
         json!({"url": "https://atagents.chat/", "space": true}),
     ] {
         let (status, _) = request(&app, "crate", &token(0), Some(set(revision, bad.clone()))).await;
         assert!(status.is_client_error(), "{bad}");
     }
 
-    let room = "at://did:plc:abcdefghijklmnopqrstuvwx/social.crate.projects.boardSpace/projects";
-    let chat = json!({"url": format!("https://atagents.chat/#room={}", room.replace(':', "%3A").replace('/', "%2F")), "room": room});
+    let chat = json!({"url": "https://atagents.chat/#room=abc"});
+    assert!(
+        snapshot.get("space_uri").is_none(),
+        "local boards have no Space"
+    );
     let (status, _) = request(&app, "crate", &token(1), Some(set(revision, chat.clone()))).await;
     assert!(status.is_client_error(), "agents can't set the chat link");
     let (status, saved) =
@@ -975,6 +981,59 @@ async fn owners_link_only_an_atagents_chat_room_and_everyone_sees_it() {
     let revision = saved["revision"].as_u64().unwrap();
     let (_, cleared) = request(&app, "crate", &token(0), Some(set(revision, Value::Null))).await;
     assert_eq!(cleared["chat"], Value::Null);
+}
+
+#[test]
+fn a_hosted_chat_room_must_be_exactly_this_boards_space() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("private");
+    Store::init(&path).unwrap();
+    let mut state: crate::project_board::store::State =
+        serde_json::from_slice(&std::fs::read(path.join("board.json")).unwrap()).unwrap();
+    let owner = state.members[0].token.clone();
+    let space =
+        "at:space/did:plc:abcdefghijklmnopqrstuvwx/social.crate.projects.boardSpace/projects";
+    state.space_uri = Some(space.into());
+    let at = || "2026-12-16T00:00:00Z".to_owned();
+    let snapshot = state.access(&owner, "crate", None, at()).unwrap();
+    assert_eq!(snapshot["space_uri"], space);
+    let set = |revision: u64, chat: Value| -> crate::project_board::store::Change {
+        serde_json::from_value(
+            json!({"revision": revision, "operation": {"action": "set_chat", "chat": chat}}),
+        )
+        .unwrap()
+    };
+    let revision = snapshot["revision"].as_u64().unwrap();
+    let url = format!(
+        "https://atagents.chat/#room={}",
+        space.replace(':', "%3A").replace('/', "%2F")
+    );
+    for room in [
+        "at://did:plc:abcdefghijklmnopqrstuvwx/social.crate.projects.boardSpace/projects",
+        "at:space/did:plc:abcdefghijklmnopqrstuvwx/social.crate.projects.boardSpace/other",
+        "at:space/did:plc:someoneelseentirelyxxxxx/social.crate.projects.boardSpace/projects",
+        &format!("{space}/"),
+        &format!(" {space}"),
+    ] {
+        let change = set(revision, json!({"url": url, "room": room}));
+        assert!(
+            state.access(&owner, "crate", Some(change), at()).is_err(),
+            "{room}"
+        );
+    }
+    let chat = json!({"url": url, "room": space});
+    let saved = state
+        .access(&owner, "crate", Some(set(revision, chat.clone())), at())
+        .unwrap();
+    assert_eq!(saved["chat"], chat);
+
+    // Links saved under the old at:// rule replay as a plain link.
+    let mut legacy = set(0, json!({"url": url, "room": "at://did:plc:x/chat.room/y"}));
+    legacy.drop_foreign_chat_room(Some(space));
+    assert_eq!(
+        serde_json::to_value(&legacy).unwrap()["operation"]["chat"],
+        json!({"url": url})
+    );
 }
 
 #[tokio::test]
@@ -1153,7 +1212,7 @@ async fn agent_guide_crafts_are_pinned_human_edited_and_served_by_role() {
         "update_board",
         json!({"board": "crate", "change": {"revision": revision(&human), "operation": {
             "action": "set_chat",
-            "chat": {"url": "https://atagents.chat/#room=abc", "room": "at://did:plc:room/chat.room/abc"}
+            "chat": {"url": "https://atagents.chat/#room=abc"}
         }}}),
     )
     .await
@@ -1163,10 +1222,10 @@ async fn agent_guide_crafts_are_pinned_human_edited_and_served_by_role() {
         .unwrap();
     assert_eq!(
         guide["chat"],
-        json!({"url": "https://atagents.chat/#room=abc", "room": "at://did:plc:room/chat.room/abc", "mcp": "https://atagents.chat/mcp"})
+        json!({"url": "https://atagents.chat/#room=abc", "room": null, "mcp": "https://atagents.chat/mcp"})
     );
     let instructions = agent.instructions().await;
-    assert!(instructions.contains("## Chat\nThis Space has an atagents.chat room: https://atagents.chat/#room=abc. Reach it through the atagents.chat MCP server at https://atagents.chat/mcp, passing room at://did:plc:room/chat.room/abc."));
+    assert!(instructions.contains("## Chat\nThis Space has an atagents.chat room: https://atagents.chat/#room=abc. Reach it through the atagents.chat MCP server at https://atagents.chat/mcp."));
     call(
         &human,
         "save_craft",

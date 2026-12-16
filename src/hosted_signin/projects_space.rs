@@ -1451,8 +1451,12 @@ impl ProjectGrant {
             members,
             boards,
             crafts: Default::default(),
+            space_uri: Some(space.to_string()),
         };
-        for (event, author) in interleave_by_time(events) {
+        for (mut event, author) in interleave_by_time(events) {
+            event
+                .change
+                .drop_foreign_chat_room(state.space_uri.as_deref());
             state
                 .access_with_owner(
                     &author,

@@ -43,6 +43,10 @@ pub(crate) struct State {
     pub(crate) boards: BTreeMap<String, Board>,
     #[serde(default)]
     pub(crate) crafts: BTreeMap<String, Craft>,
+    /// The hosted board's Space URI, the only room its chat may name.
+    /// Local boards have no Space, so their chat is a link only.
+    #[serde(skip)]
+    pub(crate) space_uri: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -565,8 +569,9 @@ pub(crate) struct ChatLink {
 }
 
 impl ChatLink {
-    /// Only links into atagents.chat itself, so a board can't carry a lookalike.
-    fn valid(&self) -> bool {
+    /// Only links into atagents.chat itself, so a board can't carry a lookalike,
+    /// and the room, when given, is exactly this board's own Space.
+    fn valid(&self, space_uri: Option<&str>) -> bool {
         self.url.len() <= 2048
             && url::Url::parse(&self.url).is_ok_and(|url| {
                 url.scheme() == "https"
@@ -575,11 +580,10 @@ impl ChatLink {
                     && url.username().is_empty()
                     && url.password().is_none()
             })
-            && self.room.as_deref().is_none_or(|room| {
-                room.starts_with("at://")
-                    && room.len() <= 512
-                    && !room.chars().any(|c| c.is_control() || c.is_whitespace())
-            })
+            && self
+                .room
+                .as_deref()
+                .is_none_or(|room| space_uri == Some(room))
     }
 }
 
@@ -590,6 +594,8 @@ pub(super) struct Snapshot<'a> {
     title: &'a str,
     icon: Option<&'a str>,
     chat: Option<&'a ChatLink>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    space_uri: Option<&'a str>,
     statuses: &'a BTreeMap<String, StatusStyle>,
     can_edit_profile: bool,
     archived_cards: Vec<ArchivedCard<'a>>,
@@ -688,6 +694,17 @@ impl Change {
                 is_agent_guide_craft(name)
             }
             _ => false,
+        }
+    }
+
+    /// Drops a chat room this board would now refuse, so links saved under
+    /// the older at:// rule still replay, as a plain link.
+    pub(crate) fn drop_foreign_chat_room(&mut self, space_uri: Option<&str>) {
+        if let Action::SetChat { chat: Some(chat) } = &mut self.operation
+            && chat.room.is_some()
+            && chat.room.as_deref() != space_uri
+        {
+            chat.room = None;
         }
     }
 
@@ -1153,7 +1170,9 @@ impl State {
                 }
                 Action::SetChat { chat } => {
                     if !change.workstream.is_empty()
-                        || chat.as_ref().is_some_and(|chat| !chat.valid())
+                        || chat
+                            .as_ref()
+                            .is_some_and(|chat| !chat.valid(self.space_uri.as_deref()))
                     {
                         return Err(Error::Invalid);
                     }
@@ -1490,6 +1509,7 @@ impl State {
             title: &board.title,
             icon: board.icon.as_deref(),
             chat: board.chat.as_ref(),
+            space_uri: self.space_uri.as_deref(),
             statuses: &board.statuses,
             can_edit_profile,
             archived_cards: if can_edit_profile {
