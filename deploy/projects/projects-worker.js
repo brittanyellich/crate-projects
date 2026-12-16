@@ -23,6 +23,10 @@ const policyStoreKey = "projects-owner-policy-v1";
 const maxPolicyGrantBytes = 64 * 1024;
 const maxFirstSeenBytes = 4 * 1024 * 1024;
 const firstSeenMarker = "first-seen-epoch-v1";
+// One key per Space that has cut over, kept outside the SQL tables so losing
+// them can't make a Space look new.
+const firstSeenCutover = "first-seen-cutover-v1";
+const firstSeenStagingTtl = 60 * 60 * 1000;
 
 export class ProjectsPolicyStore extends WorkerEntrypoint {
   async fetch(request) {
@@ -104,13 +108,22 @@ export class ProjectsPolicyStore extends WorkerEntrypoint {
     } catch {
       return new Response(null, { status: 400, headers });
     }
-    if (!Array.isArray(body?.keys) || body.keys.some(key =>
-      ["repo", "collection", "rkey", "cid"].some(field => typeof key?.[field] !== "string") ||
-      (key.role !== undefined && typeof key.role !== "string"))) {
-      return new Response(null, { status: 400, headers });
-    }
+    const validKeys = keys => Array.isArray(keys) && keys.every(key =>
+      ["repo", "collection", "rkey", "cid"].every(field => typeof key?.[field] === "string") &&
+      (key.role === undefined || typeof key.role === "string"));
+    const digest = value => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+    const count = value => Number.isInteger(value) && value >= 0 && value < 100000;
+    const valid = {
+      round: () => validKeys(body.keys),
+      manifest: () => digest(body.snapshot) && digest(body.hash) && count(body.chunks) && body.chunks > 0,
+      stage: () => digest(body.snapshot) && count(body.chunk) && validKeys(body.keys),
+      publish: () => digest(body.snapshot),
+    }[body?.op];
+    if (!valid?.()) return new Response(null, { status: 400, headers });
     const reply = await this.env.PROJECTS.getByName("project.crate.social").recordFirstSeen(spaceId, {
-      keys: body.keys, complete: body.complete === true, known: body.known === true, known_in_index: body.known_in_index === true,
+      op: body.op, keys: body.keys ?? [], complete: body.complete === true, known: body.known === true,
+      known_in_index: body.known_in_index === true, snapshot: body.snapshot, chunks: body.chunks,
+      chunk: body.chunk, hash: body.hash,
     });
     return reply ? new Response(JSON.stringify(reply), { headers }) : new Response(null, { status: 503, headers });
   }
@@ -137,75 +150,133 @@ export class ProjectsContainer extends DurableObject {
     });
   }
 
-  // First-seen times for Projects records (option C of the lease-time design):
-  // one batch per verified round, one time from this object's clock, in one
-  // transaction. Returns null while a point-in-time restore is being applied.
-  async recordFirstSeen(spaceId, { keys, complete, known, known_in_index: knownInIndex }) {
+  // First-seen times for Projects records (option C of the lease-time design).
+  // After a Space's cutover, each round is one batch: one time from this
+  // object's clock, in one transaction. The first snapshot is staged in chunks
+  // under a manifest and published in one transaction. Recovery is
+  // operator-only (deploy/projects/README.md); nothing here restores or resets.
+  async recordFirstSeen(spaceId, request) {
     const storage = this.ctx.storage;
     const sql = storage.sql;
+    const now = Date.now();
     const marked = await storage.get(firstSeenMarker);
-    const hasMeta = sql.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta'").toArray().length;
-    const restoreTo = hasMeta ? sql.exec("SELECT value FROM meta WHERE key = 'restore_to_ms'").toArray()[0]?.value : undefined;
-    if (restoreTo !== undefined) {
-      // An operator asked for point-in-time recovery (see deploy/projects/README.md).
-      sql.exec("DELETE FROM meta WHERE key = 'restore_to_ms'");
-      const undo = await storage.getCurrentBookmark();
-      const bookmark = await storage.getBookmarkForTime(Number(restoreTo));
-      await storage.onNextSessionRestoreBookmark(bookmark);
-      console.log(`projects first-seen: restoring to ${restoreTo} (bookmark ${bookmark}); undo bookmark ${undo}`);
-      this.ctx.abort();
-      return null;
-    }
-    const reply = storage.transactionSync(() => {
-      const missing = !sql.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'first_seen'").toArray().length;
-      if (missing) {
+    const cutKey = `${firstSeenCutover}:${spaceId}`;
+    const wasCut = await storage.get(cutKey);
+    const { epoch, origin } = storage.transactionSync(() => {
+      if (!sql.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'first_seen'").toArray().length) {
         sql.exec(`CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS space_cutover (space_id TEXT PRIMARY KEY, cutover_ms INTEGER, reset_ms INTEGER, next_batch INTEGER NOT NULL DEFAULT 1);
           CREATE TABLE first_seen (space_id TEXT NOT NULL, repo TEXT NOT NULL, collection TEXT NOT NULL, rkey TEXT NOT NULL, cid TEXT NOT NULL,
             seen_ms INTEGER NOT NULL, batch INTEGER NOT NULL, legacy INTEGER NOT NULL, member_role TEXT,
-            PRIMARY KEY (space_id, repo, collection, rkey, cid))`);
+            PRIMARY KEY (space_id, repo, collection, rkey, cid));
+          CREATE TABLE IF NOT EXISTS first_seen_staging (space_id TEXT NOT NULL, snapshot TEXT NOT NULL, repo TEXT NOT NULL, collection TEXT NOT NULL,
+            rkey TEXT NOT NULL, cid TEXT NOT NULL, member_role TEXT, created_ms INTEGER NOT NULL,
+            PRIMARY KEY (space_id, snapshot, repo, collection, rkey, cid));
+          CREATE TABLE IF NOT EXISTS first_seen_chunk (space_id TEXT NOT NULL, snapshot TEXT NOT NULL, chunk INTEGER NOT NULL, created_ms INTEGER NOT NULL,
+            PRIMARY KEY (space_id, snapshot, chunk));
+          CREATE TABLE IF NOT EXISTS first_seen_manifest (space_id TEXT NOT NULL, snapshot TEXT NOT NULL, chunks INTEGER NOT NULL, hash TEXT NOT NULL,
+            created_ms INTEGER NOT NULL, PRIMARY KEY (space_id, snapshot))`);
         sql.exec("INSERT OR REPLACE INTO meta VALUES ('table_epoch', ?), ('origin', ?)", crypto.randomUUID(), marked ? "recreated" : "fresh");
         if (marked) console.error("projects first-seen: tables were missing and have been recreated; Spaces with history fail closed");
       }
-      const meta = Object.fromEntries(sql.exec("SELECT key, value FROM meta").toArray().map(row => [row.key, row.value]));
-      const epoch = meta.table_epoch;
-      const now = Date.now();
-      const insert = (key, batch, legacy) => sql.exec(
-        "INSERT OR IGNORE INTO first_seen VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        spaceId, key.repo, key.collection, key.rkey, key.cid, now, batch, legacy ? 1 : 0, key.role ?? null);
-      const cutover = sql.exec("SELECT cutover_ms, reset_ms, next_batch FROM space_cutover WHERE space_id = ?", spaceId).toArray()[0];
-      if (!cutover || cutover.cutover_ms === null) {
-        if (!cutover && (known || (meta.origin === "recreated" && knownInIndex))) return { status: "lost", epoch };
-        if (!complete) return { status: "pending", epoch };
-        // Cutover: this complete round is the legacy history.
-        sql.exec("DELETE FROM first_seen WHERE space_id = ?", spaceId);
-        for (const key of keys) insert(key, 0, true);
-        sql.exec("INSERT OR REPLACE INTO space_cutover VALUES (?, ?, ?, 1)", spaceId, now, cutover?.reset_ms ?? null);
-        console.log(`projects first-seen: ${spaceId} cut over at ${now}${cutover ? " after an operator reset" : ""}`);
-      } else {
-        const exists = key => sql.exec(
-          "SELECT 1 FROM first_seen WHERE space_id = ? AND repo = ? AND collection = ? AND rkey = ? AND cid = ?",
-          spaceId, key.repo, key.collection, key.rkey, key.cid).toArray().length;
-        const fresh = keys.filter(key => !exists(key));
-        if (fresh.length) {
-          for (const key of fresh) insert(key, cutover.next_batch, false);
-          sql.exec("UPDATE space_cutover SET next_batch = next_batch + 1 WHERE space_id = ?", spaceId);
-        }
+      // Abandoned snapshots expire.
+      for (const table of ["first_seen_staging", "first_seen_chunk", "first_seen_manifest"]) {
+        sql.exec(`DELETE FROM ${table} WHERE created_ms < ?`, now - firstSeenStagingTtl);
       }
-      const { cutover_ms, reset_ms } = sql.exec("SELECT cutover_ms, reset_ms FROM space_cutover WHERE space_id = ?", spaceId).one();
+      const meta = Object.fromEntries(sql.exec("SELECT key, value FROM meta").toArray().map(row => [row.key, row.value]));
+      return { epoch: meta.table_epoch, origin: meta.origin };
+    });
+    if (!marked) await storage.put(firstSeenMarker, true);
+    const cutover = () => sql.exec("SELECT cutover_ms, reset_ms, next_batch FROM space_cutover WHERE space_id = ?", spaceId).toArray()[0];
+    const dropSnapshot = snapshot => {
+      for (const table of ["first_seen_staging", "first_seen_chunk", "first_seen_manifest"]) {
+        sql.exec(`DELETE FROM ${table} WHERE space_id = ? AND snapshot = ?`, spaceId, snapshot);
+      }
+    };
+    switch (request.op) {
+      case "manifest":
+        storage.transactionSync(() => sql.exec(
+          "INSERT OR REPLACE INTO first_seen_manifest VALUES (?, ?, ?, ?, ?)", spaceId, request.snapshot, request.chunks, request.hash, now));
+        return { status: "staged", epoch };
+      case "stage":
+        storage.transactionSync(() => {
+          sql.exec("INSERT OR IGNORE INTO first_seen_chunk VALUES (?, ?, ?, ?)", spaceId, request.snapshot, request.chunk, now);
+          for (const key of request.keys) {
+            sql.exec("INSERT OR IGNORE INTO first_seen_staging VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+              spaceId, request.snapshot, key.repo, key.collection, key.rkey, key.cid, key.role ?? null, now);
+          }
+        });
+        return { status: "staged", epoch };
+      case "publish": {
+        const staged = sql.exec(
+          "SELECT repo, collection, rkey, cid, member_role FROM first_seen_staging WHERE space_id = ? AND snapshot = ? ORDER BY repo, collection, rkey, cid",
+          spaceId, request.snapshot).toArray();
+        const text = staged.map(row => [row.repo, row.collection, row.rkey, row.cid, row.member_role ?? ""].map(field => `${field}\n`).join("")).join("");
+        const hash = [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)))]
+          .map(byte => byte.toString(16).padStart(2, "0")).join("");
+        const reply = storage.transactionSync(() => {
+          const current = cutover();
+          if (current && current.cutover_ms !== null) {
+            dropSnapshot(request.snapshot);
+            return { status: "published", epoch };
+          }
+          if (!current && wasCut) return { status: "lost", epoch };
+          const manifest = sql.exec("SELECT chunks, hash FROM first_seen_manifest WHERE space_id = ? AND snapshot = ?", spaceId, request.snapshot).toArray()[0];
+          if (!manifest) return { status: "incomplete", epoch };
+          const chunks = sql.exec("SELECT COUNT(*) AS n FROM first_seen_chunk WHERE space_id = ? AND snapshot = ? AND chunk < ?",
+            spaceId, request.snapshot, manifest.chunks).one().n;
+          if (chunks !== manifest.chunks) return { status: "incomplete", epoch };
+          const recount = sql.exec("SELECT COUNT(*) AS n FROM first_seen_staging WHERE space_id = ? AND snapshot = ?", spaceId, request.snapshot).one().n;
+          if (recount !== staged.length || hash !== manifest.hash) {
+            dropSnapshot(request.snapshot);
+            return { status: "mismatch", epoch };
+          }
+          sql.exec("DELETE FROM first_seen WHERE space_id = ?", spaceId);
+          sql.exec(`INSERT INTO first_seen SELECT space_id, repo, collection, rkey, cid, ?, 0, 1, member_role
+            FROM first_seen_staging WHERE space_id = ? AND snapshot = ?`, now, spaceId, request.snapshot);
+          sql.exec("INSERT OR REPLACE INTO space_cutover VALUES (?, ?, ?, 1)", spaceId, now, current?.reset_ms ?? null);
+          dropSnapshot(request.snapshot);
+          console.log(`projects first-seen: ${spaceId} cut over at ${now} (${staged.length} keys)${current ? " after an operator reset" : ""}`);
+          return { status: "published", epoch, cut: true };
+        });
+        if (reply.cut || (reply.status === "published" && !wasCut)) await storage.put(cutKey, true);
+        delete reply.cut;
+        return reply;
+      }
+    }
+    const { keys, complete, known, known_in_index: knownInIndex } = request;
+    const reply = storage.transactionSync(() => {
+      const current = cutover();
+      if (!current) {
+        if (wasCut || known || (origin === "recreated" && knownInIndex)) return { status: "lost", epoch };
+        return { status: complete ? "needs_snapshot" : "pending", epoch };
+      }
+      if (current.cutover_ms === null) return { status: complete ? "needs_snapshot" : "pending", epoch };
+      const find = key => sql.exec(
+        "SELECT * FROM first_seen WHERE space_id = ? AND repo = ? AND collection = ? AND rkey = ? AND cid = ?",
+        spaceId, key.repo, key.collection, key.rkey, key.cid).toArray()[0];
+      const fresh = keys.filter(key => !find(key));
+      if (fresh.length) {
+        for (const key of fresh) {
+          sql.exec("INSERT OR IGNORE INTO first_seen VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)",
+            spaceId, key.repo, key.collection, key.rkey, key.cid, now, current.next_batch, key.role ?? null);
+        }
+        sql.exec("UPDATE space_cutover SET next_batch = next_batch + 1 WHERE space_id = ?", spaceId);
+      }
       const row = stored => ({
         repo: stored.repo, collection: stored.collection, rkey: stored.rkey, cid: stored.cid,
         seen_ms: stored.seen_ms, batch: stored.batch, legacy: stored.legacy === 1,
         ...(stored.member_role === null ? {} : { role: stored.member_role }),
       });
-      const rows = keys.flatMap(key => sql.exec(
-        "SELECT * FROM first_seen WHERE space_id = ? AND repo = ? AND collection = ? AND rkey = ? AND cid = ?",
-        spaceId, key.repo, key.collection, key.rkey, key.cid).toArray().map(row));
       const members = sql.exec(
         "SELECT * FROM first_seen WHERE space_id = ? AND collection = 'social.crate.projects.member'", spaceId).toArray().map(row);
-      return { status: "ok", epoch, cutover_ms, reset_ms, rows, members };
+      return {
+        status: "ok", epoch, cutover_ms: current.cutover_ms, reset_ms: current.reset_ms,
+        rows: keys.map(find).filter(Boolean).map(row), members,
+      };
     });
-    if (!marked) await storage.put(firstSeenMarker, true);
+    // Repairs a cutover whose marker write was interrupted.
+    if (reply.status === "ok" && !wasCut) await storage.put(cutKey, true);
     return reply;
   }
 

@@ -1603,6 +1603,19 @@ impl ProjectGrant {
         if change.as_ref().is_some_and(Change::edits_agent_guide) && !can_edit_agent_guide {
             return Err(BoardError::Forbidden);
         }
+        // A retry of a write whose record already landed (its reply was
+        // lost): answer with the board as it is, without writing again.
+        let change = change.filter(|change| {
+            let rkey = format!("{board}-{}", change.revision);
+            let sent = serde_json::to_value(change).ok();
+            !rows.iter().any(|row| {
+                row.repo == self.actor
+                    && row.collection == COLLECTION
+                    && row.rkey == rkey
+                    && times.of(row).is_some()
+                    && Some(&row.value["event"]["change"]) == sent.as_ref()
+            })
+        });
         let (mut state, ignored) = self.replay_records(rows, &times)?;
         let at = chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now()).to_rfc3339();
         let before = state.access(&self.actor, board, None, at.clone())?["revision"].as_u64();
@@ -2001,8 +2014,12 @@ impl ProjectGrant {
         };
         #[cfg(test)]
         if let Some(row) = fixture {
-            self.space.timing.record_live(&space, &row).await;
-            return Ok(());
+            return self
+                .space
+                .timing
+                .record_live(&space, &row)
+                .await
+                .map_err(|refusal| refusal.error());
         }
         let created = (self.call)(
             "com.atproto.space.createRecord", Method::POST,
@@ -2013,18 +2030,25 @@ impl ProjectGrant {
         {
             return Err(BoardError::Storage);
         }
-        // Accepted: time it now, as its own batch.
-        if let Some(cid) = created["cid"].as_str().and_then(|cid| cid.parse().ok()) {
-            let row = crate_projects::shared::SharedRecord {
-                repo: self.actor.clone(),
-                collection: collection.into(),
-                rkey: key.into(),
-                verified_cid: Some(cid),
-                value: record,
-            };
-            self.space.timing.record_live(&space, &row).await;
-        }
-        Ok(())
+        // Accepted by the PDS: time it as its own batch before reporting
+        // success. If that fails the client gets a retryable 503, and the
+        // record stays unapplied until a later round times it.
+        let cid = created["cid"]
+            .as_str()
+            .and_then(|cid| cid.parse().ok())
+            .ok_or(BoardError::TimingUnavailable)?;
+        let row = crate_projects::shared::SharedRecord {
+            repo: self.actor.clone(),
+            collection: collection.into(),
+            rkey: key.into(),
+            verified_cid: Some(cid),
+            value: record,
+        };
+        self.space
+            .timing
+            .record_live(&space, &row)
+            .await
+            .map_err(|refusal| refusal.error())
     }
 }
 
@@ -3476,7 +3500,7 @@ mod tests {
                     assert_eq!(body["rkey"], "catalog");
                     state.1 = Some(body["record"].clone());
                     Ok(
-                        json!({"uri":format!("{uri}/{}/{COLLECTION}/catalog", authority()),"cid":"test"}),
+                        json!({"uri":format!("{uri}/{}/{COLLECTION}/catalog", authority()),"cid":"QmYwAPJzv5CZsnAzt8auVZRnGi2C7HHtT2pVnqAeAYwvyy"}),
                     )
                 }
                 "com.atproto.space.listSpaces" => {
@@ -4195,10 +4219,10 @@ mod tests {
             );
         }
 
-        #[tokio::test]
-        async fn concurrent_rounds_give_each_key_one_time() {
-            let store = Arc::new(MemoryStore::default());
-            let key = |rkey: &str| first_seen::NewKey {
+        const SPACE: &str = "at:space/did:plc:aaaaaaaaaaaaaaaaaaaaaaaa/x/timing";
+
+        fn new_key(rkey: &str) -> first_seen::NewKey {
+            first_seen::NewKey {
                 key: first_seen::Key {
                     repo: ADMIN.into(),
                     collection: COLLECTION.into(),
@@ -4206,28 +4230,60 @@ mod tests {
                     cid: "c".into(),
                 },
                 role: None,
-            };
-            let request = |keys: Vec<first_seen::NewKey>| first_seen::Request {
-                keys,
-                complete: true,
-                known: false,
-                known_in_index: false,
-            };
-            store.record("s", &request(vec![key("a")])).await.unwrap();
-            *store.clock.lock().unwrap() = Some(1_000);
+            }
+        }
+
+        fn records(count: usize) -> Vec<SharedRecord> {
+            (0..count)
+                .map(|index| {
+                    let value = json!({"index": index});
+                    SharedRecord {
+                        repo: ADMIN.into(),
+                        collection: COLLECTION.into(),
+                        rkey: format!("crate-{index}"),
+                        verified_cid: Some(fixture_cid(&value)),
+                        value,
+                    }
+                })
+                .collect()
+        }
+
+        /// A Timing with chunks small enough that ten records need several.
+        fn chunked() -> (Arc<MemoryStore>, Arc<first_seen::Timing>, usize) {
+            let store = Arc::new(MemoryStore::default());
+            let timing = first_seen::Timing::new(store.clone());
+            timing.set_chunk_bytes(400);
+            let keys: Vec<_> = records(10)
+                .iter()
+                .filter_map(first_seen::Key::of)
+                .map(|key| first_seen::NewKey { key, role: None })
+                .collect();
+            let count = first_seen::chunks(keys, 400).len();
+            assert!(count > 2, "the test needs several chunks");
+            (store, timing, count)
+        }
+
+        fn tables(store: &MemoryStore) -> first_seen::Tables {
+            store.snapshot().0.expect("tables exist")
+        }
+
+        #[tokio::test]
+        async fn concurrent_rounds_give_each_key_one_time() {
+            let store = Arc::new(MemoryStore::default());
+            let timing = first_seen::Timing::new(store.clone());
+            timing.round(SPACE, records(1), true, false).await.unwrap();
+            let id = first_seen::space_id(SPACE);
             let (left, right) = (
-                request(vec![key("b"), key("c")]),
-                request(vec![key("c"), key("b")]),
+                first_seen::Request::round(vec![new_key("b"), new_key("c")], true, true, false),
+                first_seen::Request::round(vec![new_key("c"), new_key("b")], true, true, false),
             );
-            let left = store.record("s", &left);
-            let right = store.record("s", &right);
-            let (left, right) = tokio::join!(left, right);
+            let (left, right) = tokio::join!(store.record(&id, &left), store.record(&id, &right));
             let rows = |reply: first_seen::Reply| match reply {
                 first_seen::Reply::Ok { rows, .. } => rows
                     .into_iter()
                     .map(|row| (row.key.rkey, row.seen))
                     .collect::<BTreeMap<_, _>>(),
-                _ => panic!("not timed"),
+                other => panic!("not timed: {other:?}"),
             };
             let (left, right) = (rows(left.unwrap()), rows(right.unwrap()));
             assert_eq!(left, right);
@@ -4237,20 +4293,272 @@ mod tests {
         #[tokio::test]
         async fn a_partial_first_round_does_not_cut_over() {
             let store = MemoryStore::default();
-            let request = |complete| first_seen::Request {
-                keys: vec![],
-                complete,
-                known: false,
-                known_in_index: false,
-            };
+            let round = |complete| first_seen::Request::round(vec![], complete, false, false);
             assert!(matches!(
-                store.record("s", &request(false)).await.unwrap(),
+                store.record("s", &round(false)).await.unwrap(),
                 first_seen::Reply::Pending { .. }
             ));
             assert!(matches!(
-                store.record("s", &request(true)).await.unwrap(),
-                first_seen::Reply::Ok { .. }
+                store.record("s", &round(true)).await.unwrap(),
+                first_seen::Reply::NeedsSnapshot { .. }
             ));
+            assert_eq!(tables(&store).cutover_ms("s"), None);
+        }
+
+        #[tokio::test]
+        async fn a_retried_snapshot_chunk_is_idempotent() {
+            let (store, timing, _) = chunked();
+            store.fault("stage", 1, true);
+            assert_eq!(
+                timing.round(SPACE, records(10), true, false).await.err(),
+                Some(BoardError::TimingUnavailable)
+            );
+            let id = first_seen::space_id(SPACE);
+            assert_eq!(tables(&store).cutover_ms(&id), None);
+            assert_eq!(tables(&store).legacy_rows(&id), 0, "nothing exposed");
+            timing.round(SPACE, records(10), true, false).await.unwrap();
+            assert_eq!(tables(&store).legacy_rows(&id), 10);
+            assert_eq!(tables(&store).staged(), 0, "staging cleaned up");
+        }
+
+        #[tokio::test]
+        async fn a_failed_final_chunk_exposes_nothing() {
+            let (store, timing, count) = chunked();
+            store.fault("stage", count - 1, false);
+            assert!(timing.round(SPACE, records(10), true, false).await.is_err());
+            let id = first_seen::space_id(SPACE);
+            assert_eq!(tables(&store).legacy_rows(&id), 0);
+            assert!(matches!(
+                store
+                    .record(&id, &first_seen::Request::round(vec![], true, false, false))
+                    .await
+                    .unwrap(),
+                first_seen::Reply::NeedsSnapshot { .. }
+            ));
+            timing.round(SPACE, records(10), true, false).await.unwrap();
+            assert_eq!(tables(&store).legacy_rows(&id), 10);
+        }
+
+        #[tokio::test]
+        async fn a_failed_publish_exposes_nothing() {
+            let (store, timing, _) = chunked();
+            store.fault("publish", 0, false);
+            assert!(timing.round(SPACE, records(10), true, false).await.is_err());
+            let id = first_seen::space_id(SPACE);
+            assert_eq!(tables(&store).cutover_ms(&id), None);
+            assert_eq!(tables(&store).legacy_rows(&id), 0);
+            timing.round(SPACE, records(10), true, false).await.unwrap();
+            assert_eq!(tables(&store).legacy_rows(&id), 10);
+        }
+
+        #[tokio::test]
+        async fn a_manifest_mismatch_drops_the_snapshot() {
+            let store = MemoryStore::default();
+            let snapshot = "ab".repeat(32);
+            for request in [
+                first_seen::Request::Manifest {
+                    snapshot: snapshot.clone(),
+                    chunks: 1,
+                    hash: first_seen::manifest_hash(&[new_key("a"), new_key("b")]),
+                },
+                first_seen::Request::Stage {
+                    snapshot: snapshot.clone(),
+                    chunk: 0,
+                    keys: vec![new_key("a")],
+                },
+            ] {
+                store.record("s", &request).await.unwrap();
+            }
+            assert!(matches!(
+                store
+                    .record("s", &first_seen::Request::Publish { snapshot })
+                    .await
+                    .unwrap(),
+                first_seen::Reply::Mismatch { .. }
+            ));
+            assert_eq!(tables(&store).cutover_ms("s"), None);
+            assert_eq!(tables(&store).legacy_rows("s"), 0);
+            assert_eq!(tables(&store).staged(), 0);
+        }
+
+        #[tokio::test]
+        async fn a_publish_retry_after_success_changes_nothing() {
+            let (store, timing, _) = chunked();
+            *store.clock.lock().unwrap() = Some(1_000);
+            store.fault("publish", 0, true);
+            assert!(timing.round(SPACE, records(10), true, false).await.is_err());
+            let id = first_seen::space_id(SPACE);
+            assert_eq!(tables(&store).cutover_ms(&id), Some(1_000));
+            *store.clock.lock().unwrap() = Some(2_000);
+            timing.round(SPACE, records(10), true, false).await.unwrap();
+            let snapshot = first_seen::manifest_hash(
+                &records(10)
+                    .iter()
+                    .filter_map(first_seen::Key::of)
+                    .map(|key| first_seen::NewKey { key, role: None })
+                    .collect::<Vec<_>>(),
+            );
+            assert!(matches!(
+                store
+                    .record(&id, &first_seen::Request::Publish { snapshot })
+                    .await
+                    .unwrap(),
+                first_seen::Reply::Published { .. }
+            ));
+            assert_eq!(tables(&store).cutover_ms(&id), Some(1_000));
+            assert_eq!(tables(&store).legacy_rows(&id), 10);
+            assert_eq!(tables(&store).seen(&id, "crate-3").unwrap().seen_ms, 1_000);
+        }
+
+        #[test]
+        fn manifest_hash_matches_the_worker() {
+            let key = |repo: &str, collection: &str, rkey: &str, cid: &str, role: Option<&str>| {
+                first_seen::NewKey {
+                    key: first_seen::Key {
+                        repo: repo.into(),
+                        collection: collection.into(),
+                        rkey: rkey.into(),
+                        cid: cid.into(),
+                    },
+                    role: role.map(str::to_owned),
+                }
+            };
+            // The same keys and value as tests/projects-policy-worker.mjs.
+            let keys = [
+                key(
+                    "did:plc:b",
+                    MEMBER_COLLECTION,
+                    "did:plc:z",
+                    "c2",
+                    Some("admin"),
+                ),
+                key("did:plc:a", COLLECTION, "crate-1", "c1", None),
+            ];
+            assert_eq!(
+                first_seen::manifest_hash(&keys),
+                "c0b7a646ce7fc7581c7962d61e1081737b34587fb50d5a585f538efdcd55cdc6"
+            );
+        }
+
+        #[tokio::test]
+        async fn abandoned_staging_expires() {
+            let store = MemoryStore::default();
+            *store.clock.lock().unwrap() = Some(1_000);
+            store
+                .record(
+                    "s",
+                    &first_seen::Request::Stage {
+                        snapshot: "cd".repeat(32),
+                        chunk: 0,
+                        keys: vec![new_key("a")],
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(tables(&store).staged(), 1);
+            *store.clock.lock().unwrap() = Some(1_001 + first_seen::STAGING_TTL_MS);
+            store
+                .record(
+                    "t",
+                    &first_seen::Request::round(vec![], false, false, false),
+                )
+                .await
+                .unwrap();
+            assert_eq!(tables(&store).staged(), 0);
+        }
+
+        #[tokio::test]
+        async fn table_loss_fails_closed_for_a_space_nobody_remembers() {
+            let store = Arc::new(MemoryStore::default());
+            let timing = first_seen::Timing::new(store.clone());
+            timing.round(SPACE, records(2), true, false).await.unwrap();
+            // Not in this process's memory, and not in the space index.
+            timing.restart();
+            store.lose_tables();
+            assert_eq!(
+                timing.round(SPACE, records(2), true, false).await.err(),
+                Some(BoardError::TimingLost)
+            );
+            // A Space that never cut over still starts normally.
+            timing
+                .round("at:space/did:plc:x/y/new", records(1), true, false)
+                .await
+                .unwrap();
+        }
+
+        #[tokio::test]
+        async fn a_live_write_whose_timing_fails_is_not_acknowledged_or_applied() {
+            let fixture = Fixture::new().await;
+            let good = fixture.view().await;
+            fixture.store.fault("live", 0, false);
+            assert_eq!(
+                fixture
+                    .member(ADMIN)
+                    .access("crate", Some(save(1, "1")))
+                    .await,
+                Err(BoardError::TimingUnavailable)
+            );
+            // The PDS has the record, but it has no time, so it isn't applied.
+            fixture
+                .store
+                .failing
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(fixture.view().await, good);
+            fixture
+                .store
+                .failing
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            // The client retries: one record, one time, a normal answer.
+            let retried = fixture
+                .member(ADMIN)
+                .access("crate", Some(save(1, "1")))
+                .await
+                .unwrap();
+            assert_eq!(guide_versions(&retried), ["1"]);
+            let seen = tables(&fixture.store).seen(&fixture.space_id(), "crate-1");
+            assert!(seen.is_some());
+            assert_eq!(guide_versions(&fixture.view().await), ["1"]);
+            assert_eq!(
+                tables(&fixture.store).seen(&fixture.space_id(), "crate-1"),
+                seen
+            );
+        }
+
+        #[tokio::test]
+        async fn a_retry_after_a_lost_acknowledgement_is_consistent() {
+            let fixture = Fixture::new().await;
+            // Timed, but the reply is lost, so the client sees a 503.
+            fixture.store.fault("live", 0, true);
+            assert_eq!(
+                fixture
+                    .member(ADMIN)
+                    .access("crate", Some(save(1, "1")))
+                    .await,
+                Err(BoardError::TimingUnavailable)
+            );
+            let seen = tables(&fixture.store).seen(&fixture.space_id(), "crate-1");
+            assert!(seen.is_some());
+            let retried = fixture
+                .member(ADMIN)
+                .access("crate", Some(save(1, "1")))
+                .await
+                .unwrap();
+            assert_eq!(guide_versions(&retried), ["1"]);
+            assert_eq!(retried.get("ignored_events"), None);
+            assert_eq!(
+                tables(&fixture.store).seen(&fixture.space_id(), "crate-1"),
+                seen
+            );
+            let records = fixture.space.fixture_records.lock().unwrap();
+            assert_eq!(
+                records
+                    .as_ref()
+                    .unwrap()
+                    .iter()
+                    .filter(|row| row.collection == COLLECTION && row.rkey == "crate-1")
+                    .count(),
+                1
+            );
         }
 
         #[tokio::test]
