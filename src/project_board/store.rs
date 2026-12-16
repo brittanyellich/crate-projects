@@ -138,6 +138,31 @@ fn event_time(at: &str) -> Option<chrono::DateTime<chrono::Utc>> {
 }
 
 impl Craft {
+    /// A craft with one saved revision, for seeded boards.
+    pub(super) fn seeded(
+        description: &str,
+        tags: Vec<String>,
+        body: &str,
+        board: &str,
+        attribution: Attribution,
+    ) -> Self {
+        let mut craft = Self::default();
+        craft.record(CraftRevision {
+            edit: CraftEdit::Save {
+                description: description.into(),
+                tags,
+                repos: vec![],
+                version: "1".into(),
+                body: body.into(),
+            },
+            board: board.into(),
+            board_revision: 1,
+            note: None,
+            attribution,
+        });
+        craft
+    }
+
     fn record(&mut self, revision: CraftRevision) {
         let key = |entry: &CraftRevision| {
             (
@@ -468,6 +493,7 @@ pub(super) struct Snapshot<'a> {
     ready_steps: Vec<ReadyStep<'a>>,
     pending_plan_decisions: Vec<PendingDecision<'a>>,
     can_edit_crafts: bool,
+    can_edit_agent_guide: bool,
     crafts: BTreeMap<&'a str, CraftView<'a>>,
 }
 
@@ -541,6 +567,16 @@ impl Change {
 }
 
 impl Change {
+    /// Whether this change saves or archives the agent guide or a role craft.
+    pub(crate) fn edits_agent_guide(&self) -> bool {
+        match &self.operation {
+            Action::SaveCraft { name, .. } | Action::ArchiveCraft { name, .. } => {
+                is_agent_guide_craft(name)
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) fn add_agent(revision: u64, request_id: String, did: String) -> Self {
         Self {
             revision,
@@ -648,6 +684,30 @@ pub(super) enum Action {
 /// configuration can replace it without touching callers.
 pub(super) fn can_edit_crafts(role: Role) -> bool {
     matches!(role, Role::Human | Role::Agent)
+}
+
+/// The Space agent guide every connected agent reads.
+pub(crate) const AGENT_GUIDE_CRAFT: &str = "agent-guide";
+/// Prefix of per-role agent instructions, for example `agent-role-triage`.
+pub(crate) const AGENT_ROLE_PREFIX: &str = "agent-role-";
+
+pub(crate) fn valid_agent_role(role: &str) -> bool {
+    !role.is_empty()
+        && role.len() <= 32
+        && role
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+}
+
+/// Whether a craft name is reserved for the agent guide or a role.
+pub(crate) fn is_agent_guide_craft(name: &str) -> bool {
+    name == AGENT_GUIDE_CRAFT || name.starts_with(AGENT_ROLE_PREFIX)
+}
+
+/// Guide crafts steer every agent in the Space, so only humans may change
+/// them here. Hosted Spaces narrow this further to the owner and admins.
+pub(super) fn can_edit_agent_guide(role: Role) -> bool {
+    role == Role::Human
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -1041,11 +1101,16 @@ impl State {
                     body,
                     note,
                 } => {
-                    if !can_edit_crafts(member.role) {
+                    if !can_edit_crafts(member.role)
+                        || (is_agent_guide_craft(&name) && !can_edit_agent_guide(member.role))
+                    {
                         return Err(Error::Forbidden);
                     }
                     if !change.workstream.is_empty()
                         || !valid_key(&name)
+                        || name
+                            .strip_prefix(AGENT_ROLE_PREFIX)
+                            .is_some_and(|role| !valid_agent_role(role))
                         || !valid_text(&description)
                         || description.len() > 1024
                         || tags.len() > 16
@@ -1082,7 +1147,9 @@ impl State {
                     archived,
                     note,
                 } => {
-                    if !can_edit_crafts(member.role) {
+                    if !can_edit_crafts(member.role)
+                        || (is_agent_guide_craft(&name) && !can_edit_agent_guide(member.role))
+                    {
                         return Err(Error::Forbidden);
                     }
                     if !change.workstream.is_empty()
@@ -1319,6 +1386,7 @@ impl State {
             },
             revision: board.revision,
             can_edit_crafts: can_edit_crafts(member.role),
+            can_edit_agent_guide: can_edit_agent_guide(member.role),
             crafts: self
                 .crafts
                 .iter()

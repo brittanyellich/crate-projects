@@ -6,8 +6,9 @@ use axum::{extract::Path as RoutePath, http::request::Parts};
 use rmcp::{
     ErrorData, RoleServer, ServerHandler,
     model::{
-        CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ListToolsResult,
-        PaginatedRequestParams, ServerConfig, Tool,
+        CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock,
+        InitializeRequestParams, InitializeResult, ListToolsResult, PaginatedRequestParams,
+        ServerConfig, Tool,
     },
     service::RequestContext,
     transport::streamable_http_server::{
@@ -764,16 +765,76 @@ struct Tools;
 
 impl Tools {
     fn handler(grant: Option<ProjectGrant>) -> Mcp<Access> {
+        Self::handler_for(grant, None, None)
+    }
+
+    fn handler_for(
+        grant: Option<ProjectGrant>,
+        role: Option<String>,
+        board: Option<String>,
+    ) -> Mcp<Access> {
         Mcp {
             store: Access(grant),
             token: String::new(),
+            role,
+            board,
         }
     }
+
+    /// The agent role picked on the connector URL, as `?role=triage`.
+    fn connector_role(parts: Option<&Parts>) -> Option<String> {
+        connector_role(parts?.uri.query()?)
+    }
+}
+
+/// Reads a valid `role` from a connector URL query. Invalid roles are
+/// ignored so a typo still connects, with the Space guide only.
+pub(super) fn connector_role(query: &str) -> Option<String> {
+    url::form_urlencoded::parse(query.as_bytes())
+        .find(|(key, _)| key == "role")
+        .map(|(_, role)| role.into_owned())
+        .filter(|role| crate::project_board::store::valid_agent_role(role))
+}
+
+/// Reads the `board` picked on a connector URL query. The board is only used
+/// once it is checked against the boards the agent can access.
+pub(super) fn connector_board(query: &str) -> Option<String> {
+    url::form_urlencoded::parse(query.as_bytes())
+        .find(|(key, _)| key == "board")
+        .map(|(_, board)| board.into_owned())
+        .filter(|board| !board.is_empty() && board.len() <= 512)
+}
+
+/// The instructions an agent gets when it connects with this query string.
+#[cfg(test)]
+pub(super) async fn connect_instructions(grant: ProjectGrant, query: &str) -> String {
+    Tools::handler_for(Some(grant), connector_role(query), connector_board(query))
+        .instructions()
+        .await
 }
 
 impl ServerHandler for Tools {
     fn get_info(&self) -> ServerConfig {
         Self::handler(None).get_info()
+    }
+
+    async fn initialize(
+        &self,
+        request: InitializeRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<InitializeResult, ErrorData> {
+        let parts = context.extensions.get::<Parts>();
+        let grant = parts
+            .and_then(|parts| parts.extensions.get::<ProjectGrant>())
+            .cloned();
+        let role = Self::connector_role(parts);
+        let board = parts
+            .and_then(|parts| parts.uri.query())
+            .and_then(connector_board);
+        context.peer.set_peer_info(request.clone());
+        let mut result = self.negotiate_initialize(&request)?;
+        result.instructions = Some(Self::handler_for(grant, role, board).instructions().await);
+        Ok(result)
     }
 
     async fn list_tools(
@@ -863,7 +924,10 @@ impl ServerHandler for Tools {
             }
             .into());
         }
-        Self::handler(grant).call_tool(params, context).await
+        let role = Self::connector_role(context.extensions.get::<Parts>());
+        Self::handler_for(grant, role, None)
+            .call_tool(params, context)
+            .await
     }
 }
 
@@ -2551,6 +2615,18 @@ pub(crate) async fn run() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connector_role_reads_only_a_valid_role_query() {
+        assert_eq!(connector_role("role=triage"), Some("triage".into()));
+        assert_eq!(
+            connector_role("x=1&role=chief-of-staff"),
+            Some("chief-of-staff".into())
+        );
+        assert_eq!(connector_role("role=Not%20Valid"), None);
+        assert_eq!(connector_role("role="), None);
+        assert_eq!(connector_role(""), None);
+    }
 
     #[test]
     fn sign_in_failure_page_names_the_recorded_reason_once() {

@@ -1,4 +1,5 @@
 use super::*;
+use crate::project_board::GUIDE_TEMPLATES;
 
 pub(super) fn demo() -> (State, Vec<(String, String)>) {
     let human = Member::demo("Brittany (demo)", Role::Human);
@@ -9,7 +10,29 @@ pub(super) fn demo() -> (State, Vec<(String, String)>) {
         .into_iter()
         .map(|member| (member.label.clone(), member.token.clone()))
         .collect();
-    (state(human, agent, outsider), credentials)
+    let author = human.did.clone();
+    let mut state = state(human, agent, outsider);
+    // The demo shows the agent guide with two roles; chief-of-staff stays a
+    // template in the Crafts sheet.
+    for (name, description, body) in GUIDE_TEMPLATES
+        .into_iter()
+        .filter(|(name, ..)| *name != "agent-role-chief-of-staff")
+    {
+        state.crafts.insert(
+            name.into(),
+            Craft::seeded(
+                description,
+                vec![],
+                body,
+                "crate",
+                Attribution {
+                    author: author.clone(),
+                    at: "2026-11-29T12:00:00-08:00".into(),
+                },
+            ),
+        );
+    }
+    (state, credentials)
 }
 
 pub(in crate::project_board) fn state(human: Member, agent: Member, outsider: Member) -> State {
