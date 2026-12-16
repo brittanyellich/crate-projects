@@ -754,7 +754,7 @@ impl BoardAccess for Access {
         self.0
             .as_ref()
             .ok_or(BoardError::Unauthorized)?
-            .access(board, change)
+            .browser_access(board, change)
             .await
     }
 }
@@ -784,7 +784,7 @@ impl ServerHandler for Tools {
         let mut result = Self::handler(None).list_tools(params, context).await?;
         result.tools.push(Tool::new(
             "accept_invitation",
-            "Acknowledge a Projects Space invitation issued to your signed-in agent identity.",
+            "Accept a Projects Space invitation issued to your signed-in agent identity, for this Space or any other. An accepted Space's boards then appear in list_boards with ids like shared:<owner DID>:<Space key>.",
             Arc::new(
                 json!({
                     "type": "object",
@@ -832,7 +832,7 @@ impl ServerHandler for Tools {
             return Ok(match grant {
                 Some(grant) => match grant.invitation_problem(&args.invitation) {
                     Some(problem) => CallToolResult::error(vec![ContentBlock::text(problem)]),
-                    None => match grant.accept_invitation(&args.invitation).await {
+                    None => match grant.accept_any_invitation(&args.invitation).await {
                         Ok(receipt) => CallToolResult::structured(receipt),
                         Err(BoardError::Forbidden) => CallToolResult::error(vec![ContentBlock::text(
                             "No open invitation with that id is addressed to this agent in this Space, or the agent no longer has Space access. Ask the Space owner to check Settings › Agents.",

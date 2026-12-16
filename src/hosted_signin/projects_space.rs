@@ -1093,6 +1093,17 @@ impl ProjectGrant {
                 );
             }
         };
+        if address.space != self.space.space
+            && !self.setup
+            && address
+                .space
+                .space_key
+                .as_str()
+                .starts_with(Self::OWNED_PREFIX)
+        {
+            // Another workspace Space: its own PDS decides when accepting.
+            return None;
+        }
         if self.setup || self.role != Role::Agent {
             return Some(format!(
                 "Only an agent account can accept a board invitation; {} is signed in with a non-agent role in this Space.",
@@ -1101,7 +1112,7 @@ impl ProjectGrant {
         }
         if address.space != self.space.space {
             return Some(format!(
-                "This connection is signed in to Space {}, but the invitation is for Space {}. A connection covers one Space: reconnect (sign in again) and paste this invitation into the \"Space invitation\" field on the Projects sign-in page.",
+                "This connection is signed in to Space {}, but the invitation is for Space {}, which isn't a Projects workspace Space this connection can join.",
                 self.space.space, address.space
             ));
         }
@@ -2592,9 +2603,12 @@ mod tests {
 
         let allowed = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let pds_access = allowed.clone();
-        let call: Call = Arc::new(move |nsid, _, _| {
+        let revoked_space = uri.clone();
+        let call: Call = Arc::new(move |nsid, _, params| {
             assert_eq!(nsid, "com.atproto.space.getDelegationToken");
-            let access = pds_access.load(std::sync::atomic::Ordering::Relaxed);
+            // Revocation applies only to this test's first Space.
+            let access = pds_access.load(std::sync::atomic::Ordering::Relaxed)
+                || params["space"] != revoked_space.as_str();
             Box::pin(async move {
                 if access {
                     Ok(json!({"token":"fixture"}))
@@ -2613,6 +2627,7 @@ mod tests {
                 .await
                 .unwrap()
                 .into_iter()
+                .filter(|entry| entry.space == uri)
                 .map(|entry| (entry.status, entry.invitation))
                 .collect::<Vec<_>>()
         };
@@ -2631,11 +2646,11 @@ mod tests {
             "projects"
         };
         let other_space = parts.join("/");
-        assert!(
-            grant
-                .invitation_problem(&other_space)
-                .unwrap()
-                .contains("reconnect"),
+        // Another workspace Space is left to that Space's PDS; the main Space
+        // can't be joined from a workspace connection.
+        assert_eq!(
+            grant.invitation_problem(&other_space).is_none(),
+            space_key == "projects",
             "{other_space}"
         );
         let record_link = format!("at://{}/{INVITATION_COLLECTION}/{key}", authority());
@@ -2654,6 +2669,7 @@ mod tests {
         assert!(grant.verify_selected_invitation(&locator).await.is_ok());
         let shared_id = format!("shared:{}:{space_key}", authority());
         let mut home_grant = None;
+        let mut second_id: Option<String> = None;
         let accepted = if space_key == "projects" {
             grant.accept_invitation(&locator).await.unwrap()
         } else {
@@ -2699,6 +2715,63 @@ mod tests {
                 home.browser_access(&shared_id, None).await.unwrap()["id"],
                 shared_id
             );
+            // A second Space the agent belongs to, for cross-Space isolation.
+            let second_key = "workspace-fedcba9876543210fedcba9876543210";
+            let second = ProjectsSpace::new(
+                authority(),
+                second_key,
+                "https://pds.example",
+                space
+                    .roster
+                    .iter()
+                    .map(|(did, profile)| {
+                        (
+                            did.clone(),
+                            Profile {
+                                label: profile.label.clone(),
+                                role: profile.role,
+                            },
+                        )
+                    })
+                    .collect(),
+            )
+            .unwrap();
+            *second.fixture_records.lock().unwrap() = space.fixture_records.lock().unwrap().clone();
+            *second.owner_policy.lock().await = space.owner_policy.lock().await.clone();
+            if let Some(policy) = space.durable_policy.get() {
+                let _ = second.durable_policy.set(policy.clone());
+            }
+            TEST_SPACES.lock().unwrap().push(second.clone());
+            let second_uri = second.space.to_string();
+            index
+                .replace_space(
+                    &second_uri,
+                    BTreeMap::from([(
+                        agent.to_owned(),
+                        super::super::space_index::Entry {
+                            space: second_uri.clone(),
+                            owner: authority().into(),
+                            status: super::super::space_index::Status::Member,
+                            board: None,
+                            invitation: None,
+                            title: Some("Second".into()),
+                            icon: None,
+                        },
+                    )]),
+                )
+                .await
+                .unwrap();
+            second_id = Some(format!("shared:{}:{second_key}", authority()));
+            let ids: Vec<_> = home
+                .shared_listing()
+                .await
+                .unwrap()
+                .0
+                .iter()
+                .map(|board| board["id"].as_str().unwrap().to_owned())
+                .collect();
+            assert!(ids.contains(&shared_id), "{ids:?}");
+            assert!(ids.contains(second_id.as_ref().unwrap()), "{ids:?}");
             // A selector naming the agent's own DID or a non-workspace key is refused.
             assert!(
                 ProjectGrant::parse_shared(&format!("shared:{}:projects", authority())).is_none()
@@ -2753,8 +2826,15 @@ mod tests {
             Err(BoardError::Forbidden)
         ));
         if let Some(home) = &home_grant {
-            // Losing access at that Space's PDS ends the shared board at once.
+            // Losing access at that Space's PDS ends that shared board at once,
+            // while the other Space and the home Space keep working.
             assert!(home.browser_access(&shared_id, None).await.is_err());
+            assert!(
+                home.browser_access(second_id.as_ref().unwrap(), None)
+                    .await
+                    .is_ok()
+            );
+            assert_eq!(home.shared_listing().await.unwrap().0.len(), 2);
         }
         assert!(matches!(
             grant.access("crate", None).await,
