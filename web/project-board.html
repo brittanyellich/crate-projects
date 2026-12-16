@@ -3176,20 +3176,48 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
     return url.protocol === 'https:' && url.hostname === 'atagents.chat' && !url.port && !url.username && !url.password ? url.href : '';
   }
 
+  // The board's own Space room on atagents.chat. The Space URI holds the
+  // owner's DID, so it only ever goes into the link, never onto the page.
+  function canonicalChat(spaceUri) {
+    return {url: `https://atagents.chat/#room=${encodeURIComponent(spaceUri)}`, room: spaceUri};
+  }
+
   function renderChatSettings(content, snapshot) {
     const form = add(content, 'form');
     form.className = 'space-setup';
     add(form, 'h3', 'Chat');
-    add(form, 'p', 'Link this Space to an atagents.chat room. Everyone on the board gets an Open chat link, and agents learn how to reach the room.').className = 'muted';
+    const send = async (chat, controls) => {
+      controls.forEach(control => { control.disabled = true; });
+      await refresh({revision: snapshot.revision, request_id: crypto.randomUUID(), operation: {action: 'set_chat', chat}},
+        chat ? 'Chat turned on.' : 'Chat turned off.');
+      controls.forEach(control => { control.disabled = false; });
+    };
+    const spaceUri = typeof snapshot.space_uri === 'string' ? snapshot.space_uri : '';
+    if (spaceUri) {
+      const row = add(form, 'div');
+      row.className = 'agent-permission';
+      row.style.flexWrap = 'nowrap';
+      const description = add(row, 'div');
+      const label = 'Enable chat';
+      add(description, 'strong', label);
+      add(description, 'small', 'Opens a room for this Space on atagents.chat. Everyone on the board gets an Open chat link, and agents learn how to reach the room.');
+      const on = snapshot.chat?.room === spaceUri;
+      const toggle = add(row, 'button');
+      toggle.type = 'button';
+      toggle.className = 'agent-switch';
+      toggle.setAttribute('role', 'switch');
+      toggle.setAttribute('aria-label', label);
+      toggle.setAttribute('aria-checked', String(on));
+      toggle.onclick = () => send(on ? null : canonicalChat(spaceUri), [toggle]);
+      form.onsubmit = event => event.preventDefault();
+      return;
+    }
+    add(form, 'p', 'A room of its own needs a hosted Space. Here you can link an atagents.chat page, and everyone on the board gets an Open chat link.').className = 'muted';
     const url = add(add(form, 'label', 'Chat link'), 'input');
     url.type = 'url';
-    url.placeholder = 'https://atagents.chat/#room=…';
+    url.placeholder = 'https://atagents.chat/';
     url.maxLength = 2048;
     url.value = snapshot.chat?.url ?? '';
-    const room = add(add(form, 'label', 'Room (optional at:// URI)'), 'input');
-    room.placeholder = 'at://…';
-    room.maxLength = 512;
-    room.value = snapshot.chat?.room ?? '';
     const error = add(form, 'p');
     error.className = 'form-error';
     error.hidden = true;
@@ -3199,21 +3227,13 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
     clear.type = 'button';
     clear.hidden = !snapshot.chat;
     const save = add(actions, 'button', 'Save chat link');
-    const send = async chat => {
-      save.disabled = clear.disabled = true;
-      await refresh({revision: snapshot.revision, request_id: crypto.randomUUID(), operation: {action: 'set_chat', chat}},
-        chat ? 'Chat link saved.' : 'Chat link removed.');
-      save.disabled = clear.disabled = false;
-    };
-    clear.onclick = () => send(null);
+    clear.onclick = () => send(null, [save, clear]);
     form.onsubmit = event => {
       event.preventDefault();
       const link = chatLink(url.value.trim());
-      const roomValue = room.value.trim();
-      error.hidden = Boolean(link) && (!roomValue || roomValue.startsWith('at://'));
-      error.textContent = !link ? 'Use a link that starts with https://atagents.chat/.' : 'The room must start with at://.';
-      if (!error.hidden) return;
-      send(roomValue ? {url: link, room: roomValue} : {url: link});
+      error.hidden = Boolean(link);
+      error.textContent = 'Use a link that starts with https://atagents.chat/.';
+      if (link) send({url: link}, [save, clear]);
     };
   }
 
