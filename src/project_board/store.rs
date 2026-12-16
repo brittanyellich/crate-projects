@@ -38,6 +38,8 @@ pub(crate) struct Member {
 pub(crate) struct State {
     pub(crate) members: Vec<Member>,
     pub(crate) boards: BTreeMap<String, Board>,
+    #[serde(default)]
+    pub(crate) crafts: BTreeMap<String, Craft>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -55,29 +57,176 @@ pub(crate) struct Board {
     future: BTreeMap<String, FutureItem>,
     #[serde(default)]
     requests: BTreeMap<String, String>,
-    #[serde(default)]
-    crafts: BTreeMap<String, Craft>,
 }
 
 /// Lasting team know-how (runbooks, procedures, agent skills) in the CRAFT.md
 /// shape: markdown body plus name, description, tags and version frontmatter.
-#[derive(Serialize, Deserialize)]
-pub(super) struct Craft {
-    description: String,
-    tags: Vec<String>,
-    version: String,
-    body: String,
+/// Crafts belong to the whole Space. With no `repos` a craft is shared;
+/// otherwise it applies to the listed repositories.
+///
+/// Writes arrive as events on any board, so the current state is folded from
+/// the revision log in time order rather than in application order.
+#[derive(Default, Serialize, Deserialize)]
+pub(crate) struct Craft {
     revisions: Vec<CraftRevision>,
 }
 
 #[derive(Serialize, Deserialize)]
 struct CraftRevision {
-    version: String,
+    #[serde(flatten)]
+    edit: CraftEdit,
+    board: String,
     board_revision: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     note: Option<String>,
     #[serde(flatten)]
     attribution: Attribution,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum CraftEdit {
+    Save {
+        description: String,
+        tags: Vec<String>,
+        #[serde(default)]
+        repos: Vec<String>,
+        version: String,
+        body: String,
+    },
+    Archive {
+        archived: bool,
+    },
+}
+
+#[derive(Serialize)]
+pub(super) struct CraftView<'a> {
+    description: &'a str,
+    tags: &'a [String],
+    repos: &'a [String],
+    version: &'a str,
+    body: &'a str,
+    archived: bool,
+    revisions: Vec<CraftRevisionView<'a>>,
+}
+
+#[derive(Serialize)]
+struct CraftRevisionView<'a> {
+    kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    version: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    archived: Option<bool>,
+    board: &'a str,
+    board_revision: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<&'a str>,
+    author: &'a str,
+    at: &'a str,
+}
+
+fn event_time(at: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    chrono::DateTime::parse_from_rfc3339(at)
+        .ok()
+        .map(|time| time.with_timezone(&chrono::Utc))
+}
+
+impl Craft {
+    fn record(&mut self, revision: CraftRevision) {
+        let key = |entry: &CraftRevision| {
+            (
+                event_time(&entry.attribution.at),
+                entry.board.clone(),
+                entry.board_revision,
+            )
+        };
+        let position = self
+            .revisions
+            .partition_point(|entry| key(entry) <= key(&revision));
+        self.revisions.insert(position, revision);
+    }
+
+    fn exists(&self) -> bool {
+        self.revisions
+            .iter()
+            .any(|entry| matches!(entry.edit, CraftEdit::Save { .. }))
+    }
+
+    pub(super) fn view(&self) -> Option<CraftView<'_>> {
+        let mut current = None;
+        let mut archived = false;
+        for entry in &self.revisions {
+            match &entry.edit {
+                CraftEdit::Save { .. } => current = Some(&entry.edit),
+                CraftEdit::Archive { archived: value } if current.is_some() => archived = *value,
+                CraftEdit::Archive { .. } => {}
+            }
+        }
+        let Some(CraftEdit::Save {
+            description,
+            tags,
+            repos,
+            version,
+            body,
+        }) = current
+        else {
+            return None;
+        };
+        Some(CraftView {
+            description,
+            tags,
+            repos,
+            version,
+            body,
+            archived,
+            revisions: self
+                .revisions
+                .iter()
+                .map(|entry| {
+                    let (kind, version, archived) = match &entry.edit {
+                        CraftEdit::Save { version, .. } => ("save", Some(version.as_str()), None),
+                        CraftEdit::Archive { archived } => ("archive", None, Some(*archived)),
+                    };
+                    CraftRevisionView {
+                        kind,
+                        version,
+                        archived,
+                        board: &entry.board,
+                        board_revision: entry.board_revision,
+                        note: entry.note.as_deref(),
+                        author: &entry.attribution.author,
+                        at: &entry.attribution.at,
+                    }
+                })
+                .collect(),
+        })
+    }
+}
+
+/// Repository scopes use GitHub's `owner/name` form and are matched
+/// case-insensitively, so they are stored lowercase.
+fn normalize_repos(repos: Vec<String>) -> Option<Vec<String>> {
+    let part = |text: &str| {
+        !text.is_empty()
+            && text.len() <= 100
+            && text
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    };
+    if repos.len() > 16 {
+        return None;
+    }
+    let mut normalized = repos
+        .into_iter()
+        .map(|repo| {
+            let repo = repo.trim().to_ascii_lowercase();
+            let (owner, name) = repo.split_once('/')?;
+            (part(owner) && part(name)).then_some(repo)
+        })
+        .collect::<Option<Vec<_>>>()?;
+    normalized.sort();
+    normalized.dedup();
+    Some(normalized)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -285,7 +434,7 @@ pub(super) struct Snapshot<'a> {
     ready_steps: Vec<ReadyStep<'a>>,
     pending_plan_decisions: Vec<PendingDecision<'a>>,
     can_edit_crafts: bool,
-    crafts: &'a BTreeMap<String, Craft>,
+    crafts: BTreeMap<&'a str, CraftView<'a>>,
 }
 
 #[derive(Serialize)]
@@ -424,8 +573,16 @@ pub(super) enum Action {
         description: String,
         #[serde(default)]
         tags: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        repos: Vec<String>,
         version: String,
         body: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
+    ArchiveCraft {
+        name: String,
+        archived: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         note: Option<String>,
     },
@@ -437,8 +594,9 @@ pub(super) enum Action {
     },
 }
 
-/// Who may write crafts and link them to cards. Kept in one place so a
-/// per-Space role configuration can replace it without touching callers.
+/// Who may write, archive and link crafts. Humans and agents edit freely,
+/// with no approval step. Kept in one place so a per-Space role
+/// configuration can replace it without touching callers.
 pub(super) fn can_edit_crafts(role: Role) -> bool {
     matches!(role, Role::Human | Role::Agent)
 }
@@ -821,6 +979,7 @@ impl State {
                     name,
                     description,
                     tags,
+                    repos,
                     version,
                     body,
                     note,
@@ -843,27 +1002,52 @@ impl State {
                     {
                         return Err(Error::Invalid);
                     }
+                    let repos = normalize_repos(repos).ok_or(Error::Invalid)?;
                     let mut tags = tags;
                     tags.sort();
                     tags.dedup();
-                    let revision = CraftRevision {
-                        version: version.clone(),
+                    self.crafts.entry(name).or_default().record(CraftRevision {
+                        edit: CraftEdit::Save {
+                            description: description.trim().into(),
+                            tags,
+                            repos,
+                            version,
+                            body,
+                        },
+                        board: board_id.into(),
                         board_revision: change.revision + 1,
                         note,
                         attribution,
-                    };
-                    let craft = board.crafts.entry(name).or_insert_with(|| Craft {
-                        description: String::new(),
-                        tags: vec![],
-                        version: String::new(),
-                        body: String::new(),
-                        revisions: vec![],
                     });
-                    craft.description = description.trim().into();
-                    craft.tags = tags;
-                    craft.version = version;
-                    craft.body = body;
-                    craft.revisions.push(revision);
+                }
+                Action::ArchiveCraft {
+                    name,
+                    archived,
+                    note,
+                } => {
+                    if !can_edit_crafts(member.role) {
+                        return Err(Error::Forbidden);
+                    }
+                    if !change.workstream.is_empty()
+                        || note.as_deref().is_some_and(|note| !valid_text(note))
+                    {
+                        return Err(Error::Invalid);
+                    }
+                    let craft = self
+                        .crafts
+                        .get_mut(&name)
+                        .filter(|craft| craft.exists())
+                        .ok_or(Error::Missing)?;
+                    if craft.view().is_some_and(|view| view.archived == archived) {
+                        return Err(Error::Conflict);
+                    }
+                    craft.record(CraftRevision {
+                        edit: CraftEdit::Archive { archived },
+                        board: board_id.into(),
+                        board_revision: change.revision + 1,
+                        note,
+                        attribution,
+                    });
                 }
                 Action::LinkCraft {
                     craft,
@@ -877,7 +1061,13 @@ impl State {
                     if !change.workstream.is_empty() {
                         return Err(Error::Invalid);
                     }
-                    if !board.crafts.contains_key(&craft) {
+                    if linked
+                        && !self
+                            .crafts
+                            .get(&craft)
+                            .and_then(Craft::view)
+                            .is_some_and(|view| !view.archived)
+                    {
                         return Err(Error::Missing);
                     }
                     let links = match kind {
@@ -1012,6 +1202,7 @@ impl State {
                         | Action::AddAgent { .. }
                         | Action::Future { .. }
                         | Action::SaveCraft { .. }
+                        | Action::ArchiveCraft { .. }
                         | Action::LinkCraft { .. }
                         | Action::Plan { .. } => {
                             unreachable!()
@@ -1069,7 +1260,11 @@ impl State {
             },
             revision: board.revision,
             can_edit_crafts: can_edit_crafts(member.role),
-            crafts: &board.crafts,
+            crafts: self
+                .crafts
+                .iter()
+                .filter_map(|(name, craft)| Some((name.as_str(), craft.view()?)))
+                .collect(),
             participants: self
                 .members
                 .iter()

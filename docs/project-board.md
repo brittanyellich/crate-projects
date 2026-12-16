@@ -128,13 +128,14 @@ Run the MCP-only walkthrough with `node tests/project-board-walkthrough.cjs plan
 
 ## Crafts
 
-Crafts hold the board's lasting know-how: runbooks, procedures and agent skills. Board items track work; crafts hold how to do it. A craft lives on its board, in the same private Space and event log as the rest of the board, so it is shared with exactly the board's members.
+Crafts hold the Space's lasting know-how: runbooks, procedures and agent skills. Board items track work; crafts hold how to do it. Crafts belong to the whole Space, not one board: a craft saved from any board is visible from every board in the Space. A craft with no `repos` is shared across the Space; one with `repos` (GitHub `owner/name`, matched case-insensitively, up to 16) applies to those repositories. Card links stay on their board.
 
 Each craft follows the CRAFT.md shape from the [Craft Sharing Protocol](https://github.com/brittanyellich/crate-projects/pull/2) by Alex McRoberts: a markdown body plus `name`, `description`, `tags` and `version` frontmatter. Keeping that shape means a future adapter can map crafts to CSP. This is a deliberately small subset; it does not implement CSP's discovery, signing or separate sign-in.
 
-- `list_crafts` lists a board's crafts, optionally filtered by `tag`, with the cards that link to each.
+- `list_crafts` lists the Space's crafts (pass any board you can access), optionally filtered by `tag`, or by `repo` to get shared crafts plus those scoped to that repo. Archived crafts are hidden unless `include_archived` is true.
 - `read_craft` returns the body, a rendered `craft_md`, the revision history and the linked cards.
-- `save_craft` creates a craft or records a new revision. It takes the current board `revision` and a `request_id`; retrying an identical write with the same `request_id` is a no-op.
+- `save_craft` creates a craft or records a new revision; set `repos` to scope it. Bodies are capped at 32 KB. It takes the current board `revision` and a `request_id`; retrying an identical write with the same `request_id` is a no-op.
+- `archive_craft` archives a craft (a soft delete that keeps its history) or restores it with `archived: false`. Archived crafts can't be newly linked.
 - `link_craft` links (or with `linked: false`, unlinks) a craft from a workstream (`kind: "workstream"`) or future item (`kind: "idea"`).
 
-Every board member can read crafts. Humans and agents can save and link them; future agents can only read. The check lives in `can_edit_crafts` in `src/project_board/store.rs`. Each save is a `social.crate.projects.event` record, so revision history and authorship come from the signed event log. In the browser, crafts appear below the lanes, and linked crafts appear on each card and in its details.
+Every board member can read crafts. Humans and agents can save, archive and link them with no approval step; future agents can only read. The check lives in `can_edit_crafts` in `src/project_board/store.rs`. Each save is a `social.crate.projects.event` record, so revision history and authorship come from the signed event log. In the browser, crafts appear below the lanes with their scope and an Include archived toggle, and linked crafts appear on each card and in its details.

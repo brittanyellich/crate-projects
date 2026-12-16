@@ -385,6 +385,38 @@ struct CraftFilter {
     board: String,
     #[serde(default)]
     tag: Option<String>,
+    #[serde(default)]
+    repo: Option<String>,
+    #[serde(default)]
+    include_archived: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CraftArchive {
+    board: String,
+    revision: u64,
+    #[serde(default)]
+    request_id: Option<String>,
+    craft: String,
+    #[serde(default = "linked")]
+    archived: bool,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+/// A craft with no repos is shared across the Space; otherwise it applies
+/// only to the listed repos. Repo names match case-insensitively.
+fn craft_applies_to(craft: &Value, repo: &str) -> bool {
+    let repos = craft["repos"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    repos.is_empty()
+        || repos
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|entry| entry.eq_ignore_ascii_case(repo.trim()))
 }
 
 #[derive(Deserialize)]
@@ -447,6 +479,9 @@ fn craft_summary(name: &str, craft: &Value) -> Value {
         "description": craft["description"],
         "tags": craft["tags"],
         "version": craft["version"],
+        "repos": craft["repos"],
+        "scope": if craft["repos"].as_array().is_some_and(|repos| !repos.is_empty()) { "repos" } else { "shared" },
+        "archived": craft["archived"],
         "revisions": craft["revisions"].as_array().map_or(0, Vec::len),
         "updated_by": latest.map(|entry| &entry["author"]),
         "updated_at": latest.map(|entry| &entry["at"]),
@@ -484,8 +519,16 @@ fn craft_markdown(name: &str, craft: &Value) -> String {
                 .join(", ")
         })
         .unwrap_or_default();
+    let repos = craft["repos"]
+        .as_array()
+        .filter(|repos| !repos.is_empty())
+        .map(|repos| {
+            let list: Vec<_> = repos.iter().filter_map(Value::as_str).collect();
+            format!("repos: [{}]\n", list.join(", "))
+        })
+        .unwrap_or_default();
     format!(
-        "---\nname: {name}\ndescription: {}\ntags: [{tags}]\nversion: {}\n---\n\n{}",
+        "---\nname: {name}\ndescription: {}\ntags: [{tags}]\n{repos}version: {}\n---\n\n{}",
         quote(&craft["description"]),
         quote(&craft["version"]),
         craft["body"].as_str().unwrap_or_default()
@@ -609,9 +652,9 @@ impl<B: BoardAccess> ServerHandler for Mcp<B> {
             ),
             tool(
                 "list_crafts",
-                "List the board's crafts: lasting runbooks, procedures and agent skills shared with board members. Optionally filter by tag. Read a relevant craft before starting linked work.",
+                "List the Space's crafts: lasting runbooks, procedures and agent skills shared with every board in the Space. Pass any board you can access. Filter by tag, or by repo (owner/name) to get shared crafts plus those scoped to that repo. Archived crafts are hidden unless include_archived is true. Read a relevant craft before starting linked work.",
                 json!({
-                    "type":"object","properties":{"board":{"type":"string"},"tag":{"type":"string"}},"required":["board"],"additionalProperties":false
+                    "type":"object","properties":{"board":{"type":"string"},"tag":{"type":"string"},"repo":{"type":"string","description":"Repository as owner/name, for example brittanyellich/crate-projects."},"include_archived":{"type":"boolean"}},"required":["board"],"additionalProperties":false
                 }),
             ),
             tool(
@@ -623,7 +666,7 @@ impl<B: BoardAccess> ServerHandler for Mcp<B> {
             ),
             tool(
                 "save_craft",
-                "Create or revise a craft. Saving an existing name records a new revision. Use the current board revision and a unique request_id; retry a lost write with the same request_id.",
+                "Create or revise a Space-wide craft. Leave repos empty to share it across the Space, or list owner/name repos it applies to. Saving an existing name records a new revision. Use the current board revision and a unique request_id; retry a lost write with the same request_id.",
                 json!({
                     "type":"object","properties":{
                         "board":{"type":"string"},
@@ -633,10 +676,25 @@ impl<B: BoardAccess> ServerHandler for Mcp<B> {
                             "name":{"type":"string","pattern":"^[a-z0-9-]{1,64}$"},
                             "description":{"type":"string","maxLength":1024},
                             "tags":{"type":"array","maxItems":16,"items":{"type":"string","pattern":"^[a-z0-9-]{1,32}$"}},
+                            "repos":{"type":"array","maxItems":16,"items":{"type":"string","pattern":"^[A-Za-z0-9._-]{1,100}/[A-Za-z0-9._-]{1,100}$"},"description":"Repositories this craft applies to. Omit or leave empty for a shared craft."},
                             "version":{"type":"string","maxLength":32},
                             "body":{"type":"string","description":"Markdown instructions, without frontmatter.","maxLength":store::MAX_CRAFT_BODY},
                             "note":{"type":"string","description":"What changed in this revision."}
                         },"required":["name","description","version","body"],"additionalProperties":false}
+                    },"required":["board","revision","craft"],"additionalProperties":false
+                }),
+            ),
+            tool(
+                "archive_craft",
+                "Archive a craft so it is hidden by default, or restore it with archived set to false. History is kept. Use the current board revision and a unique request_id.",
+                json!({
+                    "type":"object","properties":{
+                        "board":{"type":"string"},
+                        "revision":{"type":"integer","minimum":1},
+                        "request_id":{"type":"string","pattern":"^[a-z0-9-]{1,64}$"},
+                        "craft":{"type":"string"},
+                        "archived":{"type":"boolean"},
+                        "note":{"type":"string"}
                     },"required":["board","revision","craft"],"additionalProperties":false
                 }),
             ),
@@ -806,7 +864,12 @@ impl<B: BoardAccess> Mcp<B> {
                             .into_iter()
                             .flatten()
                             .filter(|(_, craft)| {
-                                args.tag.as_ref().is_none_or(|tag| {
+                                (args.include_archived || craft["archived"] != true)
+                                    && args
+                                        .repo
+                                        .as_deref()
+                                        .is_none_or(|repo| craft_applies_to(craft, repo))
+                                    && args.tag.as_ref().is_none_or(|tag| {
                                     craft["tags"]
                                         .as_array()
                                         .is_some_and(|tags| tags.iter().any(|entry| entry == tag))
@@ -835,6 +898,8 @@ impl<B: BoardAccess> Mcp<B> {
                             "description": craft["description"],
                             "tags": craft["tags"],
                             "version": craft["version"],
+                            "repos": craft["repos"],
+                            "archived": craft["archived"],
                             "body": craft["body"],
                             "craft_md": craft_markdown(&args.craft, craft),
                             "revisions": craft["revisions"],
@@ -846,6 +911,19 @@ impl<B: BoardAccess> Mcp<B> {
                 let args: CraftWrite = serde_json::from_value(input).map_err(invalid)?;
                 let change =
                     craft_change(args.revision, args.request_id, args.craft, "save_craft")?;
+                self.store
+                    .access(&self.token, &args.board, Some(change))
+                    .await
+                    .map(without_craft_bodies)
+            }
+            "archive_craft" => {
+                let args: CraftArchive = serde_json::from_value(input).map_err(invalid)?;
+                let mut operation = json!({"name": args.craft, "archived": args.archived});
+                if let Some(note) = args.note {
+                    operation["note"] = json!(note);
+                }
+                let change =
+                    craft_change(args.revision, args.request_id, operation, "archive_craft")?;
                 self.store
                     .access(&self.token, &args.board, Some(change))
                     .await

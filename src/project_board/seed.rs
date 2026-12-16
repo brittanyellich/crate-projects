@@ -109,7 +109,6 @@ pub(in crate::project_board) fn state(human: Member, agent: Member, outsider: Me
                 revision: 1,
                 future: BTreeMap::new(),
                 requests: BTreeMap::new(),
-                crafts: BTreeMap::new(),
                 streams,
             },
         ),
@@ -123,7 +122,6 @@ pub(in crate::project_board) fn state(human: Member, agent: Member, outsider: Me
                 revision: 1,
                 future: BTreeMap::new(),
                 requests: BTreeMap::new(),
-                crafts: BTreeMap::new(),
                 streams: BTreeMap::new(),
             },
         ),
@@ -137,12 +135,12 @@ pub(in crate::project_board) fn state(human: Member, agent: Member, outsider: Me
                 revision: 1,
                 future: BTreeMap::new(),
                 requests: BTreeMap::new(),
-                crafts: BTreeMap::new(),
                 streams: BTreeMap::new(),
             },
         ),
     ]);
     State {
+        crafts: BTreeMap::new(),
         members: vec![human, agent, outsider],
         boards,
     }
@@ -273,12 +271,18 @@ pub(in crate::project_board) fn daily(
             streams,
             future,
             requests: BTreeMap::new(),
-            crafts: BTreeMap::new(),
         },
     )]);
     let credentials = members
         .iter()
         .map(|member| (member.label.clone(), member.token.clone()))
         .collect();
-    Ok((State { members, boards }, credentials))
+    Ok((
+        State {
+            members,
+            boards,
+            crafts: BTreeMap::new(),
+        },
+        credentials,
+    ))
 }

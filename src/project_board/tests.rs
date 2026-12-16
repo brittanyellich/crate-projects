@@ -609,10 +609,194 @@ async fn crafts_are_revised_idempotently_and_linked_from_board_cards() {
         .await,
         Err(Error::Missing)
     );
+    // Crafts belong to the Space, so another board in it sees them, without
+    // the links that live on cards of a board this member cannot read.
     let other = call(&outsider, "list_crafts", json!({"board":"other"}))
         .await
         .unwrap();
-    assert_eq!(other["crafts"], json!([]));
+    assert_eq!(other["crafts"][0]["name"], "attie-maintenance");
+    assert_eq!(other["crafts"][0]["linked_from"], json!([]));
+}
+
+#[tokio::test]
+async fn crafts_are_space_wide_repo_scoped_and_soft_archived_by_any_member() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("private");
+    Store::init(&path).unwrap();
+    let data: Value =
+        serde_json::from_slice(&std::fs::read(path.join("board.json")).unwrap()).unwrap();
+    let token = |index: usize| data["members"][index]["token"].as_str().unwrap();
+    let human = Mcp {
+        store: Store::open(&path).unwrap(),
+        token: token(0).into(),
+    };
+    let agent = Mcp {
+        store: Store::open(&path).unwrap(),
+        token: token(1).into(),
+    };
+    let revision = |mcp: &Mcp<Store>, board: &str| {
+        mcp.store.access(&mcp.token, board, None).unwrap()["revision"]
+            .as_u64()
+            .unwrap()
+    };
+    let save = |board: &str, revision: u64, name: &str, repos: Value| {
+        json!({
+            "board": board, "revision": revision,
+            "craft": {"name": name, "description": "How we do it.", "repos": repos,
+                      "version": "1", "body": "Steps."}
+        })
+    };
+
+    // Agents create and edit crafts with no human step, from any board.
+    call(
+        &agent,
+        "save_craft",
+        save(
+            "crate",
+            revision(&agent, "crate"),
+            "shared-release",
+            json!([]),
+        ),
+    )
+    .await
+    .unwrap();
+    let scoped = call(
+        &agent,
+        "save_craft",
+        save(
+            "sandbox",
+            revision(&agent, "sandbox"),
+            "projects-deploy",
+            json!([
+                "BrittanyEllich/Crate-Projects",
+                "brittanyellich/crate-projects"
+            ]),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        scoped["crafts"]["projects-deploy"]["repos"],
+        json!(["brittanyellich/crate-projects"])
+    );
+    assert_eq!(scoped["crafts"]["projects-deploy"]["scope"], "repos");
+    assert_eq!(scoped["crafts"]["shared-release"]["scope"], "shared");
+    call(
+        &agent,
+        "save_craft",
+        save(
+            "crate",
+            revision(&agent, "crate"),
+            "attie-only",
+            json!(["brittanyellich/attie"]),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        call(
+            &agent,
+            "save_craft",
+            save(
+                "crate",
+                revision(&agent, "crate"),
+                "bad",
+                json!(["not a repo"])
+            )
+        )
+        .await,
+        Err(Error::Invalid)
+    );
+
+    let names = |listed: Value| {
+        listed["crafts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|craft| craft["name"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let in_repo = call(
+        &human,
+        "list_crafts",
+        json!({"board":"crate","repo":"BrittanyEllich/crate-projects"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(names(in_repo), vec!["projects-deploy", "shared-release"]);
+    let everything = call(&human, "list_crafts", json!({"board":"crate"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        names(everything),
+        vec!["attie-only", "projects-deploy", "shared-release"]
+    );
+
+    // Any member archives; history stays, the craft is hidden by default,
+    // can be listed on request, and can be restored.
+    let archive = |mcp: &Mcp<Store>, archived: bool| {
+        json!({"board":"crate","revision":revision(mcp, "crate"),"craft":"shared-release",
+               "archived":archived,"note":"Superseded."})
+    };
+    call(&agent, "archive_craft", archive(&agent, true))
+        .await
+        .unwrap();
+    assert_eq!(
+        call(&human, "archive_craft", archive(&human, true)).await,
+        Err(Error::Conflict)
+    );
+    let hidden = call(&human, "list_crafts", json!({"board":"sandbox"}))
+        .await
+        .unwrap();
+    assert_eq!(names(hidden), vec!["attie-only", "projects-deploy"]);
+    let shown = call(
+        &human,
+        "list_crafts",
+        json!({"board":"sandbox","include_archived":true}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(shown["crafts"][2]["archived"], true);
+    let read = call(
+        &human,
+        "read_craft",
+        json!({"board":"crate","craft":"shared-release"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(read["archived"], true);
+    assert_eq!(read["body"], "Steps.");
+    assert_eq!(read["revisions"][1]["kind"], "archive");
+    assert_eq!(read["revisions"][1]["note"], "Superseded.");
+    let link = json!({"board":"crate","revision":revision(&agent, "crate"),
+                      "craft":"shared-release","kind":"workstream","id":"crate-api"});
+    assert_eq!(call(&agent, "link_craft", link).await, Err(Error::Missing));
+
+    call(&human, "archive_craft", archive(&human, false))
+        .await
+        .unwrap();
+    let restored = call(&agent, "list_crafts", json!({"board":"crate"}))
+        .await
+        .unwrap();
+    assert_eq!(names(restored).len(), 3);
+    let read = call(
+        &agent,
+        "read_craft",
+        json!({"board":"crate","craft":"shared-release"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(read["archived"], false);
+    assert_eq!(read["revisions"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        call(
+            &agent,
+            "archive_craft",
+            json!({"board":"crate","revision":revision(&agent, "crate"),"craft":"missing"})
+        )
+        .await,
+        Err(Error::Missing)
+    );
 }
 
 #[test]

@@ -1221,11 +1221,12 @@ impl ProjectGrant {
         {
             return Err(BoardError::Storage);
         }
-        let mut state = BoardState { members, boards };
-        events.sort_by(|(left, _), (right, _)| {
-            (&left.board, left.change.revision).cmp(&(&right.board, right.change.revision))
-        });
-        for (event, author) in events {
+        let mut state = BoardState {
+            members,
+            boards,
+            crafts: Default::default(),
+        };
+        for (event, author) in interleave_by_time(events) {
             state
                 .access_with_owner(
                     &author,
@@ -1646,6 +1647,41 @@ impl ProjectGrant {
         }
         Ok(())
     }
+}
+
+/// Orders events by revision within each board, and across boards by time.
+/// Space-wide records such as crafts can be written from any board, so a
+/// later link on one board must replay after the save on another.
+fn interleave_by_time(mut events: Vec<(Event, String)>) -> Vec<(Event, String)> {
+    events.sort_by(|(left, _), (right, _)| {
+        (&left.board, left.change.revision).cmp(&(&right.board, right.change.revision))
+    });
+    let mut queues: BTreeMap<String, std::collections::VecDeque<(Event, String)>> = BTreeMap::new();
+    for entry in events {
+        queues
+            .entry(entry.0.board.clone())
+            .or_default()
+            .push_back(entry);
+    }
+    let time = |event: &Event| {
+        chrono::DateTime::parse_from_rfc3339(&event.at)
+            .ok()
+            .map(|at| at.with_timezone(&chrono::Utc))
+    };
+    let mut ordered = Vec::new();
+    while let Some(board) = queues
+        .iter()
+        .filter_map(|(board, queue)| Some((time(&queue.front()?.0), board)))
+        .min()
+        .map(|(_, board)| board.clone())
+    {
+        let queue = queues.get_mut(&board).expect("board queue exists");
+        ordered.extend(queue.pop_front());
+        if queue.is_empty() {
+            queues.remove(&board);
+        }
+    }
+    ordered
 }
 
 fn catalog_record(owner: &str, title: &str, icon: Option<&str>) -> Value {
@@ -2684,6 +2720,36 @@ mod tests {
         let listing = owner.browser_access("", None).await.unwrap();
         assert_eq!(listing["boards"][0]["title"], "First board");
         assert_eq!(listing["can_create_space"], false);
+    }
+
+    #[test]
+    fn replay_orders_boards_by_time_but_keeps_each_board_in_revision_order() {
+        let event = |board: &str, revision: u64, at: &str| {
+            let change: Change = serde_json::from_value(json!({
+                "revision": revision,
+                "operation": {"action": "answer", "text": "x"}
+            }))
+            .unwrap();
+            (
+                Event {
+                    board: board.into(),
+                    change,
+                    at: at.into(),
+                },
+                String::new(),
+            )
+        };
+        let ordered = interleave_by_time(vec![
+            event("alpha", 2, "2026-12-01T00:00:03Z"),
+            event("alpha", 1, "2026-12-01T00:00:02Z"),
+            event("beta", 1, "2026-12-01T00:00:01Z"),
+            event("beta", 2, "2026-12-01T00:00:04+00:00"),
+        ]);
+        let order: Vec<_> = ordered
+            .iter()
+            .map(|(event, _)| format!("{}-{}", event.board, event.change.revision))
+            .collect();
+        assert_eq!(order, ["beta-1", "alpha-1", "alpha-2", "beta-2"]);
     }
 
     #[tokio::test]
