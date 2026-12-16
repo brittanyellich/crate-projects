@@ -938,9 +938,17 @@ async fn owner_sign_in_saves_agent_policy_by_default_until_turned_off() {
     corrupted[last] ^= 0xff;
     std::fs::write(&sealed, corrupted).unwrap();
     let (replaced, _) = pds_callback(&http, &base, &fixture.pds, start_sign_in().await).await;
-    assert!(!replaced.headers()[header::LOCATION].to_str().unwrap().starts_with(HOST));
+    assert!(
+        !replaced.headers()[header::LOCATION]
+            .to_str()
+            .unwrap()
+            .starts_with(HOST)
+    );
     let (policy, _) = pds_callback(&http, &base, &fixture.pds, replaced).await;
-    assert_eq!(policy.headers()[header::LOCATION], format!("{HOST}/?agents=on"));
+    assert_eq!(
+        policy.headers()[header::LOCATION],
+        format!("{HOST}/?agents=on")
+    );
     assert_eq!(saved_policies(&fixture), 1);
 
     // With a policy saved, signing in again does not ask for it again.
@@ -1103,7 +1111,11 @@ async fn projects_openai_connectors_exchange_codes_and_read_the_shared_board() {
     let (base, server) = fixture.start().await;
     let cookie = sign_in(&http, &base, &fixture.pds).await;
     check_board(&http, &base, &cookie).await;
-    for client in [CODEX_PUBLIC_CLIENT, CHATGPT_PUBLIC_CLIENT] {
+    for client in [
+        CODEX_PUBLIC_CLIENT,
+        CHATGPT_PUBLIC_CLIENT,
+        OPENCODE_PUBLIC_CLIENT,
+    ] {
         let grant = authorize_selected_client(
             &http,
             &base,
@@ -1207,6 +1219,88 @@ fn codex_callbacks_match_only_the_published_loopback_shape() {
     ] {
         assert!(!codex_loopback(invalid));
     }
+}
+
+#[test]
+fn opencode_callbacks_match_its_published_loopback_redirects() {
+    for valid in [
+        "http://127.0.0.1:51234/callback",
+        "http://localhost:19876/callback",
+        "http://127.0.0.1:19876/mcp/oauth/callback",
+    ] {
+        assert!(opencode_loopback(valid), "{valid}");
+    }
+    for invalid in [
+        "http://localhost:19876/mcp/oauth/callback",
+        "http://127.0.0.1/mcp/oauth/callback",
+        "https://127.0.0.1:19876/callback",
+        "http://127.0.0.1:19876/mcp/oauth/callback?x=1",
+        "http://evil.example:19876/callback",
+        "http://127.0.0.1:19876/other",
+    ] {
+        assert!(!opencode_loopback(invalid), "{invalid}");
+    }
+}
+
+#[tokio::test]
+async fn rejected_authorization_requests_explain_why() {
+    let fixture = Fixture::new();
+    let (base, server) = fixture.start().await;
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()
+        .unwrap();
+    let describe = |client: &'static str, redirect: &'static str| {
+        let http = http.clone();
+        let base = base.clone();
+        async move {
+            let response = http
+                .get(format!("{base}/oauth/authorize"))
+                .query(&[
+                    ("response_type", "code"),
+                    ("client_id", client),
+                    ("redirect_uri", redirect),
+                    ("resource", RESOURCE),
+                    ("state", "fixture-state"),
+                    ("code_challenge", &nonce()),
+                    ("code_challenge_method", "S256"),
+                ])
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let body: Value = serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
+            assert_eq!(body["error"], "invalid_request");
+            body["error_description"].as_str().unwrap().to_owned()
+        }
+    };
+    assert!(
+        describe(
+            "https://unknown.example/client.json",
+            "http://127.0.0.1:4000/callback"
+        )
+        .await
+        .contains("Unknown client_id")
+    );
+    assert!(
+        describe(OPENCODE_PUBLIC_CLIENT, "http://127.0.0.1:4000/elsewhere")
+            .await
+            .contains("redirect_uri")
+    );
+    let missing = http
+        .get(format!("{base}/oauth/authorize?client_id=x"))
+        .send()
+        .await
+        .unwrap();
+    let body: Value = serde_json::from_slice(&missing.bytes().await.unwrap()).unwrap();
+    assert!(
+        body["error_description"]
+            .as_str()
+            .unwrap()
+            .contains("missing")
+    );
+    server.abort();
 }
 
 #[tokio::test]
