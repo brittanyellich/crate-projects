@@ -250,9 +250,12 @@
   .blocked { --dot: #a03434; }
   .done { --dot: #34784d; }
   .cards[hidden] { display: none; }
-  .lane-toggle { margin-left: auto; min-height: 32px; padding: 2px 8px; }
+  .lane-toggle { margin-left: auto; display: grid; place-items: center; width: 28px; height: 28px; min-height: 28px; padding: 0; border: 0; border-radius: 8px; background: transparent; color: #5e5b6e; }
+  .lane-toggle:hover { background: #ecebf3; }
+  .lane-toggle .ui-icon { width: 16px; height: 16px; transition: transform .15s; }
+  .lane-toggle[aria-expanded="false"] .ui-icon { transform: rotate(-90deg); }
+  [data-theme="dark"] #board-view .lane-toggle { background: transparent; color: #cac2dc; }
   .cards article { cursor: pointer; }
-  .card-reply { margin-top: 10px; }
   .cards { display: grid; gap: 10px; }
   article { padding: 14px; border: 1px solid #e6e3f0; border-radius: 14px; background: white; min-width: 0; overflow-wrap: anywhere; box-shadow: 0 1px 2px #1c1a290a; }
   .needs article { border-color: #f0dcc8; }
@@ -260,14 +263,15 @@
   .card-title:hover { color: #4b3bb5; text-decoration: underline; }
   .next { background: #f5f3fd; border-radius: 10px; padding: 10px 12px; color: #2b2840; }
   .empty { padding: 0 4px; font-size: 13px; }
-  .owner-badge { position: relative; display: inline-block; max-width: 100%; cursor: default; }
-  .owner-badge button { min-height: 0; padding: 0; border: 0; background: transparent; color: inherit; display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .owner-badge { display: inline-flex; align-items: center; gap: 8px; min-width: 0; max-width: 100%; cursor: default; }
+  .owner-text { display: grid; min-width: 0; line-height: 1.25; }
+  .owner-text :is(strong, small) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .owner-text strong { font-size: 13px; }
+  .owner-avatar { flex: none; }
   .owner-avatar { display: inline-grid; place-items: center; width: 26px; height: 26px; overflow: hidden; border-radius: 50%; background: #eceaf4; color: #32285d; font-weight: 700; }
   .owner-badge[data-agent] .owner-avatar { border-radius: 8px; }
   .owner-avatar img { width: 100%; height: 100%; object-fit: cover; grid-area: 1 / 1; }
   .agent-tag { padding: 2px 6px; border-radius: 6px; background: #e9e4fc; color: #413383; font-size: .75rem; }
-  .owner-profile { display: none; position: absolute; z-index: 2; inset-block-start: 100%; inset-inline-start: 0; width: max-content; max-width: min(220px, 75vw); padding: 8px 12px; border: 1px solid #e6e3f0; border-radius: 10px; background: white; box-shadow: 0 4px 12px #1c1a2925; }
-  .owner-badge:hover .owner-profile, .owner-badge:focus-within .owner-profile, .owner-badge[data-open] .owner-profile { display: grid; gap: 2px; }
   .metadata { border-top: 1px solid #efedf5; padding-top: 9px; margin-top: 10px; }
   details { border-top: 1px solid #efedf5; margin-top: 12px; padding-top: 9px; }
   summary { cursor: pointer; font-weight: 600; }
@@ -297,7 +301,7 @@
   .space-setup label { font-weight: 600; }
   .space-setup label input, .space-setup label textarea { margin-top: 4px; }
   :root[data-theme="dark"] { color-scheme: dark; color: #efedf9; background: #191724; }
-  [data-theme="dark"] :is(input, textarea, select, button, #project-picker, #account > div, article, dialog, .drawer-head, .owner-profile) { background: #262335; border-color: #403b54; }
+  [data-theme="dark"] :is(input, textarea, select, button, #project-picker, #account > div, article, dialog, .drawer-head) { background: #262335; border-color: #403b54; }
   [data-theme="dark"] :is(.lane, .segments, .next, #account > div > :is(button, a):hover) { background: #302b44; color: #efedf9; }
   [data-theme="dark"] .needs { background: #3a2a2d; }
   [data-theme="dark"] .segments button[aria-pressed="false"] { color: #e9e3f7; }
@@ -360,7 +364,10 @@
   .lanes.list .lane + .lane { border-left: 0; border-top: 1px solid #eceaf3; }
   .cards .empty { margin: 0; padding: 16px 12px; border: 1px dashed #dad7e5; border-radius: 12px; text-align: center; }
   .cards article { border-color: #e7e5ef; border-radius: 12px; }
-  .cards article .metadata { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; border-top-color: #f0eef6; font-size: 13px; }
+  .cards article :is(.metadata, .card-footer) { display: flex; align-items: center; flex-wrap: nowrap; gap: 8px; border-top: 1px solid #f0eef6; padding-top: 8px; margin-top: 8px; font-size: 13px; }
+  .cards article :is(.metadata, .card-footer) > small { flex: none; margin: 0; }
+  .cards article :is(.metadata, .card-footer) .owner-badge { flex: 1 1 auto; }
+  .cards article .card-reply { flex: none; margin-left: auto; }
   .unassigned { display: inline-flex; align-items: center; gap: 8px; color: #5e5b6e; }
   .unassigned::before { content: ""; width: 22px; height: 22px; border-radius: 50%; border: 1.5px dashed #a9a5ba; }
   .craft-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
@@ -372,7 +379,7 @@
   [data-theme="dark"] #board-view .lane { background: #262335; }
   [data-theme="dark"] #board-view .lane.needs { background: #3a2a2d; }
   [data-theme="dark"] #board-view :is(#status-tabs, #layouts) button[aria-pressed="false"] { background: transparent; }
-  [data-theme="dark"] .cards article .metadata { border-color: #403b54; }
+  [data-theme="dark"] .cards article :is(.metadata, .card-footer) { border-color: #403b54; }
   [data-theme="dark"] #board-view :is(#status-tabs, #layouts) { background: #1c1a29; }
   [data-theme="dark"] #status-tabs button { color: #efedf9; }
   [data-theme="dark"] :is(#status-tabs output, .board-surface .lane-heading output, .unassigned) { color: #cac2dc; }
@@ -1169,25 +1176,27 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
   }
 
   for (const cards of document.querySelectorAll('.cards')) {
-    const toggle = add(cards.previousElementSibling, 'button', 'Collapse');
+    const toggle = add(cards.previousElementSibling, 'button');
     toggle.type = 'button';
+    drawIcon(toggle, 'chevron-down');
     toggle.className = 'lane-toggle';
     toggle.setAttribute('aria-controls', cards.id);
     toggle.setAttribute('aria-expanded', 'true');
     toggle.setAttribute('aria-label', 'Collapse ' + cards.previousElementSibling.querySelector('h2').textContent);
+    toggle.title = 'Collapse';
     toggle.onclick = () => {
       cards.hidden = !cards.hidden;
       toggle.setAttribute('aria-expanded', String(!cards.hidden));
-      toggle.textContent = cards.hidden ? 'Expand' : 'Collapse';
-      toggle.setAttribute('aria-label', toggle.textContent + ' ' + cards.previousElementSibling.querySelector('h2').textContent);
+      toggle.title = cards.hidden ? 'Expand' : 'Collapse';
+      toggle.setAttribute('aria-label', toggle.title + ' ' + cards.previousElementSibling.querySelector('h2').textContent);
     };
   }
 
-  function reply(parent, label) {
+  function reply(parent, label, formParent = parent) {
     const button = add(parent, 'button', label);
     button.type = 'button';
     button.className = 'card-reply';
-    const form = add(parent, 'form');
+    const form = add(formParent, 'form');
     form.hidden = true;
     button.setAttribute('aria-expanded', 'false');
     button.onclick = () => {
@@ -1383,9 +1392,11 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
       if (!matchesOwner(snapshot.viewer, snapshot.viewer)) return;
       const {card, detail} = newCard(queue, key, title);
       add(card, 'p', question);
-      ownerBadge(card, snapshot, snapshot.viewer);
+      const footer = add(card, 'div');
+      footer.className = 'card-footer';
+      ownerBadge(footer, snapshot, snapshot.viewer);
       add(detail, 'p', question);
-      const cardForm = reply(card, 'Respond');
+      const cardForm = reply(footer, 'Respond', card);
       for (const form of [cardForm, add(detail, 'form')]) {
         const answer = add(add(form, 'label', 'Your answer'), 'textarea');
         answer.required = true;
@@ -1560,7 +1571,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
       section.querySelector('h2').textContent = style.label;
       section.style.setProperty('--dot', statusColors[style.color]);
       const collapse = section.querySelector('.lane-toggle');
-      collapse.setAttribute('aria-label', collapse.textContent + ' ' + style.label);
+      collapse.setAttribute('aria-label', collapse.title + ' ' + style.label);
     }
     renderFuture(snapshot, viewer);
     renderCrafts(snapshot);
@@ -1777,8 +1788,24 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
     for (const [id, item] of Object.entries(snapshot.future ?? {})) addCraftLinks(snapshot, 'idea', id, item.crafts ?? []);
   }
 
+  function identityText(label, profile) {
+    const valid = value => typeof value === 'string' && value.trim() && value !== 'handle.invalid' && !value.trim().startsWith('did:');
+    const handle = valid(profile?.handle) ? '@' + profile.handle.trim().replace(/^@/, '') : '';
+    const stored = valid(label) ? label.trim() : '';
+    const name = (valid(profile?.displayName) && profile.displayName.trim()) || stored || handle || 'Member';
+    return {name, handle: handle && handle !== name ? handle : ''};
+  }
+
   function labelFor(snapshot, did) {
-    return snapshot.participants.find(person => person.did === did)?.label ?? did;
+    return identityText(snapshot.participants.find(person => person.did === did)?.label).name;
+  }
+
+  function nameSpan(parent, snapshot, did) {
+    const span = add(parent, 'span', labelFor(snapshot, did));
+    if (did) publicProfile(did).then(profile => {
+      if (profile) span.textContent = identityText(snapshot.participants.find(person => person.did === did)?.label, profile).name;
+    });
+    return span;
   }
 
   const publicProfiles = new Map();
@@ -1828,11 +1855,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
   const activityTime = new Intl.DateTimeFormat(undefined, {dateStyle: 'medium', timeStyle: 'short'});
 
   function activityCredit(parent, snapshot, did, timestamp) {
-    const label = labelFor(snapshot, did);
-    const author = add(parent, 'span', label && !label.startsWith('did:') ? label : 'Unknown author');
-    if (did) publicProfile(did).then(profile => {
-      if (profile?.handle && profile.handle !== 'handle.invalid') author.textContent = '@' + profile.handle;
-    });
+    nameSpan(parent, snapshot, did);
     const date = new Date(timestamp);
     if (Number.isNaN(date.getTime())) return;
     parent.append(' · ');
@@ -1842,49 +1865,39 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
   }
 
   function ownerBadge(parent, snapshot, did) {
-    const person = snapshot.participants.find(entry => entry.did === did);
-    if (!person) {
-      const label = add(parent, 'span', did ? labelFor(snapshot, did) : 'Unassigned');
-      if (!did) label.className = 'unassigned';
+    if (!did) {
+      add(parent, 'span', 'Unassigned').className = 'unassigned';
       return;
     }
+    const person = snapshot.participants.find(entry => entry.did === did);
     const badge = add(parent, 'div');
     badge.className = 'owner-badge';
-    const agent = person.role === 'agent' || person.role === 'future_agent';
+    const agent = person?.role === 'agent' || person?.role === 'future_agent';
     badge.toggleAttribute('data-agent', agent);
-    const summary = add(badge, 'button');
-    summary.type = 'button';
-    summary.onclick = () => badge.toggleAttribute('data-open');
-    summary.onkeydown = event => {
-      if (event.key === 'Escape') {
-        badge.removeAttribute('data-open');
-        summary.blur();
-      }
-    };
-    const avatar = add(summary, 'span', Array.from(person.label)[0]?.toUpperCase() ?? '?');
+    const avatar = add(badge, 'span');
     avatar.className = 'owner-avatar';
     avatar.setAttribute('aria-hidden', 'true');
-    add(summary, 'span', person.label);
-    if (agent) add(summary, 'span', 'Agent').className = 'agent-tag';
-    const details = add(badge, 'div');
-    details.className = 'owner-profile';
-    add(details, 'strong', person.label);
-    const identity = add(details, 'small');
-    identity.hidden = true;
-    publicProfile(did).then(profile => {
-      if (!profile) return;
-      details.firstElementChild.textContent = profile.displayName || person.label;
-      if (profile.handle && profile.handle !== 'handle.invalid') {
-        identity.textContent = '@' + profile.handle;
-        identity.hidden = false;
-      }
-      if (typeof profile.avatar !== 'string' || !profile.avatar.startsWith('https://cdn.bsky.app/')) return;
-      const image = add(avatar, 'img');
+    const text = add(badge, 'span');
+    text.className = 'owner-text';
+    const name = add(text, 'strong');
+    const handle = add(text, 'small');
+    if (agent) add(badge, 'span', 'Agent').className = 'agent-tag';
+    const show = profile => {
+      const identity = identityText(person?.label, profile);
+      name.textContent = identity.name;
+      handle.textContent = identity.handle;
+      handle.hidden = !identity.handle;
+      badge.title = [identity.name, identity.handle].filter(Boolean).join(' · ');
+      avatar.textContent = Array.from(identity.name.replace(/^@/, ''))[0]?.toUpperCase() ?? '?';
+      if (typeof profile?.avatar !== 'string' || !profile.avatar.startsWith('https://cdn.bsky.app/')) return;
+      const image = new Image();
       image.alt = '';
       image.referrerPolicy = 'no-referrer';
-      image.addEventListener('error', () => image.remove(), {once: true});
+      image.onload = () => avatar.replaceChildren(image);
       image.src = profile.avatar;
-    });
+    };
+    show(null);
+    publicProfile(did).then(profile => profile && show(profile));
   }
 
   const statusDefaults = {
@@ -1943,7 +1956,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
     function ownerField(form, candidates, label = 'Owner ') {
       const select = add(add(form, 'label', label), 'select');
-      for (const person of candidates) add(select, 'option', person.label).value = person.did;
+      for (const person of candidates) add(select, 'option', identityText(person.label).name).value = person.did;
       return select;
     }
 
@@ -2015,9 +2028,11 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
         add(card, 'p', latest.note);
         add(detail, 'p', latest.note);
       }
+      let cardFooter;
       for (const target of [card, detail]) {
         const metadata = add(target, 'div');
         metadata.className = 'metadata';
+        if (target === card) cardFooter = metadata;
         if (!isPersonal(item) || item.status === 'done') add(metadata, 'small', statusStyle(snapshot, item.status).label + ' · ');
         ownerBadge(metadata, snapshot, item.owner);
       }
@@ -2034,7 +2049,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
         if (!agents.length) {
           add(detail, 'p', 'Add an agent to this board to send a response.');
         } else {
-          for (const form of [reply(card, 'Respond'), add(detail, 'form')]) {
+          for (const form of [reply(cardFooter, 'Respond', card), add(detail, 'form')]) {
             const note = field(form, 'Progress note', 'textarea');
             const owner = ownerField(form, agents, 'Send to agent ');
             const placeholder = add(owner, 'option', 'Choose an agent');
@@ -2540,7 +2555,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
         quick.className = 'people-suggestions';
         add(quick, 'small', 'Agents ready to add:');
         for (const agent of candidates) {
-          const pick = add(quick, 'button', agent.label);
+          const pick = add(quick, 'button', identityText(agent.label).name);
           pick.type = 'button';
           pick.className = 'person-chip';
           pick.onclick = () => { account.value = agent.did; role.value = 'agent'; account.focus(); };
