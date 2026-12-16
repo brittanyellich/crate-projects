@@ -15,8 +15,21 @@
   background: var(--page);
   font: 15px/1.5 Inter, system-ui, sans-serif;
 }
+:root[data-theme="light"] { color-scheme: light; }
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --ink: #efedf9;
+  --muted: #cac2dc;
+  --page: #191724;
+  --card: #262335;
+  --line: #403b54;
+  --field: #4a4460;
+  --link: #c0b1ff;
+  --soft: #302b44;
+  --tint: #302b44;
+}
 @media (prefers-color-scheme: dark) {
-  :root {
+  :root:not([data-theme="light"]) {
     --ink: #efedf9;
     --muted: #cac2dc;
     --page: #191724;

@@ -897,8 +897,9 @@ fn html(title: &str, body: String) -> Response {
 fn page(title: &str, body: &str, script_nonce: &str) -> Response {
     let title = goal_page::escape(title);
     let mut response = no_store(([(header::CONTENT_SECURITY_POLICY, format!("{PAGE_POLICY}; script-src 'nonce-{script_nonce}'"))],
-        Html(format!(r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="referrer" content="same-origin"><title>{title} · Projects</title><link rel="icon" type="image/png" href="/projects-icon.png"><style>{css}</style></head><body><header class="bar"><a href="/">{PROJECTS_LOGO}Projects</a></header><main><section><h1>{title}</h1>{body}</section></main><script nonce="{script_nonce}">{script}</script></body></html>"#,
+        Html(format!(r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="referrer" content="same-origin"><title>{title} · Projects</title><link rel="icon" type="image/png" href="/projects-icon.png"><style>{css}</style><script nonce="{script_nonce}">{theme}</script></head><body><header class="bar"><a href="/">{PROJECTS_LOGO}Projects</a></header><main><section><h1>{title}</h1>{body}</section></main><script nonce="{script_nonce}">{script}</script></body></html>"#,
             css = include_str!("../../web/project-auth.css"),
+            theme = include_str!("../../web/project-theme.js"),
             script = include_str!("../../web/project-auth.js")))).into_response());
     // Native form navigation needs a same-origin referrer policy in Chromium.
     response.headers_mut().insert(
@@ -2656,6 +2657,12 @@ mod tests {
         assert!(page.contains(r#"<img src="/projects-icon.png""#));
         assert!(page.contains("--accent: #5844c2") && page.contains("Georgia, serif"));
         assert!(page.contains("prefers-color-scheme: dark"));
+        let head = page.split("</head>").next().unwrap();
+        assert!(
+            head.contains(&format!("<script nonce=\"{nonce}\">"))
+                && head.contains("projects-theme"),
+            "appearance applied before first paint"
+        );
         assert!(page.contains("data-handle-typeahead"));
         assert!(!page.contains("Project Board"));
     }
