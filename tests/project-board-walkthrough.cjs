@@ -174,7 +174,7 @@ async function daily([human, otto, muse]) {
 
     await page.getByRole('button', { name: 'Collapse Ideas' }).click();
     assert.equal(await page.locator('#future').isVisible(), false);
-    await page.getByRole('button', { name: 'List', exact: true }).click();
+    await page.getByRole('button', { name: 'List view', exact: true }).click();
     assert.equal(await page.locator('#future').isVisible(), false);
     await page.getByRole('button', { name: 'Expand Ideas' }).click();
     assert.equal(await page.locator('#future').isVisible(), true);

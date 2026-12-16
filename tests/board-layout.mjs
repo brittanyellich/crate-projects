@@ -30,3 +30,18 @@ test('crafts open in a slide-over sheet, not inline on the board', () => {
 test('no external fonts or scripts', () => {
   assert.doesNotMatch(page, /fonts\.googleapis|<script[^>]+src=|<link[^>]+stylesheet/);
 });
+
+test('status pills cover every lane, plus All', () => {
+  const tabs = between('<nav id="status-tabs"', '</nav>');
+  for (const status of ['all', 'queue', 'future', 'streams', 'blocked', 'done']) {
+    assert.match(tabs, new RegExp(`data-status="${status}"`));
+    if (status !== 'all') assert.match(page, new RegExp(`class="cards" id="${status}"`));
+  }
+});
+
+test('owner filter is an All cards menu and the layout toggles are labelled icons', () => {
+  const owner = between('<details id="owner-menu"', '</details>');
+  assert.match(owner, /All cards[^]*data-filter="mine"[^]*Assigned to me[^]*data-filter="unassigned"/);
+  const layouts = between('<nav id="layouts"', '</nav>');
+  assert.match(layouts, /aria-label="Board view"[^]*aria-label="List view"/);
+});
