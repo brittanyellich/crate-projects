@@ -10,8 +10,8 @@ use atproto_identity::{
 };
 use atproto_space::SpaceUri;
 use atproto_space_client::{
-    KemKeySource, SpaceAccess, SpaceCredentialGrant, WriterEntry, get_repo_streaming,
-    kem_key_from_document, list_writers, reqwest,
+    KemKeySource, RepoHead, RepoPull, SpaceAccess, SpaceCredentialGrant, WriterEntry,
+    get_repo_streaming, kem_key_from_document, list_writers, pull_repo, reqwest,
 };
 use atrium_xrpc::XrpcClient;
 use serde::de::DeserializeOwned;
@@ -23,6 +23,20 @@ use crate::shared::{Household, SharedRecord, check_did};
 const MAX_REPO_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_SNAPSHOT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_WRITERS: usize = 1000;
+/// Projects reads keep only these collections. Other apps (for example
+/// `chat.atagents.message`) share the Space and are folded for verification
+/// but never decoded or held.
+const PROJECTS_PREFIX: &str = "social.crate.projects.";
+const MAX_CACHED_REPOS: usize = 4096;
+
+/// A writer repo's verified head and the Projects records it held there.
+#[derive(Clone)]
+struct ProjectRepo {
+    head: RepoHead,
+    rows: BTreeMap<(String, String), SharedRecord>,
+}
+
+type ProjectHeads = std::sync::Arc<std::sync::Mutex<BTreeMap<(String, String), ProjectRepo>>>;
 
 #[derive(Clone)]
 pub struct SharedSync {
@@ -34,6 +48,9 @@ pub struct SharedSync {
     open_members: Option<reqwest::Client>,
     authority_origin: Url,
     plc_directory: Url,
+    /// Per (Space, repo) sync position, so each Projects read follows the
+    /// oplog from the last verified head instead of re-reading the repo.
+    project_heads: ProjectHeads,
 }
 
 #[derive(Default)]
@@ -65,6 +82,7 @@ impl SharedSync {
             open_members: None,
             authority_origin,
             plc_directory: Url::parse("https://plc.directory/").expect("valid PLC directory"),
+            project_heads: ProjectHeads::default(),
         })
     }
 
@@ -326,11 +344,11 @@ impl SharedSync {
     ) -> Result<Vec<SharedRecord>, String> {
         let grant = self.projects_credential(space, delegation).await?;
         let mut snapshot = WriterSnapshot::default();
-        self.read_into(space, &grant, [space.space_did.clone()], &mut snapshot)
+        self.read_projects_into(space, &grant, [space.space_did.clone()], &mut snapshot)
             .await?;
         let mut writers = select_writers(&snapshot.rows)?;
         writers.remove(&space.space_did);
-        self.read_into(space, &grant, writers, &mut snapshot)
+        self.read_projects_into(space, &grant, writers, &mut snapshot)
             .await?;
         Ok(snapshot.rows)
     }
@@ -375,6 +393,104 @@ impl SharedSync {
         let mut snapshot = WriterSnapshot::default();
         self.read_into(space, grant, writers, &mut snapshot).await?;
         Ok(snapshot.rows)
+    }
+
+    fn writer_http(&self, host: &Url) -> Result<&reqwest::Client, String> {
+        // The preview ingress capability is only for the authority host.
+        if host == &self.authority_origin {
+            Ok(self.projects_snapshot_http.as_ref().unwrap_or(&self.http))
+        } else if self.origins.contains(host) {
+            Ok(&self.http)
+        } else {
+            self.open_members
+                .as_ref()
+                .ok_or_else(|| "unapproved writer host".into())
+        }
+    }
+
+    /// Like [`Self::read_into`], but incremental and limited to Projects
+    /// collections: a repo seen before is brought forward through its verified
+    /// oplog (`com.atproto.space.listRepoOps`), so a read costs the ops since
+    /// the last one rather than the whole repo, whatever else shares the Space.
+    async fn read_projects_into(
+        &self,
+        space: &SpaceUri,
+        grant: &SpaceCredentialGrant,
+        writers: impl IntoIterator<Item = String>,
+        output: &mut WriterSnapshot,
+    ) -> Result<(), String> {
+        for repo in writers {
+            let host = self.host(&repo).await?;
+            let mut access =
+                SpaceAccess::credential(self.writer_http(&host)?, host.as_str(), grant)
+                    .with_kem_keys(self);
+            access.limits.timeout = Duration::from_secs(20);
+            access.limits.max_response_bytes = MAX_REPO_BYTES;
+            let key = (space.to_string(), repo.clone());
+            let cached = self.project_heads.lock().unwrap().get(&key).cloned();
+            let pulled =
+                match pull_repo(access, space, &repo, cached.as_ref().map(|c| &c.head)).await {
+                    Ok(pulled) => pulled,
+                    // A host without a usable oplog still serves the archive.
+                    Err(_) if cached.is_some() => pull_repo(access, space, &repo, None)
+                        .await
+                        .map_err(|_| "could not verify a household writer snapshot")?,
+                    Err(_) => return Err("could not verify a household writer snapshot".into()),
+                };
+            let current = match pulled {
+                RepoPull::Empty => None,
+                RepoPull::Snapshot { repo: full, head } => Some(ProjectRepo {
+                    head,
+                    rows: project_rows(&repo, *full)?,
+                }),
+                RepoPull::Changes { ops, head, .. } => {
+                    let mut rows = cached.map(|cached| cached.rows).unwrap_or_default();
+                    match apply_project_ops(&repo, &mut rows, &ops) {
+                        Ok(()) => Some(ProjectRepo { head, rows }),
+                        Err(()) => {
+                            // An op's value could not be proven against its
+                            // CID: drop the head and take the verified archive.
+                            self.project_heads.lock().unwrap().remove(&key);
+                            let full = pull_repo(access, space, &repo, None)
+                                .await
+                                .map_err(|_| "could not verify a household writer snapshot")?;
+                            let RepoPull::Snapshot { repo: full, head } = full else {
+                                continue;
+                            };
+                            Some(ProjectRepo {
+                                head,
+                                rows: project_rows(&repo, *full)?,
+                            })
+                        }
+                    }
+                }
+            };
+            let Some(current) = current else {
+                self.project_heads.lock().unwrap().remove(&key);
+                continue;
+            };
+            for row in current.rows.values() {
+                output.total_bytes += row.collection.len()
+                    + row.rkey.len()
+                    + repo.len()
+                    + row.value.to_string().len();
+                if output.total_bytes > MAX_SNAPSHOT_BYTES || output.rows.len() >= 10_000 {
+                    return Err("household snapshot exceeded the application limit".into());
+                }
+                output.rows.push(row.clone());
+            }
+            let mut heads = self.project_heads.lock().unwrap();
+            if heads.len() >= MAX_CACHED_REPOS && !heads.contains_key(&key) {
+                heads.clear();
+            }
+            match heads.get(&key) {
+                Some(existing) if existing.head.rev > current.head.rev => {}
+                _ => {
+                    heads.insert(key, current);
+                }
+            }
+        }
+        Ok(())
     }
 
     async fn read_into(
@@ -445,6 +561,79 @@ impl KemKeySource for SharedSync {
         let document = self.document(did).await.map_err(anyhow::Error::msg)?;
         Ok(kem_key_from_document(&document)?)
     }
+}
+
+fn project_rows(
+    repo: &str,
+    full: atproto_space::sync::FullRepo,
+) -> Result<BTreeMap<(String, String), SharedRecord>, String> {
+    let mut rows = BTreeMap::new();
+    for record in full.records {
+        if !record.collection.starts_with(PROJECTS_PREFIX) {
+            continue;
+        }
+        let value = record
+            .decode_value()
+            .map_err(|_| "invalid verified household record")?;
+        rows.insert(
+            (record.collection.clone(), record.rkey.clone()),
+            SharedRecord {
+                repo: repo.to_owned(),
+                collection: record.collection,
+                rkey: record.rkey,
+                verified_cid: Some(atrium_api::types::string::Cid::new(*record.cid)),
+                value: serde_json::to_value(value)
+                    .map_err(|_| "could not decode verified household record")?,
+            },
+        );
+    }
+    Ok(rows)
+}
+
+/// Apply oplog ops, already folded and checked against the repo's MAC'd
+/// commit by `pull_repo`, to the held Projects rows. Every kept value must
+/// encode to its op's CID; anything unprovable is an `Err` that calls for the
+/// archive.
+fn apply_project_ops(
+    repo: &str,
+    rows: &mut BTreeMap<(String, String), SharedRecord>,
+    ops: &[atproto_space_client::RepoOp],
+) -> Result<(), ()> {
+    let mut pending = BTreeSet::new();
+    for op in ops {
+        if !op.collection.starts_with(PROJECTS_PREFIX) {
+            continue;
+        }
+        let key = (op.collection.clone(), op.rkey.clone());
+        let Some(cid) = &op.cid else {
+            rows.remove(&key);
+            pending.remove(&key);
+            continue;
+        };
+        let Some(value) = &op.value else {
+            // Superseded later in this list, or withheld: prove it below.
+            rows.remove(&key);
+            pending.insert(key);
+            continue;
+        };
+        let encoded = atproto_space::SerializedRecord::encode(&op.collection, &op.rkey, value)
+            .map_err(|_| ())?;
+        if encoded.cid.to_string() != *cid {
+            return Err(());
+        }
+        pending.remove(&key);
+        rows.insert(
+            key,
+            SharedRecord {
+                repo: repo.to_owned(),
+                collection: op.collection.clone(),
+                rkey: op.rkey.clone(),
+                verified_cid: Some(atrium_api::types::string::Cid::new(*encoded.cid)),
+                value: value.clone(),
+            },
+        );
+    }
+    if pending.is_empty() { Ok(()) } else { Err(()) }
 }
 
 async fn bounded_json<T: DeserializeOwned>(mut response: reqwest::Response) -> Result<T, String> {
