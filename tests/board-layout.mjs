@@ -45,3 +45,8 @@ test('owner filter is an All cards menu and the layout toggles are labelled icon
   const layouts = between('<nav id="layouts"', '</nav>');
   assert.match(layouts, /aria-label="Board view"[^]*aria-label="List view"/);
 });
+
+test('Respond gets its own full-width row below the owner', () => {
+  assert.match(page, /:is\(\.metadata, \.card-footer\):has\(\.card-reply\) \{ flex-wrap: wrap; \}/);
+  assert.match(page, /\.cards article \.card-reply \{ flex: 1 0 100%; width: 100%;/);
+});
