@@ -31,7 +31,7 @@
   textarea { resize: vertical; }
   button { cursor: pointer; font-weight: 600; justify-self: start; min-height: 40px; }
   button:disabled { opacity: .6; cursor: wait; }
-  form button, #add-idea { background: #1c1a29; border-color: #1c1a29; color: white; }
+  form button { background: #1c1a29; border-color: #1c1a29; color: white; }
   :focus-visible { outline: 3px solid #5b4bc4; outline-offset: 2px; }
   a { color: #4b3bb5; overflow-wrap: anywhere; }
   small { display: block; overflow-wrap: anywhere; font-size: 12px; }
@@ -311,11 +311,43 @@
   [data-theme="dark"] :is(small, .empty, #status, #drawer-status) { color: #cac2dc; }
   [data-theme="dark"] a { color: #c0b1ff; }
 
-  #crafts-panel { margin-top: 20px; }
-  #crafts-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 10px; }
+  .menu { position: relative; border: 0; margin: 0; padding: 0; }
+  .menu > summary { display: flex; align-items: center; gap: 8px; height: 44px; padding: 0 16px; border-radius: 12px; list-style: none; font-weight: 600; font-size: 15px; }
+  .menu > summary::-webkit-details-marker { display: none; }
+  .add-trigger { background: #1c1a29; color: white; }
+  .add-trigger .ui-icon.small { width: 14px; height: 14px; }
+  .icon-trigger { justify-content: center; width: 44px; padding: 0 !important; background: white; border: 1px solid #e4e2ec; color: #1c1a29; }
+  .menu-panel { position: absolute; right: 0; top: 52px; z-index: 6; display: grid; width: 290px; max-width: 86vw; padding: 6px; background: white; border: 1px solid #e4e2ec; border-radius: 14px; box-shadow: 0 12px 32px #1b1a241f; }
+  .menu-panel button { display: flex; align-items: center; gap: 12px; width: 100%; padding: 10px 12px; border: 0; border-radius: 10px; background: transparent; color: inherit; text-align: left; font-weight: 400; }
+  #add-menu .menu-panel button { align-items: flex-start; }
+  .menu-panel button:hover { background: #f0eef6; }
+  .menu-panel button > .ui-icon { width: 20px; height: 20px; color: #5e5b6e; }
+  .menu-panel button > span { flex: 1; display: grid; gap: 2px; }
+  .menu-panel strong { font-weight: 600; }
+  .menu-panel small { font-size: 13px; }
+  .menu-panel hr { width: calc(100% - 16px); margin: 4px 8px; border: 0; border-top: 1px solid #eceaf3; }
+  .pill { font-size: 12px; font-weight: 600; color: #5e5b6e; background: #f0eef6; border-radius: 999px; padding: 2px 8px; }
+  .pill:empty { display: none; }
+  [data-theme="dark"] :is(.menu-panel, .icon-trigger) { background: #262335; border-color: #403b54; color: #efedf9; }
+  [data-theme="dark"] .menu-panel button:hover, [data-theme="dark"] .pill { background: #403b54; color: #efedf9; }
+  [data-theme="dark"] .add-trigger { background: #efedf9; color: #1c1a29; }
+  [data-theme="dark"] .menu-panel button > .ui-icon { color: #cac2dc; }
+  .sheet { width: min(420px, 100%); }
+  .sheet-body { display: grid; gap: 16px; padding: 16px 24px 32px; }
+  .sheet-body > p { margin: 0; padding: 0; font-size: 14px; line-height: 1.5; }
+  .sheet-actions { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  .sheet-actions label { display: flex; align-items: center; gap: 8px; }
+  .sheet-actions input { width: 18px; height: 18px; margin: 0; accent-color: #5844c2; }
+  #new-craft { display: inline-flex; align-items: center; gap: 6px; background: #1c1a29; border-color: #1c1a29; color: white; }
+  [data-theme="dark"] #new-craft { background: #efedf9; border-color: #efedf9; color: #1c1a29; }
+  #crafts-list { display: grid; gap: 10px; }
+  #crafts-list article { display: grid; gap: 8px; }
+  #crafts-list article p { margin: 0; color: #4a4760; }
+  [data-theme="dark"] #crafts-list article p { color: #cac2dc; }
+  .craft-meta { display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
   #crafts-list article { cursor: pointer; }
   .craft-tags { display: flex; flex-wrap: wrap; gap: 4px; margin: 4px 0; }
-  .craft-tags span { font-size: 12px; border-radius: 999px; padding: 1px 8px; background: #dcd8ec; }
+  .craft-tags span { font-size: 12px; border-radius: 6px; padding: 3px 8px; background: #f0eef6; color: #4a4760; }
   .craft-body { white-space: pre-wrap; overflow-wrap: anywhere; font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; background: #f6f5fa; border-radius: 10px; padding: 12px; max-height: 60vh; overflow: auto; }
   .craft-links { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 8px 0; }
   .craft-links button { font-size: 12px; }
@@ -323,7 +355,7 @@
   #crafts-list article.archived { opacity: .6; }
   .craft-hint { display: block; margin-top: 6px; }
   [data-theme="dark"] .craft-body { background: #1f1c2b; }
-  [data-theme="dark"] .craft-tags span { background: #3a3550; }
+  [data-theme="dark"] .craft-tags span { background: #3a3550; color: #efedf9; }
 </style>
 </head>
 <body>
@@ -452,10 +484,23 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
       </div>
     </div>
     <div id="board-actions" class="actions" hidden>
-      <button id="open-settings" type="button" aria-label="Project settings" title="Project settings" hidden><svg class="ui-icon" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><use href="#lucide-settings"></use></svg></button>
-      <button id="reload" type="button" aria-label="Refresh board">↻</button>
-      <button id="add-workstream" type="button" hidden>+ Add workstream</button>
-      <button id="add-idea" type="button" hidden>+ Add idea</button>
+      <details id="add-menu" class="menu" hidden>
+        <summary class="add-trigger"><svg class="ui-icon" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><use href="#lucide-plus"></use></svg>Add<svg class="ui-icon small" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><use href="#lucide-chevron-down"></use></svg></summary>
+        <div class="menu-panel">
+          <button id="add-idea" type="button" aria-label="Add idea" hidden><svg class="ui-icon" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M9 18h6M10 21h4M12 3a6 6 0 0 0-4 10.5c.7.7 1 1.5 1 2.5h6c0-1 .3-1.8 1-2.5A6 6 0 0 0 12 3Z"/></svg><span><strong>Idea</strong><small>A card that starts in Ideas</small></span></button>
+          <button id="add-workstream" type="button" aria-label="Add workstream" hidden><svg class="ui-icon" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 6h16M4 12h10M4 18h6"/></svg><span><strong>Workstream</strong><small>An ongoing track of work</small></span></button>
+          <button id="add-craft" type="button" aria-label="New craft" hidden><svg class="ui-icon" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 3h9l3 3v15H6z"/><path d="M9 11h6M9 15h6"/></svg><span><strong>Craft</strong><small>A runbook or agent skill</small></span></button>
+        </div>
+      </details>
+      <details id="more-menu" class="menu">
+        <summary class="icon-trigger" aria-label="More options"><svg class="ui-icon" fill="currentColor" aria-hidden="true" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg></summary>
+        <div class="menu-panel">
+          <button id="open-crafts" type="button"><svg class="ui-icon" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 5a2 2 0 0 1 2-2h12v18H6a2 2 0 0 1-2-2Z"/><path d="M8 7h6"/></svg><span><strong>Crafts</strong><small>Runbooks and agent skills</small></span><output id="crafts-count" class="pill"></output></button>
+          <hr>
+          <button id="reload" type="button"><svg class="ui-icon" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/></svg>Refresh board</button>
+          <button id="open-settings" type="button" hidden><svg class="ui-icon" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><use href="#lucide-settings"></use></svg>Board settings</button>
+        </div>
+      </details>
       <details id="account">
         <summary id="account-mark" aria-label="Account menu"></summary>
         <div>
@@ -643,14 +688,21 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
         <div id="archived-list"></div>
       </section>
     </div>
-    <section id="crafts-panel" class="lane" aria-labelledby="crafts-heading">
-      <div class="lane-heading"><h2 id="crafts-heading">Crafts</h2><output id="crafts-count"></output></div>
-      <p class="empty">Runbooks, procedures and agent skills for this Space. Shared crafts apply to every board; others apply to specific repos.</p>
-      <button id="add-craft" type="button" hidden>New craft</button>
-      <label><input id="show-archived-crafts" type="checkbox"> Include archived</label>
-      <div id="crafts-list"></div>
-    </section>
   </div>
+  <dialog id="crafts-sheet" class="sheet" aria-labelledby="crafts-heading">
+    <header class="drawer-head">
+      <h2 id="crafts-heading">Crafts</h2>
+      <button id="close-crafts" type="button" aria-label="Close crafts">×</button>
+    </header>
+    <div class="sheet-body">
+      <p class="empty">Runbooks, procedures and agent skills for this Space. Shared crafts apply to every board; others apply to specific repos.</p>
+      <div class="sheet-actions">
+        <button id="new-craft" type="button" hidden><svg class="ui-icon" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><use href="#lucide-plus"></use></svg>New craft</button>
+        <label><input id="show-archived-crafts" type="checkbox"> Show archived</label>
+      </div>
+      <div id="crafts-list"></div>
+    </div>
+  </dialog>
   <section id="settings-page" aria-labelledby="settings-title" hidden>
     <a id="settings-back" href="/">← Back to board</a>
     <h1 id="settings-title">Project settings</h1>
@@ -1432,6 +1484,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
     }
     renderFuture(snapshot, viewer);
     renderCrafts(snapshot);
+    element('add-menu').hidden = ['add-idea', 'add-workstream', 'add-craft'].every(id => element(id).hidden);
     for (const lane of document.querySelectorAll('.cards')) {
       const count = lane.childElementCount;
       lane.previousElementSibling.querySelector('output').textContent = count;
@@ -1454,7 +1507,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
     const field = (label, tag = 'input') => add(add(form, 'label', label), tag);
     const slug = field('Name (lowercase-with-dashes)');
     slug.required = true;
-    slug.pattern = '[a-z0-9-]{1,64}';
+    slug.pattern = '[a-z0-9\\-]{1,64}';
     slug.value = name ?? '';
     slug.readOnly = Boolean(name);
     const description = field('Description');
@@ -1539,6 +1592,29 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
   }
 
   element('show-archived-crafts').onchange = () => snapshotForView && render(snapshotForView);
+  const craftsSheet = element('crafts-sheet');
+  element('open-crafts').onclick = () => { if (!craftsSheet.open) craftsSheet.showModal(); };
+  element('close-crafts').onclick = () => craftsSheet.close();
+  craftsSheet.addEventListener('click', event => {
+    if (event.target === craftsSheet && event.clientX < craftsSheet.getBoundingClientRect().left) craftsSheet.close();
+  });
+  for (const menu of document.querySelectorAll('details.menu')) {
+    menu.querySelector('.menu-panel').addEventListener('click', event => {
+      if (event.target.closest('button')) menu.open = false;
+    });
+  }
+  document.addEventListener('click', event => {
+    for (const menu of document.querySelectorAll('details.menu[open]')) {
+      if (!menu.contains(event.target)) menu.open = false;
+    }
+  });
+  document.addEventListener('keydown', event => {
+    if (event.key !== 'Escape') return;
+    for (const menu of document.querySelectorAll('details.menu[open]')) {
+      menu.open = false;
+      menu.querySelector('summary').focus();
+    }
+  });
 
   function renderCrafts(snapshot) {
     const includeArchived = element('show-archived-crafts').checked;
@@ -1546,19 +1622,22 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
     const list = element('crafts-list');
     list.replaceChildren();
     element('crafts-count').textContent = crafts.length;
-    const create = element('add-craft');
-    create.hidden = !snapshot.can_edit_crafts;
-    create.onclick = () => {
-      cardDetails.set('craft:new', {title: 'New craft', content: craftForm(snapshot)});
-      openDetails('craft:new');
-    };
+    for (const create of [element('add-craft'), element('new-craft')]) {
+      create.hidden = !snapshot.can_edit_crafts;
+      create.onclick = () => {
+        cardDetails.set('craft:new', {title: 'New craft', content: craftForm(snapshot)});
+        openDetails('craft:new');
+      };
+    }
     for (const [name, craft] of crafts) {
       const {card, detail} = newCard(list, 'craft:' + name, name);
       if (craft.archived) card.classList.add('archived');
       add(card, 'p', craft.description);
-      add(card, 'small', craftScope(craft) + (craft.archived ? ' · Archived' : '')).className = 'craft-scope';
       craftTags(card, craft.tags);
-      add(card, 'small', 'v' + craft.version + ' · ' + craft.revisions.length + ' revision' + (craft.revisions.length === 1 ? '' : 's'));
+      const meta = add(card, 'small');
+      meta.className = 'craft-meta';
+      add(meta, 'span', craftScope(craft) + (craft.archived ? ' · Archived' : ''));
+      add(meta, 'span', 'v' + craft.version + ' · ' + craft.revisions.length + ' revision' + (craft.revisions.length === 1 ? '' : 's'));
       add(detail, 'p', craft.description);
       craftTags(detail, craft.tags);
       add(detail, 'p', craftScope(craft)).className = 'craft-scope';
