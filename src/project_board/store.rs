@@ -400,6 +400,9 @@ struct FutureItem {
     claimed_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     lease_expires_at: Option<String>,
+    /// When the lease was last taken or renewed, by the event's clock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lease_renewed_at: Option<String>,
     /// The item was assigned to the lease holder before they claimed it, so
     /// an expired lease keeps the assignment.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -430,6 +433,7 @@ pub(super) enum Needs {
 
 pub(super) const DEFAULT_LEASE_MINUTES: u32 = 30;
 pub(super) const MAX_LEASE_MINUTES: u32 = 240;
+const LEASE_CLOCK_SKEW: chrono::TimeDelta = chrono::TimeDelta::minutes(1);
 
 #[derive(Clone, Serialize, Deserialize)]
 struct FutureUpdate {
@@ -466,6 +470,7 @@ impl FutureItem {
     fn end_lease(&mut self) {
         self.claimed_at = None;
         self.lease_expires_at = None;
+        self.lease_renewed_at = None;
         self.assigned = false;
     }
 
@@ -476,7 +481,15 @@ impl FutureItem {
         let Some(expires) = self.lease_expires_at.clone() else {
             return;
         };
-        if event_time(&expires).is_some_and(|time| time > now) {
+        // A lease renewed after `now` was stamped by a writer clock running
+        // ahead (hosted events can be written around Projects), so it holds
+        // nothing: it can't be stretched by dating a heartbeat forward.
+        let from_the_future = self
+            .lease_renewed_at
+            .as_deref()
+            .and_then(event_time)
+            .is_some_and(|renewed| renewed > now + LEASE_CLOCK_SKEW);
+        if event_time(&expires).is_some_and(|time| time > now) && !from_the_future {
             return;
         }
         let holder = self
@@ -1745,6 +1758,7 @@ fn apply_future(
                 crafts: Vec::new(),
                 claimed_at: None,
                 lease_expires_at: None,
+                lease_renewed_at: None,
                 assigned: false,
                 done_at: None,
                 blocker: None,
@@ -1849,6 +1863,7 @@ fn apply_future(
                 record.claimed_at = Some(attribution.at.clone());
             }
             record.lease_expires_at = Some(expires);
+            record.lease_renewed_at = Some(attribution.at.clone());
             record.blocker = None;
             if !extending || !matches!(record.status, FutureStatus::InProgress) {
                 record.status = FutureStatus::InProgress;

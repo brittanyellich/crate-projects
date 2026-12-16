@@ -41,10 +41,6 @@ pub struct SharedRecord {
     pub rkey: String,
     #[serde(skip)]
     pub verified_cid: Option<atrium_api::types::string::Cid>,
-    /// The writer repo's verified head revision when this row was read, a
-    /// TID its PDS assigned: no record in the repo was committed after it.
-    #[serde(skip)]
-    pub committed_rev: Option<String>,
     pub value: Value,
 }
 

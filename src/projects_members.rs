@@ -44,6 +44,10 @@ struct MemberRecord {
     #[serde(default)]
     invitation: Option<Reference>,
     created_at: String,
+    /// When the owner last took admin away from this member. Edits they
+    /// made as an admin, up to then, stay valid.
+    #[serde(default)]
+    admin_until: Option<String>,
 }
 
 #[derive(Deserialize, PartialEq)]
@@ -185,6 +189,22 @@ pub fn effective_members(
     members.into_iter().take(MAX_MEMBERS).collect()
 }
 
+/// When the owner last demoted each former admin, from the owner's records.
+pub fn admin_until(
+    space: &SpaceUri,
+    records: &[SharedRecord],
+) -> BTreeMap<String, chrono::DateTime<chrono::Utc>> {
+    records
+        .iter()
+        .filter(|record| record.repo == space.space_did)
+        .filter_map(|record| parse(space, record))
+        .filter_map(|value| {
+            let until = chrono::DateTime::parse_from_rfc3339(value.admin_until.as_deref()?).ok()?;
+            Some((value.member, until.with_timezone(&chrono::Utc)))
+        })
+        .collect()
+}
+
 /// Whether `actor` may write a member record with `role` in `space`.
 pub fn may_assign(
     space: &SpaceUri,
@@ -223,7 +243,6 @@ mod tests {
             collection: MEMBER_COLLECTION.into(),
             rkey: did.into(),
             verified_cid: Some(CID.parse().unwrap()),
-            committed_rev: None,
             value: json!({"$type":MEMBER_COLLECTION,"member":did,"role":role,
                 "createdAt":"2026-12-15T00:00:00Z"}),
         }
@@ -280,7 +299,6 @@ mod tests {
             collection: ACCEPTANCE_COLLECTION.into(),
             rkey: "3l2abc".into(),
             verified_cid: Some(CID.parse().unwrap()),
-            committed_rev: None,
             value: json!({"invitation":{"uri":uri,"cid":CID},"acceptedAt":"2026-12-15T00:00:00Z"}),
         };
         let members = effective_members(&space(), &[invited, acceptance], &BTreeMap::new());

@@ -282,6 +282,7 @@ pub(in crate::project_board) fn daily(
                 crafts: Vec::new(),
                 claimed_at: None,
                 lease_expires_at: None,
+                lease_renewed_at: None,
                 assigned: false,
                 done_at: None,
                 blocker: None,

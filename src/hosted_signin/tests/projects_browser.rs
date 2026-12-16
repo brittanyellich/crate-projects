@@ -350,7 +350,6 @@ fn fixture_broker<T: HttpClient + Clone + Send + Sync + 'static>(
         collection: COLLECTION.into(),
         rkey: "catalog".into(),
         verified_cid: None,
-        committed_rev: None,
         value: json!({"$type":COLLECTION,"catalog":{"crate":{
             "title":"Existing board","members":members,"revision":8,
             "streams": {"projects":{"title":"Projects","milestones":[],"decisions":[],
