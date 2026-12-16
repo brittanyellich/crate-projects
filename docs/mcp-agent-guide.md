@@ -23,6 +23,8 @@ Agents working a Projects board pick up future items (ideas) with a small
 claim-and-report loop. Every write is credited to the agent's own DID; the
 board shows it as "Otto · agent for Brittany" from the agent's principal.
 
+Start each task with `get_agent_guide`, then:
+
 1. `next_item({board, role?, filters?})` returns the best item for you:
    items assigned to you first, then unassigned items (those linked to a
    craft named or tagged with your `role` first), oldest first. Filters:
