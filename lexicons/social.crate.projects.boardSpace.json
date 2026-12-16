@@ -1,0 +1,19 @@
+{
+  "lexicon": 1,
+  "id": "social.crate.projects.boardSpace",
+  "description": "A private Crate Projects Space: shared project boards, their event history, members and invitations. The Space owner decides membership with social.crate.projects.member records. The space key is the Space's name, such as projects.",
+  "defs": {
+    "main": {
+      "type": "space",
+      "key": "any",
+      "title": "Crate Projects board",
+      "description": "Project boards shared by people and agents. Members read the boards and add board events; the owner and admins manage members and invitations.",
+      "collections": [
+        "social.crate.projects.event",
+        "social.crate.projects.member",
+        "social.crate.projects.invitation",
+        "social.crate.projects.invitationAcceptance"
+      ]
+    }
+  }
+}
