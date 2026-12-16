@@ -392,13 +392,50 @@ struct FutureItem {
     updates: Vec<FutureUpdate>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     crafts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    claimed_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lease_expires_at: Option<String>,
+    /// The item was assigned to the lease holder before they claimed it, so
+    /// an expired lease keeps the assignment.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    assigned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    done_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    blocker: Option<Blocker>,
 }
+
+#[derive(Serialize, Deserialize)]
+struct Blocker {
+    reason: String,
+    needs: Needs,
+    /// The human who should unblock it: the agent's principal when it needs
+    /// a person. Absent means any board human (or any agent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    addressed_to: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Needs {
+    Person,
+    Agent,
+    Any,
+}
+
+pub(super) const DEFAULT_LEASE_MINUTES: u32 = 30;
+pub(super) const MAX_LEASE_MINUTES: u32 = 240;
 
 #[derive(Serialize, Deserialize)]
 struct FutureUpdate {
     note: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     status_only: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    lease_expired: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    evidence: Vec<String>,
     owner: Option<String>,
     status: FutureStatus,
     #[serde(flatten)]
@@ -407,12 +444,60 @@ struct FutureUpdate {
 
 impl FutureItem {
     fn update(&mut self, note: String, attribution: Attribution) {
+        self.report(note, Vec::new(), attribution);
+    }
+
+    fn report(&mut self, note: String, evidence: Vec<String>, attribution: Attribution) {
         self.updates.push(FutureUpdate {
             note,
             status_only: false,
+            lease_expired: false,
+            evidence,
             owner: self.owner.clone(),
             status: self.status,
             attribution,
+        });
+    }
+
+    fn end_lease(&mut self) {
+        self.claimed_at = None;
+        self.lease_expires_at = None;
+        self.assigned = false;
+    }
+
+    /// Releases the item once its lease has lapsed. The entry is dated at the
+    /// expiry and credited to the holder, so replaying the same events gives
+    /// the same history no matter when the lapse is noticed.
+    fn expire_lease(&mut self, now: chrono::DateTime<chrono::Utc>) {
+        let Some(expires) = self.lease_expires_at.clone() else {
+            return;
+        };
+        if event_time(&expires).is_some_and(|time| time > now) {
+            return;
+        }
+        let holder = self
+            .claimed_by
+            .take()
+            .or_else(|| self.owner.clone())
+            .unwrap_or_default();
+        if !self.assigned {
+            self.owner = None;
+        }
+        self.end_lease();
+        if matches!(self.status, FutureStatus::InProgress) {
+            self.status = FutureStatus::Queued;
+        }
+        self.updates.push(FutureUpdate {
+            note: "Lease expired; released".into(),
+            status_only: false,
+            lease_expired: true,
+            evidence: Vec::new(),
+            owner: self.owner.clone(),
+            status: self.status,
+            attribution: Attribution {
+                author: holder,
+                at: expires,
+            },
         });
     }
 }
@@ -444,6 +529,30 @@ pub(super) enum FutureChange {
         item: String,
         status: FutureStatus,
         note: String,
+    },
+    /// Claim with a lease, or extend a lease the actor already holds.
+    Lease {
+        item: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        minutes: Option<u32>,
+    },
+    Report {
+        item: String,
+        status: FutureStatus,
+        note: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        evidence: Vec<String>,
+    },
+    Block {
+        item: String,
+        reason: String,
+        needs: Needs,
+    },
+    Finish {
+        item: String,
+        evidence: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
     },
 }
 
@@ -490,6 +599,7 @@ pub(super) struct Snapshot<'a> {
     needs_me: Vec<&'a str>,
     needs_you: Vec<Attention<'a>>,
     future: BTreeMap<&'a str, &'a FutureItem>,
+    help_wanted: Vec<Attention<'a>>,
     ready_steps: Vec<ReadyStep<'a>>,
     pending_plan_decisions: Vec<PendingDecision<'a>>,
     can_edit_crafts: bool,
@@ -521,6 +631,10 @@ enum Attention<'a> {
         title: &'a str,
         note: Option<&'a str>,
         at: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        needs: Option<Needs>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        addressed_to: Option<&'a str>,
     },
 }
 
@@ -892,6 +1006,11 @@ impl State {
             .get_mut(board_id)
             .filter(|board| board.members.contains(&member.did))
             .ok_or(Error::Missing)?;
+        if let Some(now) = event_time(&at) {
+            for item in board.future.values_mut() {
+                item.expire_lease(now);
+            }
+        }
 
         let can_edit_profile =
             member.role == Role::Human && owner.is_none_or(|did| did == member.did);
@@ -1049,6 +1168,8 @@ impl State {
                     record.updates.push(FutureUpdate {
                         note: "Changed status.".into(),
                         status_only: true,
+                        lease_expired: false,
+                        evidence: Vec::new(),
                         owner: record.owner.clone(),
                         status,
                         attribution,
@@ -1084,10 +1205,18 @@ impl State {
                         })
                         .map(|candidate| candidate.did.as_str())
                         .collect::<Vec<_>>();
+                    let principal = member.principal.as_deref().filter(|did| {
+                        board.members.iter().any(|candidate| candidate == did)
+                            && self
+                                .members
+                                .iter()
+                                .any(|person| &person.did == did && person.role == Role::Human)
+                    });
                     apply_future(
                         &mut board.future,
                         &future_members,
                         member,
+                        principal,
                         change,
                         attribution,
                     )?;
@@ -1463,26 +1592,26 @@ impl State {
                         .filter(|(_, item)| {
                             !item.archived && matches!(item.status, FutureStatus::Blocked)
                         })
-                        .filter_map(|(id, item)| {
-                            let owner = item.owner.as_deref()?;
-                            self.members
-                                .iter()
-                                .any(|candidate| {
-                                    candidate.did == owner
-                                        && matches!(candidate.role, Role::Agent | Role::FutureAgent)
-                                })
-                                .then(|| {
-                                    let last = item.updates.last();
-                                    Attention::Blocked {
-                                        agent: owner,
-                                        item: id,
-                                        title: &item.title,
-                                        note: last.map(|update| update.note.as_str()),
-                                        at: last.map(|update| update.attribution.at.as_str()),
-                                    }
-                                })
-                        }),
+                        .filter(|(_, item)| {
+                            item.blocker
+                                .as_ref()
+                                .is_none_or(|blocker| blocker.needs != Needs::Agent)
+                        })
+                        .filter_map(|(id, item)| blocked(&self.members, id, item)),
                 )
+                .collect(),
+            help_wanted: board
+                .future
+                .iter()
+                .filter(|(_, item)| {
+                    !item.archived
+                        && matches!(item.status, FutureStatus::Blocked)
+                        && item
+                            .blocker
+                            .as_ref()
+                            .is_some_and(|blocker| blocker.needs != Needs::Person)
+                })
+                .filter_map(|(id, item)| blocked(&self.members, id, item))
                 .collect(),
             needs_me: board
                 .streams
@@ -1503,10 +1632,34 @@ impl State {
     }
 }
 
+fn blocked<'a>(members: &[Member], id: &'a str, item: &'a FutureItem) -> Option<Attention<'a>> {
+    let owner = item.owner.as_deref()?;
+    (item.blocker.is_some()
+        || members.iter().any(|candidate| {
+            candidate.did == owner && matches!(candidate.role, Role::Agent | Role::FutureAgent)
+        }))
+    .then(|| {
+        let last = item.updates.last();
+        Attention::Blocked {
+            agent: owner,
+            item: id,
+            title: &item.title,
+            note: last.map(|update| update.note.as_str()),
+            at: last.map(|update| update.attribution.at.as_str()),
+            needs: item.blocker.as_ref().map(|blocker| blocker.needs),
+            addressed_to: item
+                .blocker
+                .as_ref()
+                .and_then(|blocker| blocker.addressed_to.as_deref()),
+        }
+    })
+}
+
 fn apply_future(
     items: &mut BTreeMap<String, FutureItem>,
     owners: &[&str],
     actor: &Member,
+    principal: Option<&str>,
     change: FutureChange,
     attribution: Attribution,
 ) -> Result<(), Error> {
@@ -1540,6 +1693,11 @@ fn apply_future(
                 status: FutureStatus::Queued,
                 updates: Vec::new(),
                 crafts: Vec::new(),
+                claimed_at: None,
+                lease_expires_at: None,
+                assigned: false,
+                done_at: None,
+                blocker: None,
             };
             record.update(note, attribution);
             items.insert(item, record);
@@ -1559,6 +1717,7 @@ fn apply_future(
             }
             record.owner = Some(owner);
             record.claimed_by = None;
+            record.end_lease();
             record.update(note, attribution);
         }
         FutureChange::Claim { item, note } => {
@@ -1589,6 +1748,7 @@ fn apply_future(
             }
             record.owner = None;
             record.claimed_by = None;
+            record.end_lease();
             if matches!(record.status, FutureStatus::InProgress) {
                 record.status = FutureStatus::Queued;
             }
@@ -1607,8 +1767,122 @@ fn apply_future(
             record.status = status;
             record.update(note, attribution);
         }
+        FutureChange::Lease { item, minutes } => {
+            if !matches!(actor.role, Role::Human | Role::Agent) {
+                return Err(Error::Forbidden);
+            }
+            let minutes = minutes.unwrap_or(DEFAULT_LEASE_MINUTES);
+            if !(1..=MAX_LEASE_MINUTES).contains(&minutes) {
+                return Err(Error::Invalid);
+            }
+            let record = items.get_mut(&item).ok_or(Error::Missing)?;
+            if record.archived || matches!(record.status, FutureStatus::Done) {
+                return Err(Error::Invalid);
+            }
+            if record
+                .owner
+                .as_deref()
+                .is_some_and(|owner| owner != actor.did)
+                || (record.lease_expires_at.is_some()
+                    && record.claimed_by.as_deref() != Some(&actor.did))
+            {
+                return Err(Error::Conflict);
+            }
+            let expires = event_time(&attribution.at).ok_or(Error::Invalid)?
+                + chrono::Duration::minutes(i64::from(minutes));
+            let expires = expires.to_rfc3339();
+            let extending = record.lease_expires_at.is_some();
+            if !extending {
+                record.assigned = record.owner.is_some() && record.claimed_by.is_none();
+                record.owner = Some(actor.did.clone());
+                record.claimed_by = Some(actor.did.clone());
+                record.claimed_at = Some(attribution.at.clone());
+            }
+            record.lease_expires_at = Some(expires);
+            record.blocker = None;
+            if !extending || !matches!(record.status, FutureStatus::InProgress) {
+                record.status = FutureStatus::InProgress;
+                record.update(format!("Claimed for {minutes} minutes."), attribution);
+            }
+        }
+        FutureChange::Report {
+            item,
+            status,
+            note,
+            evidence,
+        } => {
+            let record = owned(items, &item, actor)?;
+            if !valid_text(&note)
+                || !valid_evidence(&evidence)
+                || matches!(status, FutureStatus::Blocked | FutureStatus::Done)
+            {
+                return Err(Error::Invalid);
+            }
+            record.status = status;
+            record.blocker = None;
+            record.report(note, evidence, attribution);
+        }
+        FutureChange::Block {
+            item,
+            reason,
+            needs,
+        } => {
+            let record = owned(items, &item, actor)?;
+            if !valid_text(&reason) {
+                return Err(Error::Invalid);
+            }
+            record.status = FutureStatus::Blocked;
+            record.lease_expires_at = None;
+            record.blocker = Some(Blocker {
+                reason: reason.clone(),
+                needs,
+                addressed_to: principal
+                    .filter(|_| needs == Needs::Person)
+                    .map(str::to_owned),
+            });
+            record.update(reason, attribution);
+        }
+        FutureChange::Finish {
+            item,
+            evidence,
+            note,
+        } => {
+            let record = owned(items, &item, actor)?;
+            if !valid_evidence(&evidence)
+                || !evidence.iter().any(|link| link.starts_with("https://"))
+                || note.as_deref().is_some_and(|note| !valid_text(note))
+            {
+                return Err(Error::Invalid);
+            }
+            record.status = FutureStatus::Done;
+            record.done_at = Some(attribution.at.clone());
+            record.lease_expires_at = None;
+            record.blocker = None;
+            record.report(
+                note.unwrap_or_else(|| "Done.".into()),
+                evidence,
+                attribution,
+            );
+        }
     }
     Ok(())
+}
+
+fn owned<'a>(
+    items: &'a mut BTreeMap<String, FutureItem>,
+    item: &str,
+    actor: &Member,
+) -> Result<&'a mut FutureItem, Error> {
+    let record = items.get_mut(item).ok_or(Error::Missing)?;
+    if !matches!(actor.role, Role::Human | Role::Agent | Role::FutureAgent)
+        || record.owner.as_deref() != Some(&actor.did)
+    {
+        return Err(Error::Forbidden);
+    }
+    if record.archived {
+        return Err(Error::Invalid);
+    }
+    Ok(record)
 }
 
 pub(super) const MAX_CRAFT_BODY: usize = 32 * 1024;

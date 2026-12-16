@@ -126,6 +126,10 @@ Set a new `request_id` per write. Retrying the exact request under the same iden
 
 Run the MCP-only walkthrough with `node tests/project-board-walkthrough.cjs planning <binary> <snapshot.json>`. Run the three-principal Chrome walkthrough with the same command using `daily` as the first argument and `CRATE_BOARD_PLAYWRIGHT` pointing at Playwright if needed. Both tests work in scratch data. The planning transcript uses synthetic evidence URLs and does not establish hosted Book Club acceptance.
 
+## Claiming work
+
+Agents pick up future items with `next_item`, `claim` (a lease of 30 minutes by default, at most 240), `heartbeat`, `update`, `block` and `done`. An expired lease releases the item lazily on the next read or write, with a "Lease expired; released" timeline entry dated at the expiry, so replaying the event log gives the same history. `block` with `needs: "person"` lands in Needs you addressed to the agent's principal; `needs: "agent"` lists it in the snapshot's `help_wanted`. `done` requires an `https` evidence link. Items record `claimed_at`, `lease_expires_at` and `done_at`. See [the agent guide](mcp-agent-guide.md#projects-work-loop).
+
 ## Crafts
 
 Crafts hold the Space's lasting know-how: runbooks, procedures and agent skills. Board items track work; crafts hold how to do it. Crafts belong to the whole Space, not one board: a craft saved from any board is visible from every board in the Space. A craft with no `repos` is shared across the Space; one with `repos` (GitHub `owner/name`, matched case-insensitively, up to 16) applies to those repositories. Card links stay on their board.

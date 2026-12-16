@@ -279,6 +279,11 @@ pub(in crate::project_board) fn daily(
                 status: FutureStatus::Queued,
                 updates: Vec::new(),
                 crafts: Vec::new(),
+                claimed_at: None,
+                lease_expires_at: None,
+                assigned: false,
+                done_at: None,
+                blocker: None,
             };
             item.update(idea.note, attribution());
             Ok((id, item))
