@@ -353,3 +353,31 @@ test('Space index entries are versioned internally and never served publicly', a
   assert.equal((await request(new URL('/space-index/short', grantUrl), 'GET')).status, 404);
   assert.equal((await worker.fetch(new Request(`https://${name}${entry('a').pathname}`), env)).status, 404);
 });
+
+test('the container starts without PROJECTS_ROSTER and passes it only when set', async () => {
+  for (const roster of [undefined, '{}']) {
+    const started = [];
+    const ctx = {
+      storage: { get: async () => undefined, put: async () => {} },
+      container: {
+        running: false,
+        images: { base: 'fixture-image' },
+        interceptOutboundHttp: async () => {},
+        start: options => { started.push(options.env); ctx.container.running = true; },
+        monitor: () => new Promise(() => {}),
+        setInactivityTimeout: async () => {},
+        getTcpPort: () => ({ fetch: async () => new Response(null, { status: 204 }) }),
+      },
+      blockConcurrencyWhile: async callback => callback(),
+    };
+    const env = {
+      PROJECTS_SIGNING_JWK: 'jwk', PROJECTS_AUTHORITY_DID: 'did:plc:a',
+      PROJECTS_PDS: 'https://pds.example', PROJECTS_SPACE_KEY: 'projects', PROJECTS_BIND: '0.0.0.0:8084',
+    };
+    if (roster !== undefined) env.PROJECTS_ROSTER = roster;
+    await new ProjectsContainer(ctx, env).ready();
+    assert.equal(started.length, 1);
+    assert.equal(Object.hasOwn(started[0], 'PROJECTS_ROSTER'), roster !== undefined);
+    if (roster !== undefined) assert.equal(started[0].PROJECTS_ROSTER, roster);
+  }
+});

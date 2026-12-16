@@ -124,7 +124,7 @@ export class ProjectsContainer extends DurableObject {
     }
     if (!container.running) {
       const keys = [
-        "PROJECTS_SIGNING_JWK", "PROJECTS_AUTHORITY_DID", "PROJECTS_ROSTER",
+        "PROJECTS_SIGNING_JWK", "PROJECTS_AUTHORITY_DID",
         "PROJECTS_PDS", "PROJECTS_SPACE_KEY", "PROJECTS_BIND",
       ];
       const env = Object.fromEntries(keys.map(key => {
@@ -132,6 +132,9 @@ export class ProjectsContainer extends DurableObject {
         if (!value) throw new Error("Projects configuration incomplete");
         return [key, value];
       }));
+      // The roster is an optional migration fallback; without it the Space's
+      // member records decide who belongs.
+      if (this.env.PROJECTS_ROSTER) env.PROJECTS_ROSTER = this.env.PROJECTS_ROSTER;
       if (this.env.PROJECTS_ORIGIN) {
         env.PROJECTS_RESOURCE = `${this.env.PROJECTS_ORIGIN}/mcp`;
       }
