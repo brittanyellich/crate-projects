@@ -635,7 +635,10 @@ async fn authorize_selected_client(
         ];
         if matches!(
             app,
-            CLAUDE_PUBLIC_CLIENT | CODEX_PUBLIC_CLIENT | CHATGPT_PUBLIC_CLIENT | OPENCODE_PUBLIC_CLIENT
+            CLAUDE_PUBLIC_CLIENT
+                | CODEX_PUBLIC_CLIENT
+                | CHATGPT_PUBLIC_CLIENT
+                | OPENCODE_PUBLIC_CLIENT
         ) || app.ends_with(MUSE_METADATA)
         {
             fields.push(("client_id", app));

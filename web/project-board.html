@@ -155,6 +155,9 @@
   [data-theme="dark"] #space-menu, [data-theme="dark"] .picker-menu { background: #262335; }
   [data-theme="dark"] #space-menu button:hover, [data-theme="dark"] .picker-menu button:hover { background: #403b54; }
   .space-row { display: flex; align-items: center; gap: 4px; }
+  .space-group { margin: 8px 8px 2px; font-size: 12px; font-weight: 600; color: var(--muted, #6b7280); text-transform: uppercase; letter-spacing: .04em; }
+  .space-row.invited { justify-content: space-between; padding: 4px 8px; }
+  .space-row.invited > span { display: flex; align-items: center; gap: 6px; }
   main:has(#settings-page:not([hidden])) > header { display: none; }
   #settings-page { max-width: 1040px; margin: 0 auto; }
   .settings-layout { display: grid; grid-template-columns: minmax(140px, 200px) minmax(0, 1fr); gap: 32px; margin-top: 24px; }
@@ -1937,7 +1940,12 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
       active.canCreateSpace = listing.can_create_space;
       element('add-space').hidden = oauth && !active.canCreateSpace;
       boards.replaceChildren();
+      let sharedHeading = false;
       for (const board of listing.boards) {
+        if (board.shared && !sharedHeading) {
+          sharedHeading = true;
+          add(boards, 'p', 'Shared with you').className = 'space-group';
+        }
         const row = add(boards, 'div');
         row.className = 'space-row';
         row.dataset.board = board.id;
@@ -1958,6 +1966,37 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
           refresh();
         };
       }
+      // shared-invitations:start
+      if (listing.invitations?.length) {
+        add(boards, 'p', 'Invited').className = 'space-group';
+        for (const invite of listing.invitations) {
+          const row = add(boards, 'div');
+          row.className = 'space-row invited';
+          const label = add(row, 'span');
+          boardIcon(add(label, 'span'), invite.icon, invite.title);
+          add(label, 'span', invite.title);
+          const accept = add(row, 'button', 'Accept');
+          accept.type = 'button';
+          accept.className = 'accept-invite';
+          accept.onclick = async () => {
+            accept.disabled = true;
+            try {
+              const receipt = await postJson('/spaces/accept', {invitation: invite.invitation}, 'Could not accept the invitation.');
+              if (oauth) {
+                const url = new URL(location.href);
+                url.searchParams.set('space', receipt.board);
+                history.replaceState(null, '', url);
+              }
+              resetBoard();
+              openBoard({...session, board: undefined, revision: 0});
+            } catch (error) {
+              accept.disabled = false;
+              showStatus(error.message);
+            }
+          };
+        }
+      }
+      // shared-invitations:end
       if (listing.boards.length) {
         const requested = new URLSearchParams(location.search).get('space');
         active.board = listing.boards.find(board => board.id === requested)?.id ?? listing.boards[0].id;

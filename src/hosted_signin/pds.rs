@@ -336,7 +336,13 @@ impl<T> PdsLogin<T> {
                 .ok_or(())?
                 .reflection_scope()
                 .map_err(|_| ())?;
-            self.metadata.scopes = vec![Scope::Known(KnownScope::Atproto), Scope::Unknown(scope)];
+            self.metadata.scopes = std::iter::once(Scope::Known(KnownScope::Atproto))
+                .chain(
+                    scope
+                        .split_whitespace()
+                        .map(|scope| Scope::Unknown(scope.into())),
+                )
+                .collect();
             self.rhythm_agent = false;
         }
         if self.browser_store.is_some() {
@@ -1145,7 +1151,13 @@ impl<T: HttpClient + Clone + Send + Sync + 'static> Upstream for PdsLogin<T> {
             let config = login.weekly_config.take().ok_or(())?;
             let scope = login.setup_scope.take().ok_or(())?;
             login.metadata.client_id = public["client_id"].as_str().ok_or(())?.into();
-            login.metadata.scopes = vec![Scope::Known(KnownScope::Atproto), Scope::Unknown(scope)];
+            login.metadata.scopes = std::iter::once(Scope::Known(KnownScope::Atproto))
+                .chain(
+                    scope
+                        .split_whitespace()
+                        .map(|scope| Scope::Unknown(scope.into())),
+                )
+                .collect();
             let did = login.did.as_str().to_owned();
             let txn = tokio::spawn(login.begin_session())
                 .await
@@ -1315,7 +1327,11 @@ impl<T> PdsLogin<T> {
     pub(super) fn with_projects_scope(mut self, scope: String) -> Self {
         self.public_metadata["client_name"] = json!("Projects");
         self.public_metadata["scope"] = json!(format!("atproto {scope}"));
-        self.metadata.scopes.push(Scope::Unknown(scope));
+        self.metadata.scopes.extend(
+            scope
+                .split_whitespace()
+                .map(|scope| Scope::Unknown(scope.into())),
+        );
         self
     }
 
@@ -1335,7 +1351,13 @@ impl<T> PdsLogin<T> {
         self.public_metadata["client_name"] = json!(name);
         self.public_metadata["scope"] = json!(format!("atproto {scope}"));
         self.metadata.client_id = client_id;
-        self.metadata.scopes = vec![Scope::Known(KnownScope::Atproto), Scope::Unknown(scope)];
+        self.metadata.scopes = std::iter::once(Scope::Known(KnownScope::Atproto))
+            .chain(
+                scope
+                    .split_whitespace()
+                    .map(|scope| Scope::Unknown(scope.into())),
+            )
+            .collect();
         Ok(self)
     }
 

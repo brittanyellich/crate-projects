@@ -5,6 +5,7 @@ use super::{URL_SAFE_NO_PAD, fingerprint};
 use atrium_xrpc::XrpcClient;
 use axum::{Router, http::request::Parts};
 use base64::Engine;
+use crate_projects::{TemplatePackage, personal::PersonalSpace, planner::GOAL};
 use rmcp::{
     ErrorData as McpError, RoleServer, ServerHandler,
     model::{
@@ -18,7 +19,6 @@ use rmcp::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use crate_projects::{TemplatePackage, personal::PersonalSpace, planner::GOAL};
 use tokio::sync::Mutex;
 use url::Url;
 

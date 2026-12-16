@@ -42,6 +42,10 @@ pub(super) struct Entry {
     pub(super) board: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) invitation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) icon: Option<String>,
 }
 
 enum Backend {
@@ -250,6 +254,8 @@ mod tests {
             status,
             board: None,
             invitation: None,
+            title: None,
+            icon: None,
         }
     }
 

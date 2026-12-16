@@ -522,10 +522,16 @@ fn refreshable_session(session: &atrium_oauth::store::session::Session) -> bool 
 
 pub(super) fn spaces_scope(create: bool) -> String {
     use super::projects_space::{COLLECTION, SPACE_TYPE};
-    format!(
-        "space:{SPACE_TYPE}?authority=self&skey=*&action=read&action=read_self&action=create&collection={COLLECTION}{}",
-        if create { "&manage=create" } else { "" }
-    )
+    if create {
+        format!(
+            "space:{SPACE_TYPE}?authority=self&skey=*&action=read&action=read_self&action=create&collection={COLLECTION}&manage=create"
+        )
+    } else {
+        format!(
+            "space:{SPACE_TYPE}?authority=self&skey=*&action=read&action=read_self&action=create&collection={COLLECTION} {}",
+            super::projects_space::ProjectsSpace::member_scope()
+        )
+    }
 }
 
 impl<T: atrium_xrpc::HttpClient + Clone + Send + Sync + 'static> ProjectsUpstream<T> {
@@ -920,29 +926,26 @@ pub(super) struct GrantSummary {
 }
 
 pub(super) async fn grant_summary(grant: &ProjectGrant) -> GrantSummary {
-    let boards = match tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        grant.access("", None),
-    )
-    .await
-    {
-        Ok(Ok(listing)) => listing["boards"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|board| {
-                let title = board["title"].as_str()?.trim();
-                (!title.is_empty()).then(|| {
-                    (
-                        title.chars().take(120).collect(),
-                        board["icon"].as_str().map(str::to_owned),
-                    )
+    let boards =
+        match tokio::time::timeout(std::time::Duration::from_secs(5), grant.access("", None)).await
+        {
+            Ok(Ok(listing)) => listing["boards"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|board| {
+                    let title = board["title"].as_str()?.trim();
+                    (!title.is_empty()).then(|| {
+                        (
+                            title.chars().take(120).collect(),
+                            board["icon"].as_str().map(str::to_owned),
+                        )
+                    })
                 })
-            })
-            .take(8)
-            .collect(),
-        _ => Vec::new(),
-    };
+                .take(8)
+                .collect(),
+            _ => Vec::new(),
+        };
     GrantSummary {
         owner: grant.space_owner(),
         boards,
@@ -952,10 +955,17 @@ pub(super) async fn grant_summary(grant: &ProjectGrant) -> GrantSummary {
 /// The board icon, drawn from the same Lucide symbols the board page uses.
 fn board_icon(icon: Option<&str>, title: &str) -> String {
     let symbol = icon
-        .filter(|name| !name.is_empty() && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'))
+        .filter(|name| {
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
         .and_then(|name| {
             let board = include_str!("../../web/project-board.html");
-            let start = board.find(&format!("<symbol id=\"lucide-{name}\" viewBox=\"0 0 24 24\">"))?;
+            let start = board.find(&format!(
+                "<symbol id=\"lucide-{name}\" viewBox=\"0 0 24 24\">"
+            ))?;
             let inner = &board[start..];
             let open = inner.find('>')? + 1;
             let close = inner.find("</symbol>")?;
@@ -967,7 +977,14 @@ fn board_icon(icon: Option<&str>, title: &str) -> String {
         ),
         None => format!(
             r#"<span class="board-icon" aria-hidden="true">{}</span>"#,
-            goal_page::escape(&title.chars().next().unwrap_or('P').to_uppercase().to_string())
+            goal_page::escape(
+                &title
+                    .chars()
+                    .next()
+                    .unwrap_or('P')
+                    .to_uppercase()
+                    .to_string()
+            )
         ),
     }
 }
@@ -980,23 +997,45 @@ fn grant_cards(summary: &GrantSummary) -> String {
     );
     if summary.boards.is_empty() {
         return format!(
-            r#"<div class="grant"><span class="board-icon" aria-hidden="true">P</span><span><span class="eyebrow">Access to</span><strong>A private Projects Space</strong><small>owned by {owner}</small></span></div>"#
+            r#"{SPACES_GRANT}<div class="grant"><span class="board-icon" aria-hidden="true">P</span><span><span class="eyebrow">Starting with</span><strong>A private Projects Space</strong><small>owned by {owner}</small></span></div>"#
         );
     }
-    summary
+    let boards: String = summary
         .boards
         .iter()
         .map(|(title, icon)| {
             format!(
-                r#"<div class="grant">{}<span><span class="eyebrow">Access to</span><strong>{} · <span class="muted">owned by {owner}</span></strong></span></div>"#,
+                r#"<div class="grant">{}<span><span class="eyebrow">Starting with</span><strong>{} · <span class="muted">owned by {owner}</span></strong></span></div>"#,
                 board_icon(icon.as_deref(), title),
                 escape(title)
             )
         })
-        .collect()
+        .collect();
+    format!("{SPACES_GRANT}{boards}")
 }
 
-const AGENT_ALLOWS: &str = "<p>If you allow it, this agent can:</p><ul class=\"allows\"><li>read the boards above, including cards, plans and crafts;</li><li>add ideas, claim unassigned work and update the cards it owns;</li><li>post progress and evidence, mark work blocked, and ask people for decisions;</li><li>do only what its role on the board allows. It can’t manage members or change who has access.</li></ul><p class=\"muted\">You can remove the agent from the board’s Members settings at any time.</p>";
+const SPACES_GRANT: &str = r#"<div class="grant"><span class="board-icon" aria-hidden="true">P</span><span><span class="eyebrow">Access to</span><strong>Projects Spaces you’re a member of</strong><small>Each Space’s owner still decides who is a member. Removal from a Space ends access to it right away.</small></span></div>"#;
+
+const AGENT_ALLOWS: &str = "<p>If you allow it, this agent can:</p><ul class=\"allows\"><li>read boards in Projects Spaces you’re a member of, including cards, plans and crafts;</li><li>accept invitations to other Projects Spaces;</li><li>add ideas, claim unassigned work and update the cards it owns;</li><li>post progress and evidence, mark work blocked, and ask people for decisions;</li><li>do only what its role on the board allows. It can’t manage members or change who has access.</li></ul><p class=\"muted\">You can remove the agent from the board’s Members settings at any time.</p>";
+
+/// Sign-in couldn't start. The usual cause is an account whose PDS doesn't
+/// support private Spaces, which rejects the Projects permission outright.
+pub(super) const SPACES_UNSUPPORTED: &str = "Sign-in couldn’t start. Projects keeps boards in private atproto Spaces, so your account’s server (PDS) must support Spaces. If it does, try again in a minute; if your server doesn’t support Spaces yet, Projects can’t use this account until it does.";
+
+pub(super) fn sign_in_unavailable(browser: bool) -> Response {
+    let mut response = if browser {
+        html(
+            "Projects can’t use this account yet",
+            format!("<p>{SPACES_UNSUPPORTED}</p><p><a href=\"/\">Back to Projects</a></p>"),
+        )
+    } else {
+        json_response(
+            json!({"error":"temporarily_unavailable","error_description":SPACES_UNSUPPORTED}),
+        )
+    };
+    *response.status_mut() = StatusCode::BAD_GATEWAY;
+    response
+}
 
 pub(super) fn consent_page(
     title: &str,
@@ -1924,6 +1963,27 @@ async fn issue_invitation(
     web_result(result).into_response()
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AcceptSpace {
+    invitation: String,
+}
+
+async fn accept_space(
+    State(broker): State<Arc<Broker>>,
+    headers: HeaderMap,
+    axum::Json(input): axum::Json<AcceptSpace>,
+) -> Response {
+    if !same_origin(&broker, &headers) {
+        return error(StatusCode::FORBIDDEN, "origin_mismatch");
+    }
+    let result = match session(&broker, &headers).await {
+        Ok(grant) => grant.accept_any_invitation(&input.invitation).await,
+        Err(error) => Err(error),
+    };
+    web_result(result).into_response()
+}
+
 async fn my_spaces(State(broker): State<Arc<Broker>>, headers: HeaderMap) -> Response {
     let result = match session(&broker, &headers).await {
         Ok(grant) => grant.my_spaces().await,
@@ -2105,6 +2165,7 @@ pub(super) fn browser_router(broker: Arc<Broker>) -> Router {
         .route("/boards/{board}/invitations", post(issue_invitation))
         .route("/members", get(list_members).post(put_member))
         .route("/spaces/mine", get(my_spaces))
+        .route("/spaces/accept", post(accept_space))
         .route("/members/remove", post(remove_member))
         .route("/members/import-roster", post(import_roster))
         .layer(DefaultBodyLimit::max(64 * 1024))
@@ -2492,7 +2553,13 @@ mod tests {
             assert!(policy.contains(directive), "{directive} in {policy}");
         }
         assert!(!policy.contains("unsafe-eval") && !policy.contains("script-src 'unsafe-inline'"));
-        let nonce = policy.split("'nonce-").nth(1).unwrap().split('\'').next().unwrap();
+        let nonce = policy
+            .split("'nonce-")
+            .nth(1)
+            .unwrap()
+            .split('\'')
+            .next()
+            .unwrap();
         let page = page_text(response).await;
         assert!(page.contains(&format!("<script nonce=\"{nonce}\">")));
         assert!(page.contains(r#"<img src="/projects-icon.png""#));
@@ -2521,7 +2588,10 @@ mod tests {
         ))
         .await;
         assert!(page.contains("Attie &lt;3 · <span class=\"muted\">owned by"));
-        assert!(page.contains(r#"<path d="m12 15-3-3a22"#), "rocket icon drawn");
+        assert!(
+            page.contains(r#"<path d="m12 15-3-3a22"#),
+            "rocket icon drawn"
+        );
         assert!(page.contains("If you allow it, this agent can:"));
         assert!(page.contains("Your account"));
         let markup = page.split("<script").next().unwrap();
@@ -2536,7 +2606,13 @@ mod tests {
             boards: vec![],
         };
         let page = page_text(consent_page(
-            "Connect to Projects", "unused", "", Some(&empty), "csrf", "Allow", false,
+            "Connect to Projects",
+            "unused",
+            "",
+            Some(&empty),
+            "csrf",
+            "Allow",
+            false,
         ))
         .await;
         assert!(page.contains("A private Projects Space"));
