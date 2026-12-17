@@ -2785,7 +2785,7 @@ impl Outage {
             BoardError::Unauthorized
         } else if self.down.load(Acquire) {
             crate_projects::diag::record(
-                crate_projects::diag::Stage::ConnectorIssue,
+                crate_projects::diag::Stage::ConnectorOutage,
                 None,
                 None,
                 crate_projects::diag::Class::Network,

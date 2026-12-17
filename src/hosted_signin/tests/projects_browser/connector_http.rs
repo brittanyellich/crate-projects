@@ -772,7 +772,7 @@ fn assert_refused(status: StatusCode, headers: &HeaderMap, body: &Value) {
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(body, &json!({"error": "temporarily_unavailable"}));
     let diag = headers[crate_projects::diag::HEADER].to_str().unwrap();
-    assert!(diag.starts_with("stage=connector_issue;"), "{diag}");
+    assert!(diag.starts_with("stage=connector_"), "{diag}");
     assert!(crate_projects::diag::valid_header(diag));
 }
 

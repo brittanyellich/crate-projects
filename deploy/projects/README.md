@@ -156,7 +156,7 @@ and board access. A connector consent never falls back to access alone: if the
 upstream session isn't refreshable or the connector session can't be saved or
 restored, `/oauth/token` returns `503 temporarily_unavailable` without an
 access token or saved session, and the container sends the
-`stage=connector_issue` diagnostic. Without the key, agent sign-in stays
+`stage=connector_seed|seal|slot|subject|store|restore|outage` diagnostic (fixed phase names). Without the key, agent sign-in stays
 access-only and the metadata doesn't advertise `refresh_token`.
 
 The AT Protocol OAuth profile leaves session and refresh-token lifetimes to

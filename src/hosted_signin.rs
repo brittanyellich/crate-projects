@@ -1470,13 +1470,14 @@ async fn exchange(State(broker): State<Arc<Broker>>, headers: HeaderMap, body: B
         invitation: code.request.project_invitation,
     };
     let issued = async {
-        let failed = |kind| {
+        use crate_projects::diag::Stage;
+        let failed = |stage: Stage| {
             crate_projects::diag::record(
-                crate_projects::diag::Stage::ConnectorIssue,
+                stage,
                 None,
                 None,
                 crate_projects::diag::Class::Internal,
-                kind,
+                stage.as_str(),
             );
         };
         // Without a refreshable upstream session the connector can't last;
@@ -1485,22 +1486,25 @@ async fn exchange(State(broker): State<Arc<Broker>>, headers: HeaderMap, body: B
             .project
             .as_mut()
             .and_then(|project| project.connector_seed.take())
-            .ok_or_else(|| failed("missing upstream session"))?;
+            .ok_or_else(|| failed(Stage::ConnectorSeed))?;
         let encoded = refresh
             .encode(&broker, &client)
-            .map_err(|()| failed("seal"))?;
+            .map_err(|()| failed(Stage::ConnectorSeal))?;
         let mut slot = refresh
             .slot(&broker, &client)
-            .map_err(|()| failed("slot"))?;
+            .map_err(|()| failed(Stage::ConnectorSlot))?;
         if let Some(pds) = login.project.as_ref().and_then(|p| p.actor_pds.clone()) {
             slot = slot.with_actor_pds(pds);
         }
-        let subject = login.did.parse().map_err(|_| failed("subject"))?;
+        let subject = login
+            .did
+            .parse()
+            .map_err(|_| failed(Stage::ConnectorSubject))?;
         let _lock = slot.lock().await;
         let deadline = slot
             .create_connector(seed, &subject, &refresh.secret)
             .await
-            .map_err(|_| failed("store"))?;
+            .map_err(|_| failed(Stage::ConnectorStore))?;
         let restored = match refresh.invitation.clone() {
             Some(invitation) => {
                 broker
@@ -1513,7 +1517,7 @@ async fn exchange(State(broker): State<Arc<Broker>>, headers: HeaderMap, body: B
         let project = match restored {
             Ok(project) => project,
             Err(_) => {
-                failed("restore");
+                failed(Stage::ConnectorRestore);
                 slot.remove_browser().await.map_err(|_| ())?;
                 return Err(());
             }
