@@ -217,18 +217,27 @@ const diagErrors = "other|AuthMissing|AuthRequired|InvalidToken|ExpiredToken|Inv
 const diagClasses = "xrpc_auth|xrpc_invalid|xrpc_other|network|decode|timeout|internal";
 const diagPattern = new RegExp(`^stage=(${diagStages});status=(\\d{1,3});error=(${diagErrors});class=(${diagClasses});ref=([0-9a-f]{8})$`);
 
-function stripDiagnostic(response, path) {
+// Fixed labels for exact paths only, so no DID, board id or workspace key
+// from the path reaches the log.
+const diagRoutes = new Map([
+  ["/boards", "boards"], ["/mcp", "mcp"], ["/oauth/atproto/callback", "callback"],
+  ["/oauth/token", "token"], ["/oauth/authorize", "authorize"], ["/oauth/consent", "consent"],
+  ["/members", "members"], ["/spaces/mine", "spaces_mine"],
+]);
+
+function stripDiagnostic(response, pathname) {
+  const route = diagRoutes.get(pathname) ?? "other";
   const value = response.headers.get(diagHeader);
   if (value === null) return response;
   const match = value.length <= 160 ? diagPattern.exec(value) : null;
   if (match) {
     console.log(JSON.stringify({
       diag: { stage: match[1], status: Number(match[2]), error: match[3], class: match[4], ref: match[5] },
-      path,
+      route,
       status: response.status,
     }));
   } else {
-    console.log(JSON.stringify({ diag: "invalid", path, status: response.status }));
+    console.log(JSON.stringify({ diag: "invalid", route, status: response.status }));
   }
   const stripped = new Response(response.body, response);
   stripped.headers.delete(diagHeader);

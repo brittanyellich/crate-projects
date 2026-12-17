@@ -493,7 +493,7 @@ const headers = () => ({
   'x-other': 'kept',
 });
 
-async function proxy(diag) {
+async function proxy(diag, path = '/boards') {
   const env = { PROJECTS: { getByName: () => ({
     fetch: async () => new Response(diagBody, {
       status: 500,
@@ -504,7 +504,7 @@ async function proxy(diag) {
   const original = console.log;
   console.log = (...args) => logs.push(args.join(' '));
   try {
-    const response = await worker.fetch(new Request('https://project.crate.social/boards'), env);
+    const response = await worker.fetch(new Request(`https://project.crate.social${path}`), env);
     return { response, logs };
   } finally {
     console.log = original;
@@ -525,7 +525,7 @@ test('a valid diagnostic is logged as structured fields and stripped', async () 
   assert.equal(logs.length, 1);
   assert.deepEqual(JSON.parse(logs[0]), {
     diag: { stage: 'authorize_space_sync', status: 502, error: 'UpstreamFailure', class: 'xrpc_other', ref: '0a1b2c3d' },
-    path: '/boards',
+    route: 'boards',
     status: 500,
   });
 });
@@ -545,7 +545,7 @@ test('invalid or injected diagnostics are stripped and never logged verbatim', a
     const { response, logs } = await proxy(value);
     await assertUnchanged(response);
     assert.equal(logs.length, 1);
-    assert.deepEqual(JSON.parse(logs[0]), { diag: 'invalid', path: '/boards', status: 500 });
+    assert.deepEqual(JSON.parse(logs[0]), { diag: 'invalid', route: 'boards', status: 500 });
     assert(!logs[0].includes(did) && !logs[0].includes(token) && !logs[0].includes('Custom'));
   }
   // A newline can't be sent in a header; a value that tries is refused by
@@ -557,4 +557,26 @@ test('responses without a diagnostic are untouched and not logged', async () => 
   const { response, logs } = await proxy(undefined);
   await assertUnchanged(response);
   assert.deepEqual(logs, []);
+});
+
+test('diagnostic logs name fixed routes and never echo the path', async () => {
+  const valid = 'stage=get_space;status=502;error=UpstreamFailure;class=xrpc_other;ref=0a1b2c3d';
+  const did = 'did:plc:abcdefghijklmnopqrstuvwx';
+  const privatePaths = [
+    [`/oauth/atproto/projects-owned-policy/${did}/workspace-xyz`, ['workspace-xyz']],
+    ['/boards/secret-board-42', ['secret-board-42']],
+  ];
+  for (const [path, secrets] of privatePaths) {
+    for (const value of [valid, `stage=${did};status=500`]) {
+      const { response, logs } = await proxy(value, path);
+      assert.equal(response.headers.get('x-crate-diag'), null);
+      assert.equal(logs.length, 1);
+      assert.equal(JSON.parse(logs[0]).route, 'other');
+      for (const secret of [did, 'did:', ...secrets]) assert(!logs[0].includes(secret), logs[0]);
+    }
+  }
+  for (const [path, route] of [['/boards', 'boards'], ['/mcp', 'mcp'], ['/oauth/atproto/callback', 'callback']]) {
+    const { logs } = await proxy(valid, path);
+    assert.equal(JSON.parse(logs[0]).route, route);
+  }
 });
