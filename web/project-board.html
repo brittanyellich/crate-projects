@@ -491,10 +491,16 @@
     main:has(> #board-view:not([hidden])) > header { position: sticky; top: 0; z-index: 4; flex-wrap: nowrap; gap: 8px; margin: 0 calc(-1 * clamp(16px, 3vw, 40px)); padding: 8px clamp(16px, 3vw, 40px); background: #f5f4fa; border-bottom: 1px solid #e6e3f0; }
     [data-theme="dark"] main:has(> #board-view:not([hidden])) > header { background: #191724; border-color: #403b54; }
     main > header:has(#project-picker:not([hidden])) .heading > div:has(> h1) { display: none; }
-    main > header .heading { flex: 1 1 auto; min-width: 0; flex-wrap: nowrap; }
+    main > header .heading { flex: 1 1 0; min-width: 72px; flex-wrap: nowrap; }
     #project-picker, #project-picker > summary { min-width: 0; margin: 0; }
     #board-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    #board-actions { flex: none; flex-wrap: nowrap; gap: 8px; }
+    #board-actions { flex: 0 1 auto; min-width: 0; flex-wrap: nowrap; gap: 8px; }
+    #board-actions > :not(#ignored-events) { flex: none; }
+    #ignored-events { min-width: 26px; max-width: 9rem; overflow: hidden; }
+    #ignored-events > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+    #project-picker { min-width: 72px; }
+    #board-mark { flex: none; }
+    #open-chat { width: 40px; padding: 0; justify-content: center; font-size: 0; }
     #account summary { width: 36px; height: 36px; }
     #board-view { margin-top: 12px; }
     .board-surface > .toolbar { gap: 8px; padding: 10px; }
