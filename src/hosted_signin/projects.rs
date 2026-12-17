@@ -1884,17 +1884,18 @@ pub(super) async fn complete_space_creation(
     let policy_space = workspace_policy_enabled()
         .then(|| project.workspace_policy_runtime(&key).ok())
         .flatten();
+    // The manage=create grant is used for this creation only and dropped
+    // here. The browser keeps the durable session cookie it started with.
     let account = login.did.clone();
-    let mut response = complete(broker, login, true, None).await;
-    if response.status() == StatusCode::SEE_OTHER {
-        response.headers_mut().insert(
-            header::LOCATION,
-            header::HeaderValue::from_str(&format!("{}/?space={key}", broker.issuer))
-                .expect("generated Space key"),
-        );
-        if let Some(space) = policy_space {
-            return chain_policy_for(broker, account, Some(space), response).await;
-        }
+    drop(login);
+    let mut response = cancel(broker);
+    response.headers_mut().insert(
+        header::LOCATION,
+        header::HeaderValue::from_str(&format!("{}/?space={key}", broker.issuer))
+            .expect("generated Space key"),
+    );
+    if let Some(space) = policy_space {
+        return chain_policy_for(broker, account, Some(space), response).await;
     }
     response
 }

@@ -2395,3 +2395,62 @@ async fn connector_callback_upstream_error_keeps_the_generic_response() {
 fn projects_diag_header() -> &'static str {
     crate_projects::diag::HEADER
 }
+
+#[tokio::test]
+async fn create_space_keeps_the_durable_browser_session_across_restart() {
+    let fixture = Fixture::new();
+    fixture.pds.0.lock().unwrap().approved_apps.insert(
+        format!("{HOST}{}", projects::CREATE_SPACE_METADATA),
+        format!("atproto {}", projects::spaces_scope(true)),
+    );
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()
+        .unwrap();
+    let (base, server) = fixture.start().await;
+    let cookie = sign_in(&http, &base, &fixture.pds).await;
+    let saved = || {
+        fixture
+            .directory
+            .path()
+            .read_dir()
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|row| row.path().extension().is_some_and(|ext| ext == "enc"))
+            .count()
+    };
+    let before = saved();
+    let start = http
+        .post(format!("{base}/auth/spaces"))
+        .header(header::ORIGIN, HOST)
+        .header(header::COOKIE, &cookie)
+        .form(&[("title", "Garden")])
+        .send()
+        .await
+        .unwrap();
+    let (created, _) = pds_callback(&http, &base, &fixture.pds, start).await;
+    assert_eq!(created.status(), StatusCode::SEE_OTHER);
+    let location = created.headers()[header::LOCATION].to_str().unwrap();
+    assert!(
+        location.starts_with(&format!("{HOST}/?space=workspace-")),
+        "{location}"
+    );
+    // No session, so no standing manage=create grant, is saved durably.
+    assert_eq!(saved(), before);
+    assert_eq!(fixture.pds.0.lock().unwrap().projects_created_records, 1);
+    // What the browser holds after creation: a replacement cookie, if any.
+    let cookie = set_cookies(&created)
+        .into_iter()
+        .find(|value| value.starts_with("__Host-projects-browser="))
+        .map_or(cookie, |value| value.split(';').next().unwrap().to_owned());
+    check_board(&http, &base, &cookie).await;
+    server.abort();
+    let _ = server.await;
+
+    let (issuer, issuer_server) = serve_child_pds(fixture.pds.clone()).await;
+    let (base, child) = start_returning_child(&fixture, &issuer).await;
+    check_board(&http, &base, &cookie).await;
+    drop(child);
+    issuer_server.abort();
+}
