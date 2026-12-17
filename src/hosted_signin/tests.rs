@@ -107,6 +107,7 @@ impl HttpClient for SyntheticPds {
                     .or_else(|| client.strip_suffix(projects::MEMBERS_METADATA))
                     .or_else(|| client.strip_suffix(projects::PERSONAL_METADATA))
                     .or_else(|| client.strip_suffix(projects::SPACES_METADATA))
+                    .or_else(|| client.strip_suffix(projects::CREATE_SPACE_METADATA))
                     .or_else(|| client.strip_suffix(projects::PERSONAL_SETUP_METADATA))
                     .or_else(|| client.strip_suffix(weekly::BROWSER_METADATA))
                     .or_else(|| client.strip_suffix(rhythms::METADATA))

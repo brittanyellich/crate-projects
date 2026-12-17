@@ -46,7 +46,7 @@ pub(super) const MEMBERS_METADATA: &str = "/oauth/atproto/projects-members-metad
 pub(super) const POLICY_TARGET: &str = "projects-policy";
 pub(super) const POLICY_METADATA: &str = "/oauth/atproto/projects-policy-metadata.json";
 pub(super) const SPACES_METADATA: &str = "/oauth/atproto/projects-spaces-metadata.json";
-const CREATE_SPACE_METADATA: &str = "/oauth/atproto/projects-create-space-metadata.json";
+pub(super) const CREATE_SPACE_METADATA: &str = "/oauth/atproto/projects-create-space-metadata.json";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1183,6 +1183,99 @@ pub(super) fn sign_in_failed(did: &str) -> Response {
         ),
     );
     *response.status_mut() = StatusCode::BAD_REQUEST;
+    response
+}
+
+/// An OAuth error the account's authorization server sent back instead of a
+/// code, reduced to a fixed allowlist so the raw value is never echoed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum UpstreamError {
+    InvalidScope,
+    InvalidRequest,
+    UnauthorizedClient,
+    UnsupportedResponseType,
+    ServerError,
+    TemporarilyUnavailable,
+    LoginRequired,
+    ConsentRequired,
+    InteractionRequired,
+    AccountSelectionRequired,
+    Other,
+}
+
+impl UpstreamError {
+    pub(super) fn classify(code: &str) -> Self {
+        match code {
+            "invalid_scope" => Self::InvalidScope,
+            "invalid_request" => Self::InvalidRequest,
+            "unauthorized_client" => Self::UnauthorizedClient,
+            "unsupported_response_type" => Self::UnsupportedResponseType,
+            "server_error" => Self::ServerError,
+            "temporarily_unavailable" => Self::TemporarilyUnavailable,
+            "login_required" => Self::LoginRequired,
+            "consent_required" => Self::ConsentRequired,
+            "interaction_required" => Self::InteractionRequired,
+            "account_selection_required" => Self::AccountSelectionRequired,
+            _ => Self::Other,
+        }
+    }
+
+    fn code(self) -> &'static str {
+        match self {
+            Self::InvalidScope => "invalid_scope",
+            Self::InvalidRequest => "invalid_request",
+            Self::UnauthorizedClient => "unauthorized_client",
+            Self::UnsupportedResponseType => "unsupported_response_type",
+            Self::ServerError => "server_error",
+            Self::TemporarilyUnavailable => "temporarily_unavailable",
+            Self::LoginRequired => "login_required",
+            Self::ConsentRequired => "consent_required",
+            Self::InteractionRequired => "interaction_required",
+            Self::AccountSelectionRequired => "account_selection_required",
+            Self::Other => "other",
+        }
+    }
+
+    fn message(self) -> &'static str {
+        match self {
+            Self::InvalidScope => {
+                "Your account’s server refused the permissions Projects asked for. Creating or opening a Space needs a server (PDS) that supports private atproto Spaces."
+            }
+            Self::ServerError | Self::TemporarilyUnavailable => {
+                "Your account’s server couldn’t finish the sign-in right now. Try again in a minute."
+            }
+            Self::LoginRequired
+            | Self::ConsentRequired
+            | Self::InteractionRequired
+            | Self::AccountSelectionRequired => {
+                "Your account’s server needs you to finish signing in there. Try again and complete every step it shows."
+            }
+            _ => {
+                "Your account’s server stopped the sign-in with an error. Try again; if it keeps happening, your server may not support what Projects needs yet."
+            }
+        }
+    }
+}
+
+/// The authorization server sent the browser back with an OAuth error for a
+/// callback already bound to a live pending transaction.
+pub(super) fn authorization_refused(refused: UpstreamError) -> Response {
+    let reference: String = rand::random::<[u8; 6]>()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    eprintln!(
+        "projects: stage=callback upstream_error={} ref={reference}",
+        refused.code()
+    );
+    let mut response = html(
+        "Projects couldn’t finish signing you in",
+        format!(
+            "<p>{}</p><p>Reference: <code>{reference}</code></p><p><a href=\"/\">Back to Projects</a></p>",
+            refused.message()
+        ),
+    );
+    *response.status_mut() = StatusCode::BAD_GATEWAY;
     response
 }
 

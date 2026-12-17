@@ -876,9 +876,14 @@ async fn callback(
     else {
         return expired_browser_consent(&broker);
     };
-    let cancelled = match (incoming.code.as_deref(), incoming.error.as_deref()) {
-        (Some(code), None) if !code.is_empty() => false,
-        (None, Some("access_denied")) => true,
+    // An upstream OAuth error is only classified once the callback is bound
+    // to a live pending transaction below.
+    let (cancelled, refused) = match (incoming.code.as_deref(), incoming.error.as_deref()) {
+        (Some(code), None) if !code.is_empty() => (false, None),
+        (None, Some("access_denied")) => (true, None),
+        (None, Some(refused)) if broker.scope == projects::SCOPE => {
+            (false, Some(projects::UpstreamError::classify(refused)))
+        }
         _ => return expired_browser_consent(&broker),
     };
     let pending = {
@@ -901,6 +906,9 @@ async fn callback(
             .remove(binding)
             .expect("verified pending flow remains under lock")
     };
+    if let Some(refused) = refused {
+        return projects::authorization_refused(refused);
+    }
     if cancelled {
         if let Some(goal) = &pending.request.browser_goal {
             return if broker.scope == projects::SCOPE {

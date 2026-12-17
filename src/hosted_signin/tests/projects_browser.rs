@@ -2190,3 +2190,129 @@ async fn browser_navigation_errors_are_pages_and_api_errors_stay_json() {
         json!({"error": "The board store is unavailable."})
     );
 }
+
+async fn start_create_space(
+    fixture: &Fixture,
+    http: &reqwest::Client,
+    base: &str,
+) -> (String, String) {
+    let owner = sign_in(http, base, &fixture.pds).await;
+    let start = http
+        .post(format!("{base}/auth/spaces"))
+        .header(header::ORIGIN, HOST)
+        .header(header::COOKIE, &owner)
+        .form(&[("title", "Garden")])
+        .send()
+        .await
+        .unwrap();
+    assert!(matches!(
+        start.status(),
+        StatusCode::OK | StatusCode::SEE_OTHER
+    ));
+    let binding = start.headers()[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let state = fixture.pds.0.lock().unwrap().state.clone();
+    (binding, state)
+}
+
+async fn upstream_error(
+    http: &reqwest::Client,
+    base: &str,
+    binding: &str,
+    state: &str,
+    error: &str,
+) -> reqwest::Response {
+    http.get(format!("{base}{CALLBACK}"))
+        .header(header::COOKIE, binding)
+        .query(&[("error", error), ("state", state), ("iss", PDS)])
+        .send()
+        .await
+        .unwrap()
+}
+
+fn approve_create_space(fixture: &Fixture) {
+    fixture.pds.0.lock().unwrap().approved_apps.insert(
+        format!("{HOST}{}", projects::CREATE_SPACE_METADATA),
+        format!("atproto {}", projects::spaces_scope(true)),
+    );
+}
+
+#[tokio::test]
+async fn create_space_upstream_invalid_scope_is_explained_not_invalid_grant() {
+    let fixture = Fixture::new();
+    approve_create_space(&fixture);
+    let (base, _server) = fixture.start().await;
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let (binding, state) = start_create_space(&fixture, &http, &base).await;
+    let callback = upstream_error(&http, &base, &binding, &state, "invalid_scope").await;
+    assert_eq!(callback.status(), StatusCode::BAD_GATEWAY);
+    let page = callback.text().await.unwrap();
+    assert!(!page.contains("invalid_grant"), "{page}");
+    assert!(page.contains("refused the permissions Projects asked for"));
+    assert!(page.contains("Reference: <code>"));
+}
+
+#[tokio::test]
+async fn upstream_error_with_unknown_state_stays_an_expired_callback() {
+    let fixture = Fixture::new();
+    approve_create_space(&fixture);
+    let (base, _server) = fixture.start().await;
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let (binding, _) = start_create_space(&fixture, &http, &base).await;
+    let callback = upstream_error(&http, &base, &binding, "forged-state", "invalid_scope").await;
+    assert_eq!(callback.status(), StatusCode::BAD_REQUEST);
+    let body = callback.text().await.unwrap();
+    assert!(body.contains("invalid_grant"), "{body}");
+    assert!(!body.contains("refused the permissions"));
+}
+
+#[tokio::test]
+async fn unknown_upstream_error_gets_the_generic_message_without_echo() {
+    let fixture = Fixture::new();
+    approve_create_space(&fixture);
+    let (base, _server) = fixture.start().await;
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let (binding, state) = start_create_space(&fixture, &http, &base).await;
+    let raw = "evil_<b>marker</b>";
+    let callback = upstream_error(&http, &base, &binding, &state, raw).await;
+    assert_eq!(callback.status(), StatusCode::BAD_GATEWAY);
+    let page = callback.text().await.unwrap();
+    assert!(
+        !page.contains("marker") && !page.contains("invalid_grant"),
+        "{page}"
+    );
+    assert!(page.contains("stopped the sign-in with an error"));
+    assert_eq!(
+        projects::UpstreamError::classify(raw),
+        projects::UpstreamError::Other
+    );
+}
+
+#[tokio::test]
+async fn upstream_access_denied_still_cancels_space_creation() {
+    let fixture = Fixture::new();
+    approve_create_space(&fixture);
+    let (base, _server) = fixture.start().await;
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let (binding, state) = start_create_space(&fixture, &http, &base).await;
+    let callback = upstream_error(&http, &base, &binding, &state, "access_denied").await;
+    assert_eq!(callback.status(), StatusCode::SEE_OTHER);
+    assert_eq!(callback.headers()[header::LOCATION], format!("{HOST}/"));
+}
