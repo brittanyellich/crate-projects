@@ -15,6 +15,7 @@ use projects_space::{COLLECTION, Profile, ProjectsSpace};
 use crate::project_board::store::{Error as BoardError, Role};
 
 mod connector_http;
+mod open_dcr;
 
 const HOST: &str = "https://project.crate.social";
 const RESOURCE: &str = "https://project.crate.social/mcp";

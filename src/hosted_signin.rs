@@ -75,6 +75,7 @@ use crate::{
 };
 
 mod actions;
+mod dcr;
 mod goal_page;
 pub(crate) mod pds;
 mod private;
@@ -317,6 +318,7 @@ struct FlowStore {
     approvals: HashMap<String, Approval>,
     codes: HashMap<[u8; 32], Code>,
     grants: HashMap<[u8; 32], Grant>,
+    registrations: dcr::Limits,
 }
 
 impl FlowStore {
@@ -394,7 +396,11 @@ impl Broker {
         if id == CLAUDE_PUBLIC_CLIENT {
             return self.supports_claude_published_identity();
         }
-        self.is_muse_client(id)
+        self.is_muse_client(id) || self.registered(id).is_some()
+    }
+
+    fn registered(&self, id: &str) -> Option<dcr::Registration> {
+        dcr::Registration::decode(self, id)
     }
 
     fn allows_redirect(&self, id: &str, redirect: &str) -> bool {
@@ -409,6 +415,9 @@ impl Broker {
         }
         if self.is_muse_client(id) {
             return redirect == MUSE_REDIRECT;
+        }
+        if let Some(registration) = self.registered(id) {
+            return registration.allows(redirect);
         }
         self.knows_client(id) && redirect == CLAUDE_REDIRECT
     }
@@ -639,8 +648,13 @@ fn authorize_problem(broker: &Broker, request: &Authorize) -> Option<String> {
     }
     if !broker.knows_client(&request.client_id) {
         return Some(format!(
-            "Unknown client_id {}. This server accepts only its pinned client metadata documents and does not support dynamic client registration.",
-            request.client_id
+            "Unknown client_id {}. {}",
+            request.client_id,
+            if dcr::enabled(broker) {
+                "Register the client at /oauth/register first."
+            } else {
+                "This server accepts only its pinned client metadata documents and does not support dynamic client registration."
+            }
         ));
     }
     if !broker.allows_redirect(&request.client_id, &request.redirect_uri) {
@@ -1088,7 +1102,15 @@ async fn callback(
     if broker.scope == projects::SCOPE && projects_policy {
         return projects::complete_policy(&broker, login, true).await;
     }
-    let projects_account = projects::account_card("Signed in as", &login.did);
+    let projects_account = format!(
+        "{}{}",
+        dcr::consent_notice(
+            &broker,
+            &pending.request.client_id,
+            &pending.request.redirect_uri
+        ),
+        projects::account_card("Signed in as", &login.did)
+    );
     let projects_grant = match login.project.as_ref() {
         Some(grant)
             if broker.scope == projects::SCOPE
@@ -1769,6 +1791,12 @@ fn router(catalog: Catalog, broker: Arc<Broker>) -> Router {
     if broker.supports_openai_connectors() {
         metadata["authorization_response_iss_parameter_supported"] = json!(true);
     }
+    if dcr::enabled(&broker) {
+        metadata["registration_endpoint"] = json!(format!("{issuer}{}", dcr::PATH));
+        let methods = json!(["none", "client_secret_basic", "client_secret_post"]);
+        metadata["token_endpoint_auth_methods_supported"] = methods.clone();
+        metadata["revocation_endpoint_auth_methods_supported"] = methods;
+    }
     let resource = json!({"resource":broker.resource.as_str(),"authorization_servers":[issuer],
         "scopes_supported":[scope],"bearer_methods_supported":["header"]});
     let at_metadata = broker.upstream.metadata();
@@ -1805,6 +1833,7 @@ fn router(catalog: Catalog, broker: Arc<Broker>) -> Router {
                 .route("/oauth/consent", post(consent))
                 .route("/oauth/token", post(exchange))
                 .route("/oauth/revoke", post(revoke))
+                .route(dcr::PATH, post(dcr::register))
                 .layer(DefaultBodyLimit::max(4096))
                 .with_state(broker.clone()),
         );
