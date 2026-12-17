@@ -300,7 +300,7 @@ function stripDiagnostic(response, pathname, label, method) {
   const value = response.headers.get(diagHeader);
   if (value === null) {
     if (oauthRoutes.has(route)) {
-      console.log(JSON.stringify({ event: "oauth", route, method: method === "POST" ? "POST" : "GET", status: response.status }));
+      console.log(JSON.stringify({ event: "oauth", route, method: method === "GET" || method === "POST" ? method : "other", status: response.status }));
     }
     return response;
   }
