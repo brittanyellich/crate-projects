@@ -117,3 +117,10 @@ test('a skipped agent-access step shows one notice and strips only its parameter
   assert.equal(replaced.length, 1);
   assert.match(mainScript, /if \(loaded\) takeAgentAccessNotice\(\);/);
 });
+
+test('phones show one full-width, snapping lane at a time with a sticky header', () => {
+  const mobile = between('@media (max-width: 860px) {\n    main:has', '</style>');
+  assert.match(mobile, /grid-auto-columns: 100%;[^}]*scroll-snap-type: x mandatory/);
+  assert.match(mobile, /> header \{ position: sticky; top: 0;/);
+  assert.match(mobile, /\.board-surface \.lane \{ min-height: 0; \}/);
+});
