@@ -13,10 +13,7 @@ use crate::backup_job::storage::{encryption_key, seal, unseal};
 pub(super) struct Refresh {
     pub(super) family: String,
     pub(super) secret: String,
-    /// The invited workspace; `None` for an agent of the configured Space.
-    /// Tokens issued before ambient connectors always name one.
-    #[serde(default)]
-    pub(super) invitation: Option<String>,
+    pub(super) invitation: String,
 }
 
 pub(super) fn key_path(broker: &Broker) -> Option<PathBuf> {
@@ -75,18 +72,15 @@ impl Refresh {
     }
 
     pub(super) fn slot(&self, broker: &Broker, client: &str) -> Result<Slot, ()> {
-        let metadata = match &self.invitation {
-            Some(invitation) => {
-                let address =
-                    projects_space::ProjectGrant::invitation_address(invitation).map_err(|_| ())?;
-                broker.upstream.projects_owned_agent_metadata(
-                    address.space.space_did.as_str(),
-                    address.space.space_key.as_str(),
-                )
-            }
-            None => broker.upstream.projects_agent_metadata(),
-        }
-        .ok_or(())?;
+        let address =
+            projects_space::ProjectGrant::invitation_address(&self.invitation).map_err(|_| ())?;
+        let metadata = broker
+            .upstream
+            .projects_owned_agent_metadata(
+                address.space.space_did.as_str(),
+                address.space.space_key.as_str(),
+            )
+            .ok_or(())?;
         let scopes = metadata["scope"]
             .as_str()
             .ok_or(())?
@@ -102,7 +96,7 @@ impl Refresh {
                 family: &self.family,
                 client,
                 resource: broker.resource.as_str(),
-                invitation: self.invitation.as_deref(),
+                invitation: &self.invitation,
             },
         )
         .map_err(|_| ())
@@ -122,7 +116,7 @@ mod tests {
         let grant = Refresh {
             family: nonce(),
             secret: nonce(),
-            invitation: Some("synthetic-private-invitation".into()),
+            invitation: "synthetic-private-invitation".into(),
         };
         let token = grant.encode_bound(&key, &resource, "client-a").unwrap();
         let restored = Refresh::decode_bound(&key, &resource, "client-a", &token).unwrap();
@@ -144,41 +138,5 @@ mod tests {
             )
             .is_err()
         );
-    }
-
-    #[test]
-    fn invited_refresh_tokens_from_earlier_releases_still_decode() {
-        #[derive(Serialize)]
-        struct Earlier {
-            family: String,
-            secret: String,
-            invitation: String,
-        }
-        let key = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &[42; 32]).unwrap());
-        let resource = Url::parse("https://projects.example/mcp").unwrap();
-        let earlier = Earlier {
-            family: nonce(),
-            secret: nonce(),
-            invitation: "synthetic-private-invitation".into(),
-        };
-        let bytes = serde_json::to_vec(&earlier).unwrap();
-        let token =
-            URL_SAFE_NO_PAD.encode(seal(&key, &binding(&resource, "client-a"), bytes).unwrap());
-        let restored = Refresh::decode_bound(&key, &resource, "client-a", &token).unwrap();
-        assert_eq!(restored.family, earlier.family);
-        assert_eq!(restored.secret, earlier.secret);
-        assert_eq!(
-            restored.invitation.as_deref(),
-            Some("synthetic-private-invitation")
-        );
-        let ambient = Refresh {
-            family: nonce(),
-            secret: nonce(),
-            invitation: None,
-        };
-        let token = ambient.encode_bound(&key, &resource, "client-a").unwrap();
-        let restored = Refresh::decode_bound(&key, &resource, "client-a", &token).unwrap();
-        assert!(restored.invitation.is_none());
-        assert!(Refresh::decode_bound(&key, &resource, "client-b", &token).is_err());
     }
 }

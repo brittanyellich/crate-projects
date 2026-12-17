@@ -237,7 +237,6 @@ async fn sign_in(
             account: None,
             project_invitation: None,
             browser_goal: Some(key),
-            connector: false,
         },
     )
     .await
