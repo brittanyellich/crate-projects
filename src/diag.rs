@@ -29,6 +29,7 @@ pub enum Stage {
     IndexRead,
     LocalStore,
     Storage,
+    Callback,
 }
 
 impl Stage {
@@ -48,6 +49,7 @@ impl Stage {
             Stage::IndexRead => "index_read",
             Stage::LocalStore => "local_store",
             Stage::Storage => "storage",
+            Stage::Callback => "callback",
         }
     }
 
@@ -126,6 +128,17 @@ pub const XRPC_ERRORS: &[&str] = &[
     "RecordAlreadyExists",
     "Forbidden",
     "NotFound",
+    // OAuth authorization-response error codes (RFC 6749, OIDC).
+    "invalid_scope",
+    "invalid_request",
+    "unauthorized_client",
+    "unsupported_response_type",
+    "server_error",
+    "temporarily_unavailable",
+    "login_required",
+    "consent_required",
+    "interaction_required",
+    "account_selection_required",
 ];
 
 pub fn xrpc_error_name(name: Option<&str>) -> &'static str {
@@ -158,7 +171,7 @@ impl Diag {
 
 /// Whether a header value is exactly what [`Diag::header_value`] produces.
 /// The Worker applies the same check.
-const STAGES: [Stage; 14] = [
+const STAGES: [Stage; 15] = [
     Stage::PdsRefresh,
     Stage::GetDelegationToken,
     Stage::AuthorizeSpaceSync,
@@ -173,6 +186,7 @@ const STAGES: [Stage; 14] = [
     Stage::IndexRead,
     Stage::LocalStore,
     Stage::Storage,
+    Stage::Callback,
 ];
 
 const CLASSES: [Class; 7] = [

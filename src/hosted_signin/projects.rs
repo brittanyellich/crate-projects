@@ -46,7 +46,7 @@ pub(super) const MEMBERS_METADATA: &str = "/oauth/atproto/projects-members-metad
 pub(super) const POLICY_TARGET: &str = "projects-policy";
 pub(super) const POLICY_METADATA: &str = "/oauth/atproto/projects-policy-metadata.json";
 pub(super) const SPACES_METADATA: &str = "/oauth/atproto/projects-spaces-metadata.json";
-const CREATE_SPACE_METADATA: &str = "/oauth/atproto/projects-create-space-metadata.json";
+pub(super) const CREATE_SPACE_METADATA: &str = "/oauth/atproto/projects-create-space-metadata.json";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -494,11 +494,20 @@ impl<T: atrium_xrpc::HttpClient + Clone + Send + Sync + 'static> Upstream for Pr
                         .restore_projects(slot.clone(), did)
                         .await
                         .map_err(crate::stage_error!(PdsRefresh))?;
-                    let result = xrpc(&session, nsid, method, value).await;
-                    if matches!(
-                        result,
-                        Err(BoardError::Unauthorized | BoardError::Reauthorize)
-                    ) {
+                    let result = match xrpc(&session, nsid, method, value).await {
+                        // The session just restored (and refreshed if due), so a
+                        // 401 here is the Space or its authority refusing this
+                        // call, not a revoked OAuth grant. A revoked grant fails
+                        // the refresh and removes the slot there.
+                        Err(BoardError::Unauthorized) => {
+                            eprintln!(
+                                "projects: {nsid} refused with 401; keeping the browser session"
+                            );
+                            Err(BoardError::Forbidden)
+                        }
+                        result => result,
+                    };
+                    if matches!(result, Err(BoardError::Reauthorize)) {
                         slot.remove().await.map_err(crate::storage_error!())?;
                     }
                     if slot
@@ -1183,6 +1192,106 @@ pub(super) fn sign_in_failed(did: &str) -> Response {
         ),
     );
     *response.status_mut() = StatusCode::BAD_REQUEST;
+    response
+}
+
+/// An OAuth error the account's authorization server sent back instead of a
+/// code, reduced to a fixed allowlist so the raw value is never echoed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum UpstreamError {
+    InvalidScope,
+    InvalidRequest,
+    UnauthorizedClient,
+    UnsupportedResponseType,
+    ServerError,
+    TemporarilyUnavailable,
+    LoginRequired,
+    ConsentRequired,
+    InteractionRequired,
+    AccountSelectionRequired,
+    Other,
+}
+
+impl UpstreamError {
+    pub(super) fn classify(code: &str) -> Self {
+        match code {
+            "invalid_scope" => Self::InvalidScope,
+            "invalid_request" => Self::InvalidRequest,
+            "unauthorized_client" => Self::UnauthorizedClient,
+            "unsupported_response_type" => Self::UnsupportedResponseType,
+            "server_error" => Self::ServerError,
+            "temporarily_unavailable" => Self::TemporarilyUnavailable,
+            "login_required" => Self::LoginRequired,
+            "consent_required" => Self::ConsentRequired,
+            "interaction_required" => Self::InteractionRequired,
+            "account_selection_required" => Self::AccountSelectionRequired,
+            _ => Self::Other,
+        }
+    }
+
+    fn code(self) -> &'static str {
+        match self {
+            Self::InvalidScope => "invalid_scope",
+            Self::InvalidRequest => "invalid_request",
+            Self::UnauthorizedClient => "unauthorized_client",
+            Self::UnsupportedResponseType => "unsupported_response_type",
+            Self::ServerError => "server_error",
+            Self::TemporarilyUnavailable => "temporarily_unavailable",
+            Self::LoginRequired => "login_required",
+            Self::ConsentRequired => "consent_required",
+            Self::InteractionRequired => "interaction_required",
+            Self::AccountSelectionRequired => "account_selection_required",
+            Self::Other => "other",
+        }
+    }
+
+    fn message(self) -> &'static str {
+        match self {
+            Self::InvalidScope => {
+                "Your account’s server refused the permissions Projects requested. This can depend on the server’s support for Projects Spaces or on the published permission definitions."
+            }
+            Self::ServerError | Self::TemporarilyUnavailable => {
+                "Your account’s server couldn’t finish the sign-in right now. Try again in a minute."
+            }
+            Self::LoginRequired
+            | Self::ConsentRequired
+            | Self::InteractionRequired
+            | Self::AccountSelectionRequired => {
+                "Your account’s server needs you to finish signing in there. Try again and complete every step it shows."
+            }
+            _ => {
+                "Your account’s server stopped the sign-in with an error. Try again; if it keeps happening, your server may not support what Projects needs yet."
+            }
+        }
+    }
+}
+
+/// The authorization server sent the browser back with an OAuth error for a
+/// callback already bound to a live pending transaction.
+pub(super) fn authorization_refused(refused: UpstreamError) -> Response {
+    use crate_projects::diag;
+    let class = match refused {
+        UpstreamError::ServerError | UpstreamError::TemporarilyUnavailable => {
+            diag::Class::XrpcOther
+        }
+        _ => diag::Class::XrpcAuth,
+    };
+    let reference = diag::record(
+        diag::Stage::Callback,
+        None,
+        Some(refused.code()),
+        class,
+        "oauth callback error",
+    )
+    .reference;
+    let mut response = html(
+        "Projects couldn’t finish signing you in",
+        format!(
+            "<p>{}</p><p>Reference: <code>{reference}</code></p><p><a href=\"/\">Back to Projects</a></p>",
+            refused.message()
+        ),
+    );
+    *response.status_mut() = StatusCode::BAD_GATEWAY;
     response
 }
 
