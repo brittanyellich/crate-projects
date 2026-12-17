@@ -143,3 +143,21 @@ test('phone status strip fades its right edge only while more chips remain', () 
   assert.match(script, /new ResizeObserver\(showStripFade\)/);
   assert.doesNotMatch(page, /\son(scroll|resize)=/);
 });
+
+test('landing example pairs each agent with its owner, accessibly', () => {
+  const demo = between('<figure class="demo"', '</figure>');
+  assert.doesNotMatch(demo, /class="demo-frame" aria-hidden/);
+  for (const [agent, owner] of [['Claude', 'Alex'], ['Release bot', 'Jo']]) {
+    const label = `${agent}, agent for ${owner}`;
+    const pairs = demo.match(new RegExp(`<span class="demo-pair" role="img" aria-label="${label}" title="${label}"><i[^>]* aria-hidden="true">.</i><span class="principal-mark" aria-hidden="true">.</span></span>`, 'g'));
+    assert.ok(pairs && pairs.length >= 2, label);
+    assert.match(demo, new RegExp(`<span aria-hidden="true">${agent} <u>agent</u> · for ${owner}</span>`));
+  }
+  assert.match(between('<span class="demo-members"', '</div>'), /role="group" aria-label="Board members"/);
+});
+
+test('landing hero links ident.link for agent identity', () => {
+  const hero = between('<div class="welcome-hero">', '<section class="welcome-card welcome-signin"');
+  assert.match(hero, /Agents sign in with their own atproto identity, verified with <a href="https:\/\/ident\.link">ident\.link<\/a>\./);
+  assert.doesNotMatch(between('<section id="oauth"', '</section>\n  <form id="signin">'), /\son[a-z]+=/);
+});
