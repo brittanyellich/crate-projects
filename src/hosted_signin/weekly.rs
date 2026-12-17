@@ -939,6 +939,7 @@ async fn start_browser_flow(
             account,
             project_invitation: None,
             browser_goal: Some(target.into()),
+            connector: false,
         },
     )
     .await

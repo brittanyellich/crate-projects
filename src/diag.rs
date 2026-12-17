@@ -30,6 +30,7 @@ pub enum Stage {
     LocalStore,
     Storage,
     Callback,
+    ConnectorIssue,
 }
 
 impl Stage {
@@ -50,6 +51,7 @@ impl Stage {
             Stage::LocalStore => "local_store",
             Stage::Storage => "storage",
             Stage::Callback => "callback",
+            Stage::ConnectorIssue => "connector_issue",
         }
     }
 
@@ -171,7 +173,7 @@ impl Diag {
 
 /// Whether a header value is exactly what [`Diag::header_value`] produces.
 /// The Worker applies the same check.
-const STAGES: [Stage; 15] = [
+const STAGES: [Stage; 16] = [
     Stage::PdsRefresh,
     Stage::GetDelegationToken,
     Stage::AuthorizeSpaceSync,
@@ -187,6 +189,7 @@ const STAGES: [Stage; 15] = [
     Stage::LocalStore,
     Stage::Storage,
     Stage::Callback,
+    Stage::ConnectorIssue,
 ];
 
 const CLASSES: [Class; 7] = [
@@ -386,6 +389,22 @@ mod tests {
         classes.sort();
         expected.sort();
         assert_eq!(classes, expected);
+    }
+
+    #[test]
+    fn connector_issue_carries_only_fixed_fields() {
+        let diag = Diag {
+            stage: Stage::ConnectorIssue,
+            status: 0,
+            error: xrpc_error_name(Some("synthetic-refresh-secret-0123456789abcdef")),
+            class: Class::Internal,
+            reference: "0a1b2c3d".into(),
+        };
+        assert!(valid_header(&diag.header_value()));
+        assert_eq!(
+            log_line(&diag, "restore did:plc:abcdefghijklmnopqrstuvwx"),
+            "projects diag stage=connector_issue status=0 error=other class=internal ref=0a1b2c3d kind=restore <redacted>"
+        );
     }
 
     #[tokio::test]
