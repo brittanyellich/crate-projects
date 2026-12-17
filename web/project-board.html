@@ -505,6 +505,7 @@
     #board-view { margin-top: 12px; }
     .board-surface > .toolbar { gap: 8px; padding: 10px; }
     #status-tabs { flex-wrap: nowrap; width: 100%; overflow-x: auto; scrollbar-width: none; }
+    #status-tabs.more { -webkit-mask-image: linear-gradient(to left, transparent, #000 40px); mask-image: linear-gradient(to left, transparent, #000 40px); }
     #status-tabs button { flex: none; white-space: nowrap; }
     .toolbar-end { width: 100%; }
     #board-progress { flex: 1 1 100%; }
@@ -1368,6 +1369,14 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
       button.setAttribute('aria-pressed', String(button.dataset.status === statusFilter));
     }
   }
+  function showStripFade() {
+    const strip = element('status-tabs');
+    strip.classList.toggle('more', strip.scrollLeft + strip.clientWidth < strip.scrollWidth - 1);
+  }
+  element('status-tabs').addEventListener('scroll', showStripFade, {passive: true});
+  const stripObserver = new ResizeObserver(showStripFade);
+  stripObserver.observe(element('status-tabs'));
+  for (const button of element('status-tabs').querySelectorAll('button')) stripObserver.observe(button);
   for (const button of element('status-tabs').querySelectorAll('button')) {
     button.onclick = () => {
       statusFilter = button.dataset.status;
