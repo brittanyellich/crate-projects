@@ -458,3 +458,39 @@ async fn access_is_clamped_to_the_cap_and_refused_past_it() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body, json!({"error": "invalid_grant"}));
 }
+
+#[tokio::test]
+async fn connector_key_warms_the_published_client_metadata_only() {
+    let harness = Harness::new().await;
+    let expected = harness.broker.upstream.metadata();
+    let response = harness
+        .app
+        .clone()
+        .oneshot(
+            axum::extract::Request::get(AT_CLIENT)
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        body["grant_types"],
+        json!(["authorization_code", "refresh_token"])
+    );
+    for field in [
+        "client_id",
+        "scope",
+        "jwks",
+        "token_endpoint_auth_method",
+        "redirect_uris",
+    ] {
+        assert_eq!(body[field], expected[field], "{field}");
+    }
+}

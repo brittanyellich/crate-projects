@@ -541,6 +541,19 @@ fn invalid_authorize(description: &str) -> Response {
     no_store(response)
 }
 
+/// With the Projects connector key configured, the AT client metadata
+/// advertises the `refresh_token` grant ahead of durable connector issuance,
+/// so a PDS's cached copy (oauth-provider keeps it for up to 10 minutes)
+/// already allows refresh when issuance is turned on. Only the published
+/// grant types change: the client ID, scopes, keys and what `/oauth/token`
+/// issues stay as they were.
+fn at_client_metadata(mut metadata: Value, connector: bool) -> Value {
+    if connector {
+        metadata["grant_types"] = json!(["authorization_code", "refresh_token"]);
+    }
+    metadata
+}
+
 fn invalid_client() -> Response {
     let mut response = error(StatusCode::UNAUTHORIZED, "invalid_client");
     response.headers_mut().insert(
@@ -1771,7 +1784,10 @@ fn router(catalog: Catalog, broker: Arc<Broker>) -> Router {
     }
     let resource = json!({"resource":broker.resource.as_str(),"authorization_servers":[issuer],
         "scopes_supported":[scope],"bearer_methods_supported":["header"]});
-    let at_metadata = broker.upstream.metadata();
+    let at_metadata = at_client_metadata(
+        broker.upstream.metadata(),
+        projects_connector::key_path(&broker).is_some(),
+    );
     let mcp = if scope == projects::SCOPE {
         projects::mcp_router(&broker.resource)
     } else if scope == private::SCOPE {

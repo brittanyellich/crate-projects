@@ -1035,3 +1035,22 @@ fn private_preview_keys_cannot_name_the_existing_self_space() {
     }
     assert!(validate_pilot_key("pilot-aaaaaaaaaaaaaaa3").is_ok());
 }
+
+#[test]
+fn at_client_metadata_advertises_refresh_only_with_the_connector_key() {
+    let base = json!({
+        "client_id": "https://projects.example/oauth/atproto/client-metadata.json",
+        "scope": "atproto",
+        "grant_types": ["authorization_code"],
+        "token_endpoint_auth_method": "private_key_jwt",
+    });
+    assert_eq!(super::at_client_metadata(base.clone(), false), base);
+    let warmed = super::at_client_metadata(base.clone(), true);
+    assert_eq!(
+        warmed["grant_types"],
+        json!(["authorization_code", "refresh_token"])
+    );
+    let mut rest = warmed.clone();
+    rest["grant_types"] = base["grant_types"].clone();
+    assert_eq!(rest, base, "only grant_types changes");
+}
