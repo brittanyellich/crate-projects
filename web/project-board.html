@@ -1682,6 +1682,9 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
           if (decision.answer) {
             add(history, 'p', decision.answer.text);
             attribution(history, decision.answer);
+          } else if (decision.withdrawn) {
+            add(history, 'p', 'Withdrew the question: ' + decision.withdrawn.text);
+            attribution(history, decision.withdrawn);
           } else {
             add(history, 'p', 'Awaiting an answer.');
           }

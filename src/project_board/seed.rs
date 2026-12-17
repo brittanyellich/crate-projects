@@ -115,6 +115,7 @@ pub(in crate::project_board) fn state(human: Member, agent: Member, outsider: Me
                             addressed_to: human.did.clone(),
                             opened: attribution(),
                             answer: None,
+                            withdrawn: None,
                         })
                         .into_iter()
                         .collect(),
@@ -242,6 +243,7 @@ pub(in crate::project_board) fn daily(
                     addressed_to: human.did.clone(),
                     opened: attribution(),
                     answer: None,
+                    withdrawn: None,
                 })
                 .collect();
             Ok((

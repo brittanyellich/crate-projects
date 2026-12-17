@@ -3844,6 +3844,96 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn replay_applies_a_withdrawn_ask_only_from_its_author() {
+        use crate_projects::shared::SharedRecord;
+        let human = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb";
+        let agent = "did:plc:dddddddddddddddddddddddd";
+        let rival = "did:plc:cccccccccccccccccccccccc";
+        let mut roster = profile(Role::Human);
+        for (did, label, role) in [
+            (human, "Sam", Role::Human),
+            (agent, "Agent", Role::Agent),
+            (rival, "Rival", Role::Agent),
+        ] {
+            roster.insert(
+                did.into(),
+                Profile {
+                    label: label.into(),
+                    role,
+                },
+            );
+        }
+        let space =
+            ProjectsSpace::new(authority(), "projects", "https://pds.example", roster).unwrap();
+        let row = |repo: &str, revision: u64, operation: Value, at: &str| SharedRecord {
+            repo: repo.into(),
+            collection: COLLECTION.into(),
+            rkey: format!("crate-{revision}"),
+            verified_cid: None,
+            value: json!({"$type": COLLECTION, "event": {"board": "crate", "at": at,
+                "change": {"revision": revision, "workstream": "api", "operation": operation}}}),
+        };
+        let withdraw = json!({"action": "withdraw_ask", "reason": "Answered in the docs."});
+        let mut catalog = catalog_record(authority(), "Test board", None);
+        catalog["catalog"]["crate"]["members"] = json!([authority(), human, agent, rival]);
+        let mut rows = vec![
+            SharedRecord {
+                repo: authority().into(),
+                collection: COLLECTION.into(),
+                rkey: "catalog".into(),
+                verified_cid: None,
+                value: catalog,
+            },
+            row(
+                human,
+                1,
+                json!({"action": "create_workstream", "title": "API"}),
+                "2026-12-15T10:00:00Z",
+            ),
+            row(
+                agent,
+                2,
+                json!({"action": "ask", "question": "Which host?", "addressed_to": human}),
+                "2026-12-15T10:01:00Z",
+            ),
+            // Forged by another agent and by the addressee: both ignored.
+            row(rival, 3, withdraw.clone(), "2026-12-15T10:02:00Z"),
+            row(human, 3, withdraw.clone(), "2026-12-15T10:02:30Z"),
+        ];
+        let call: Call = Arc::new(|_, _, _| Box::pin(async { Ok(Value::Null) }));
+        let owner = space.bind_call(authority().into(), false, call).unwrap();
+        let (mut state, ignored) = owner.replay_records(rows.clone()).unwrap();
+        assert_eq!(ignored, 2);
+        let view = state
+            .access(human, "crate", None, "2026-12-15T10:10:00Z".into())
+            .unwrap();
+        assert_eq!(view["needs_me"], json!(["api"]));
+
+        rows.push(row(agent, 3, withdraw.clone(), "2026-12-15T10:03:00Z"));
+        // A replayed duplicate is refused rather than recorded twice.
+        rows.push(row(agent, 4, withdraw, "2026-12-15T10:04:00Z"));
+        rows.push(row(
+            human,
+            4,
+            json!({"action": "answer", "text": "Too late."}),
+            "2026-12-15T10:05:00Z",
+        ));
+        let (mut state, ignored) = owner.replay_records(rows).unwrap();
+        assert_eq!(ignored, 4);
+        let view = state
+            .access(human, "crate", None, "2026-12-15T10:10:00Z".into())
+            .unwrap();
+        assert_eq!(view["revision"], 4);
+        assert_eq!(view["needs_me"], json!([]));
+        assert!(view["needs_you"].as_array().unwrap().is_empty());
+        let decision = &view["workstreams"]["api"]["decisions"][0];
+        assert_eq!(decision["question"], "Which host?");
+        assert_eq!(decision["withdrawn"]["author"], agent);
+        assert_eq!(decision["withdrawn"]["text"], "Answered in the docs.");
+        assert!(decision["answer"].is_null());
+    }
+
+    #[tokio::test]
     async fn crafts_are_space_events_that_replay_for_board_members() {
         let space = ProjectsSpace::new(
             authority(),

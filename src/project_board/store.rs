@@ -359,6 +359,15 @@ pub(super) struct Decision {
     pub addressed_to: String,
     pub opened: Attribution,
     pub answer: Option<Answer>,
+    /// Set when the asking agent took the question back; the text is its reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withdrawn: Option<Answer>,
+}
+
+impl Decision {
+    pub(super) fn is_open(&self) -> bool {
+        self.answer.is_none() && self.withdrawn.is_none()
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -783,6 +792,9 @@ pub(super) enum Action {
     },
     Answer {
         text: String,
+    },
+    WithdrawAsk {
+        reason: String,
     },
     SaveCraft {
         name: String,
@@ -1484,11 +1496,7 @@ impl State {
                             {
                                 return Err(Error::Forbidden);
                             }
-                            if stream
-                                .decisions
-                                .last()
-                                .is_some_and(|decision| decision.answer.is_none())
-                            {
+                            if stream.decisions.last().is_some_and(Decision::is_open) {
                                 return Err(Error::Conflict);
                             }
                             if !valid_text(&question) {
@@ -1499,6 +1507,7 @@ impl State {
                                 addressed_to,
                                 opened: attribution,
                                 answer: None,
+                                withdrawn: None,
                             });
                         }
                         Action::CreateWorkstream { .. }
@@ -1520,13 +1529,36 @@ impl State {
                                 .last_mut()
                                 .filter(|decision| decision.addressed_to == member.did)
                                 .ok_or(Error::Forbidden)?;
-                            if decision.answer.is_some() {
+                            if !decision.is_open() {
                                 return Err(Error::Conflict);
                             }
                             if !valid_text(&text) {
                                 return Err(Error::Invalid);
                             }
                             decision.answer = Some(Answer { text, attribution });
+                        }
+                        Action::WithdrawAsk { reason } => {
+                            // Only the agent that opened the ask, by its
+                            // authenticated DID, may take it back. Replay
+                            // runs through here with the event's repo DID.
+                            let decision = stream
+                                .decisions
+                                .last_mut()
+                                .filter(|decision| {
+                                    member.role == Role::Agent
+                                        && decision.opened.author == member.did
+                                })
+                                .ok_or(Error::Forbidden)?;
+                            if !decision.is_open() {
+                                return Err(Error::Conflict);
+                            }
+                            if !valid_text(&reason) {
+                                return Err(Error::Invalid);
+                            }
+                            decision.withdrawn = Some(Answer {
+                                text: reason,
+                                attribution,
+                            });
                         }
                     }
                 }
@@ -1630,7 +1662,7 @@ impl State {
                 .filter(|(_, stream)| !stream.archived)
                 .filter_map(|(id, stream)| {
                     let decision = stream.decisions.last()?;
-                    decision.answer.is_none().then_some(Attention::Ask {
+                    decision.is_open().then_some(Attention::Ask {
                         agent: &decision.opened.author,
                         addressed_to: &decision.addressed_to,
                         workstream: id,
@@ -1676,7 +1708,7 @@ impl State {
                         .decisions
                         .last()
                         .filter(|decision| {
-                            decision.answer.is_none() && decision.addressed_to == member.did
+                            decision.is_open() && decision.addressed_to == member.did
                         })
                         .map(|_| id.as_str())
                 })
