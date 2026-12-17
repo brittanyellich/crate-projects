@@ -33,6 +33,9 @@ struct Consent {
     /// Fail upstream refreshes: `Some(0)` drops the connection, any other
     /// value is the HTTP status returned.
     token_outage: Option<u16>,
+    /// The scope the PDS reports granting the plain agent client, when it
+    /// differs from the request.
+    agent_granted_scope: Option<String>,
     projects_member_writes: Vec<String>,
     projects_agent_revoked: bool,
     refreshes: usize,
@@ -297,6 +300,11 @@ impl HttpClient for SyntheticPds {
                             || client.ends_with(projects::POLICY_METADATA)
                             || client.contains("/oauth/atproto/projects-owned-policy/"))
                     {
+                        let scope = consent
+                            .agent_granted_scope
+                            .clone()
+                            .filter(|_| client.ends_with(AT_CLIENT))
+                            .unwrap_or(scope);
                         let refresh = nonce();
                         consent.browser_tokens.insert(
                             refresh.clone(),
@@ -331,7 +339,12 @@ impl HttpClient for SyntheticPds {
             path if path.starts_with("/xrpc/com.atproto.space.")
                 || path == "/xrpc/com.atproto.memberspace.putMembers" =>
             {
-                assert_eq!(url.host_str(), Some("fixture-pds.example"));
+                // An actor on its own PDS reaches the Space through that PDS.
+                let actor_pds = self.0.lock().unwrap().personal_pds;
+                assert!(
+                    url.host_str() == Some("fixture-pds.example")
+                        || actor_pds.is_some_and(|pds| pds == url.origin().ascii_serialization())
+                );
                 assert!(request.headers().contains_key("dpop"));
                 let method = path.rsplit('.').next().unwrap();
                 if self.0.lock().unwrap().space_unauthorized {

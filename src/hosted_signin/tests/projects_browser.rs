@@ -330,6 +330,28 @@ fn fixture_broker<T: HttpClient + Clone + Send + Sync + 'static>(
     members: &[&str],
     configure_agent: bool,
 ) -> Arc<Broker> {
+    fixture_broker_with(
+        directory,
+        encryption,
+        signing,
+        transport,
+        members,
+        configure_agent.then_some(OTHER_DID),
+        false,
+    )
+}
+
+/// [`fixture_broker`] with `agent` on the roster as an agent, optionally
+/// accepting members on their own PDS as the hosted release does.
+fn fixture_broker_with<T: HttpClient + Clone + Send + Sync + 'static>(
+    directory: &Path,
+    encryption: &Path,
+    signing: &Path,
+    transport: T,
+    members: &[&str],
+    agent: Option<&str>,
+    open_members: bool,
+) -> Arc<Broker> {
     let mut roster = std::collections::BTreeMap::from([(
         DID.into(),
         Profile {
@@ -337,9 +359,9 @@ fn fixture_broker<T: HttpClient + Clone + Send + Sync + 'static>(
             role: Role::Human,
         },
     )]);
-    if configure_agent {
+    if let Some(agent) = agent {
         roster.insert(
-            OTHER_DID.into(),
+            agent.into(),
             Profile {
                 label: "Agent".into(),
                 role: Role::Agent,
@@ -381,10 +403,13 @@ fn fixture_broker<T: HttpClient + Clone + Send + Sync + 'static>(
     )
     .unwrap();
     let policy_slot = policy.owner_policy_slot(&space.space.to_string(), false);
-    let upstream = pds::PdsLogin::new(HOST, DID, PDS, signing.to_str().unwrap())
+    let mut upstream = pds::PdsLogin::new(HOST, DID, PDS, signing.to_str().unwrap())
         .unwrap()
         .with_projects_scope(space.agent_scope())
         .with_transport(transport);
+    if open_members {
+        upstream = upstream.open_members_for_test();
+    }
     let policy_client = upstream
         .clone()
         .with_projects_client(
