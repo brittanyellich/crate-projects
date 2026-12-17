@@ -129,7 +129,12 @@ test('a restarted object reinstalls interception on a running container without 
     const calls = [];
     const binding = {};
     const ctx = {
-      storage: { get: async () => 'same-image', put: async () => calls.push('put') },
+      storage: {
+        get: async () => 'same-image',
+        put: async () => calls.push('put'),
+        delete: async () => calls.push('storage-delete'),
+        deleteAll: async () => calls.push('storage-delete'),
+      },
       exports: { ProjectsPolicyStore: binding },
       container: {
         running: true,
@@ -153,9 +158,73 @@ test('a restarted object reinstalls interception on a running container without 
     };
     if (keyed) env.PROJECTS_POLICY_KEY_B64 = 'synthetic-policy-key';
     await new ProjectsContainer(ctx, env).ready();
-    await new ProjectsContainer(ctx, env).ready();
+    const restarted = new ProjectsContainer(ctx, env);
+    await Promise.all([restarted.ready(), restarted.ready(), restarted.ready()]);
+    await restarted.ready();
     assert.deepEqual(calls, keyed ? ['intercept', 'intercept'] : []);
   }
+});
+
+test('a container that stops and starts again on the same object is registered again', async () => {
+  const calls = [];
+  let running = false;
+  const ctx = {
+    storage: { get: async () => 'same-image', put: async () => {}, delete: async () => calls.push('storage-delete'), deleteAll: async () => calls.push('storage-delete') },
+    exports: { ProjectsPolicyStore: {} },
+    container: {
+      get running() { return running; },
+      images: { base: 'same-image' },
+      interceptOutboundHttp: async () => calls.push('intercept'),
+      start: () => { calls.push('start'); running = true; },
+      destroy: async () => calls.push('destroy'),
+      setInactivityTimeout: async () => {},
+      getTcpPort: () => ({ fetch: async () => new Response(null, { status: 204 }) }),
+    },
+    blockConcurrencyWhile: async callback => callback(),
+  };
+  const env = {
+    PROJECTS_SIGNING_JWK: 'jwk', PROJECTS_AUTHORITY_DID: 'did:plc:a',
+    PROJECTS_PDS: 'https://pds.example', PROJECTS_SPACE_KEY: 'projects', PROJECTS_BIND: '0.0.0.0:8084',
+    PROJECTS_POLICY_KEY_B64: 'synthetic-policy-key',
+  };
+  const object = new ProjectsContainer(ctx, env);
+  await object.ready();
+  await object.ready();
+  running = false;
+  await object.ready();
+  assert.deepEqual(calls, ['intercept', 'start', 'intercept', 'start']);
+});
+
+test('a failed interception install is retried by the next ready()', async () => {
+  let failures = 1;
+  const calls = [];
+  const ctx = {
+    storage: { get: async () => 'same-image', put: async () => {}, delete: async () => calls.push('storage-delete'), deleteAll: async () => calls.push('storage-delete') },
+    exports: { ProjectsPolicyStore: {} },
+    container: {
+      running: true,
+      images: { base: 'same-image' },
+      interceptOutboundHttp: async () => {
+        calls.push('intercept');
+        if (failures-- > 0) throw new Error('transient');
+      },
+      start: () => calls.push('start'),
+      destroy: async () => calls.push('destroy'),
+      setInactivityTimeout: async () => {},
+      getTcpPort: () => ({ fetch: async () => new Response(null, { status: 204 }) }),
+    },
+    blockConcurrencyWhile: async callback => callback(),
+  };
+  const env = {
+    PROJECTS_SIGNING_JWK: 'jwk', PROJECTS_AUTHORITY_DID: 'did:plc:a',
+    PROJECTS_PDS: 'https://pds.example', PROJECTS_SPACE_KEY: 'projects', PROJECTS_BIND: '0.0.0.0:8084',
+    PROJECTS_MCP_KEY_B64: 'synthetic-connector-key',
+  };
+  const object = new ProjectsContainer(ctx, env);
+  await assert.rejects(object.ready(), /transient/);
+  await object.ready();
+  await object.ready();
+  assert.deepEqual(calls, ['intercept', 'intercept']);
 });
 
 test('a new image stops the old process before starting, instead of draining', async () => {
