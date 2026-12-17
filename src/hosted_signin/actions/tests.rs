@@ -44,6 +44,14 @@ fn token(key: &KeyData, alg: &str, claims: Value) -> String {
     format!("{signed}.{}", URL_SAFE_NO_PAD.encode(signature))
 }
 
+/// The one instant every action test signs against and every router reads,
+/// so a boundary fixture can't cross a wall-clock second before it's checked.
+fn pinned_now() -> chrono::DateTime<chrono::Utc> {
+    static NOW: std::sync::LazyLock<chrono::DateTime<chrono::Utc>> =
+        std::sync::LazyLock::new(chrono::Utc::now);
+    *NOW
+}
+
 fn claims(iss: &str, name: &str, now: i64, jti: &str) -> Value {
     json!({"iss": iss, "aud": AUDIENCE, "lxm": lxm(name), "iat": now, "exp": now + 60, "jti": jti})
 }
@@ -87,7 +95,7 @@ impl ReplayStore for FakeStore {
                 return Err(());
             }
             let now = match self.now.load(Ordering::SeqCst) {
-                0 => chrono::Utc::now().timestamp(),
+                0 => pinned_now().timestamp(),
                 now => now,
             };
             let mut rows = self.rows.lock().unwrap();
@@ -133,7 +141,7 @@ fn board() -> Board {
         );
     }
     let space = ProjectsSpace::new(OWNER, "projects", "https://pds.example", roster).unwrap();
-    let at = (chrono::Utc::now() - chrono::Duration::minutes(5)).to_rfc3339();
+    let at = (pinned_now() - chrono::Duration::minutes(5)).to_rfc3339();
     *space.fixture_records.lock().unwrap() = Some(vec![
         row(
             OWNER,
@@ -194,7 +202,7 @@ async fn call(board: &Board, actor: &str, name: &str, input: Value) -> (StatusCo
         board.space.clone(),
         actor.into(),
         input,
-        chrono::Utc::now(),
+        pinned_now(),
         next_delegation(),
     )
     .await;
@@ -296,7 +304,7 @@ async fn a_write_proposes_the_event_and_persists_nothing_until_written() {
     let not_after = chrono::DateTime::parse_from_rfc3339(body["notAfter"].as_str().unwrap())
         .unwrap()
         .with_timezone(&chrono::Utc);
-    let ahead = not_after - chrono::Utc::now();
+    let ahead = not_after - pinned_now();
     assert!(ahead > chrono::Duration::seconds(50) && ahead <= chrono::Duration::seconds(60));
     let records = &body["records"];
     assert_eq!(records.as_array().unwrap().len(), 1, "{body}");
@@ -483,7 +491,7 @@ impl Signer {
         Some(delegation_jwt(
             key,
             alg,
-            delegation_claims(iss, space, chrono::Utc::now().timestamp(), &jti),
+            delegation_claims(iss, space, pinned_now().timestamp(), &jti),
         ))
     }
 
@@ -531,7 +539,7 @@ fn action_router(board: &Board, keys: Keys, store: Arc<FakeStore>) -> Router {
     router(ActionState {
         verifier: Arc::new(Verifier::new(Box::new(keys), store)),
         spaces: Arc::new(move |uri| space.action_space(uri)),
-        clock: chrono::Utc::now,
+        clock: pinned_now,
     })
 }
 
@@ -570,7 +578,7 @@ async fn service_auth_is_checked_before_anything_else() {
     let signer = signer();
     let space = signer.board.space.space.to_string();
     let read = json!({"space": space, "input": {"board": "crate"}});
-    let now = chrono::Utc::now().timestamp();
+    let now = pinned_now().timestamp();
 
     // Valid ES256K and ES256 tokens.
     let good = token(
@@ -684,7 +692,7 @@ async fn service_auth_is_checked_before_anything_else() {
 async fn identity_in_the_body_is_ignored() {
     let signer = signer();
     let space = signer.board.space.space.to_string();
-    let now = chrono::Utc::now().timestamp();
+    let now = pinned_now().timestamp();
     // Extra identity fields are refused, not trusted.
     let spoof = token(&signer.k256, "ES256K", claims(AGENT, "claim", now, "s1"));
     let (status, _) = signer.post(
@@ -876,7 +884,7 @@ async fn one_use_tokens_stay_spent_across_a_restart() {
     let signer = signer();
     let space = signer.board.space.space.to_string();
     let read = json!({"space": space, "input": {"board": "crate"}});
-    let now = chrono::Utc::now().timestamp();
+    let now = pinned_now().timestamp();
     // The first valid token on a cold boot works.
     let first = token(
         &signer.k256,
@@ -971,7 +979,7 @@ async fn the_worker_store_fails_closed_without_interception() {
 async fn turning_agents_off_blocks_direct_action_calls() {
     let signer = signer();
     let space = signer.board.space.space.to_string();
-    let now = chrono::Utc::now().timestamp();
+    let now = pinned_now().timestamp();
     let read = json!({"space": space, "input": {"board": "crate"}});
     let claim =
         json!({"space": space, "input": {"board": "crate", "item": "fix-login", "revision": 2}});
@@ -1070,7 +1078,7 @@ async fn a_pointer_check_that_errors_fails_closed() {
         board.space.clone(),
         AGENT.into(),
         json!({"board": "crate"}),
-        chrono::Utc::now(),
+        pinned_now(),
         delegation,
     )
     .await;
@@ -1086,7 +1094,7 @@ async fn a_pointer_check_that_errors_fails_closed() {
 async fn action_reads_use_only_the_callers_delegation() {
     let signer = signer();
     let space = signer.board.space.space.to_string();
-    let now = chrono::Utc::now().timestamp();
+    let now = pinned_now().timestamp();
     let read = json!({"space": space, "input": {"board": "crate"}});
     let service = |jti: &str| {
         token(
@@ -1328,7 +1336,7 @@ fn delegation_lifetime_boundaries() {
 async fn delegation_time_rules_apply_to_signed_tokens() {
     let signer = signer();
     let space = signer.board.space.space.to_string();
-    let now = chrono::Utc::now().timestamp();
+    let now = pinned_now().timestamp();
     let read = json!({"space": space, "input": {"board": "crate"}});
     let service = |jti: &str| {
         token(
@@ -1393,7 +1401,7 @@ async fn delegation_time_rules_apply_to_signed_tokens() {
 async fn authority_refusal_is_invalid_and_outage_is_unavailable() {
     let signer = signer();
     let space = signer.board.space.space.to_string();
-    let now = chrono::Utc::now().timestamp();
+    let now = pinned_now().timestamp();
     let read = json!({"space": space, "input": {"board": "crate"}});
     let service = |jti: &str| {
         token(
