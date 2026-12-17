@@ -18,6 +18,9 @@ function context(records = new Map()) {
     storage: {
       get: key => records.get(key),
       put: (key, value) => records.set(key, value),
+      delete: key => records.delete(key),
+      list: ({ prefix, end, limit }) => new Map([...records].filter(([key]) =>
+        key.startsWith(prefix) && (end === undefined || key < end)).sort(([a], [b]) => a < b ? -1 : 1).slice(0, limit)),
       async transaction(run) { return await run(this); },
     },
   };
@@ -80,7 +83,7 @@ test('policy ciphertext survives object recreation and stays off public routes',
   assert.notEqual(removed.headers.get('etag'), initialVersion);
 });
 
-test('container installs internal storage for any configured grant key', async () => {
+test('container always installs internal storage (the jti store needs no key)', async () => {
   const settings = Array.from({ length: 8 }, (_, flags) => [
     Boolean(flags & 1), Boolean(flags & 2), Boolean(flags & 4),
   ]);
@@ -120,7 +123,7 @@ test('container installs internal storage for any configured grant key', async (
     };
 
     await new ProjectsContainer(ctx, env).ready();
-    assert.deepEqual(calls, (policy || browser || connector) ? ['intercept', 'start'] : ['start']);
+    assert.deepEqual(calls, ['intercept', 'start']);
   }
 });
 
@@ -161,7 +164,8 @@ test('a restarted object reinstalls interception on a running container without 
     const restarted = new ProjectsContainer(ctx, env);
     await Promise.all([restarted.ready(), restarted.ready(), restarted.ready()]);
     await restarted.ready();
-    assert.deepEqual(calls, keyed ? ['intercept', 'intercept'] : []);
+    // Installed with or without a key: the jti store always needs it.
+    assert.deepEqual(calls, ['intercept', 'intercept']);
   }
 });
 
@@ -243,6 +247,7 @@ test('a new image stops the old process before starting, instead of draining', a
       getTcpPort: () => ({ fetch: async () => new Response(null, { status: 204 }) }),
     },
     blockConcurrencyWhile: async callback => callback(),
+    exports: {},
   };
   const env = {
     PROJECTS_SIGNING_JWK: 'jwk', PROJECTS_AUTHORITY_DID: 'did:plc:a', PROJECTS_ROSTER: 'r',
@@ -461,6 +466,7 @@ test('the container starts without PROJECTS_ROSTER and passes it only when set',
   for (const roster of [undefined, '{}']) {
     const started = [];
     const ctx = {
+      exports: {},
       storage: { get: async () => undefined, put: async () => {} },
       container: {
         running: false,
@@ -472,6 +478,7 @@ test('the container starts without PROJECTS_ROSTER and passes it only when set',
         getTcpPort: () => ({ fetch: async () => new Response(null, { status: 204 }) }),
       },
       blockConcurrencyWhile: async callback => callback(),
+    exports: {},
     };
     const env = {
       PROJECTS_SIGNING_JWK: 'jwk', PROJECTS_AUTHORITY_DID: 'did:plc:a',
@@ -493,7 +500,7 @@ const headers = () => ({
   'x-other': 'kept',
 });
 
-async function proxy(diag, path = '/boards') {
+async function proxy(diag, path = '/boards', method = 'GET') {
   const env = { PROJECTS: { getByName: () => ({
     fetch: async () => new Response(diagBody, {
       status: 500,
@@ -504,7 +511,7 @@ async function proxy(diag, path = '/boards') {
   const original = console.log;
   console.log = (...args) => logs.push(args.join(' '));
   try {
-    const response = await worker.fetch(new Request(`https://project.crate.social${path}`), env);
+    const response = await worker.fetch(new Request(`https://project.crate.social${path}`, { method }), env);
     return { response, logs };
   } finally {
     console.log = original;
@@ -575,8 +582,70 @@ test('diagnostic logs name fixed routes and never echo the path', async () => {
       for (const secret of [did, 'did:', ...secrets]) assert(!logs[0].includes(secret), logs[0]);
     }
   }
-  for (const [path, route] of [['/boards', 'boards'], ['/mcp', 'mcp'], ['/oauth/atproto/callback', 'callback']]) {
-    const { logs } = await proxy(valid, path);
+  for (const [path, route, method] of [['/boards', 'boards'], ['/mcp', 'mcp'], ['/oauth/atproto/callback', 'callback'],
+    ['/api/actions/read_board', 'action_api', 'POST'], ['/auth/guide/secret-board/enable', 'guide_consent', 'POST'],
+    [`/oauth/atproto/projects-guide/${did}/secret-key`, 'guide_metadata'], ['/.well-known/did.json', 'did_document']]) {
+    const { logs } = await proxy(valid, path, method);
     assert.equal(JSON.parse(logs[0]).route, route);
+    for (const secret of ['secret-board', 'secret-key', did]) assert(!logs[0].includes(secret), logs[0]);
   }
+});
+
+test('one-use jti slots insert once, expire, clean up in bounded batches, and fail closed', async () => {
+  const records = new Map();
+  const ctx = context(records);
+  let object = new ProjectsContainer(ctx, {});
+  const env = { PROJECTS: { getByName: () => object } };
+  const internal = new ProjectsPolicyStore(env);
+  const hash = 'a'.repeat(43);
+  const now = Math.floor(Date.now() / 1000);
+  const claim = (key, exp, method = 'POST') => internal.fetch(new Request(
+    `http://projects-policy-store.internal/jti/${key}`, { method, headers: { 'x-jti-exp': String(exp) } }));
+  assert.equal((await claim(hash, now + 60)).status, 201);
+  object = new ProjectsContainer(ctx, {}); // restart: same storage
+  assert.equal((await claim(hash, now + 60)).status, 409);
+  assert.equal((await claim(hash, now + 60, 'GET')).status, 405);
+  assert.equal((await claim(hash, now - 1)).status, 400);
+  assert.equal((await claim(hash, now + 601)).status, 400);
+  assert.equal((await claim('short', now + 60)).status, 404);
+  for (const value of records.keys()) assert.ok(!value.includes('eyJ'), 'no token material is stored');
+
+  // Expired rows are refused by exp upstream and removed at most 50 per insert.
+  records.clear();
+  for (let i = 0; i < 120; i++) await object.claimJti(String(i).padStart(43, 'x'), now + 10, now);
+  assert.equal(records.get('projects-jti-count-v1'), 120);
+  assert.equal(await object.claimJti('n'.repeat(43), now + 100, now + 20), 'created');
+  assert.equal(records.get('projects-jti-count-v1'), 71);
+  assert.equal(await object.claimJti('m'.repeat(43), now + 100, now + 20), 'created');
+  assert.equal(records.get('projects-jti-count-v1'), 22);
+
+  // Full of live ids: refuse rather than forget one.
+  records.clear();
+  records.set('projects-jti-count-v1', 10_000);
+  assert.equal(await object.claimJti(hash, now + 60, now), 'full');
+  assert.equal((await claim(hash, now + 60)).status, 503);
+  object = { claimJti: async () => { throw new Error('storage down'); } };
+  assert.equal((await claim(hash, now + 60)).status, 503);
+});
+
+test('the Worker forwards only the exact action API, DID document and guide consent routes', async () => {
+  const seen = [];
+  const env = { PROJECTS: { getByName: () => ({
+    fetch: async request => { seen.push(`${request.method} ${new URL(request.url).pathname}`); return new Response(null, { status: 204 }); },
+  }) } };
+  const send = (method, path) => worker.fetch(new Request(`https://${name}${path}`, { method }), env);
+  const allowed = [
+    ['POST', '/api/actions/list_members'], ['GET', '/.well-known/did.json'],
+    ['POST', '/auth/guide/crate/enable'], ['POST', '/auth/guide/workspace-x/disable'],
+    ['GET', `/oauth/atproto/projects-guide/did:plc:${'a'.repeat(24)}/projects`],
+  ];
+  for (const [method, path] of allowed) assert.equal((await send(method, path)).status, 204, path);
+  const refused = [
+    ['GET', '/api/actions/list_members'], ['POST', '/api/actions/Claim'], ['POST', '/api/actions/a/b'],
+    ['POST', `/api/actions/${'a'.repeat(41)}`], ['POST', '/api/actions/'], ['POST', '/.well-known/did.json'],
+    ['GET', '/auth/guide/crate/enable'], ['POST', '/auth/guide/crate/toggle'], ['POST', '/auth/guide/crate'],
+    ['GET', '/oauth/atproto/projects-guide/did:web:x/projects'],
+  ];
+  for (const [method, path] of refused) assert.equal((await send(method, path)).status, 404, `${method} ${path}`);
+  assert.deepEqual(seen, allowed.map(([m, p]) => `${m} ${p}`));
 });

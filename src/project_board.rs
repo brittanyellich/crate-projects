@@ -1306,7 +1306,11 @@ impl<B: BoardAccess> Mcp<B> {
         self.store.access(&self.token, board, Some(change)).await
     }
 
-    async fn call(&self, name: &str, input: Value) -> Result<Result<Value, Error>, ErrorData> {
+    pub(crate) async fn call(
+        &self,
+        name: &str,
+        input: Value,
+    ) -> Result<Result<Value, Error>, ErrorData> {
         let invalid = |_| ErrorData::invalid_params("Invalid project board arguments", None);
         let result = match name {
             "list_boards" if input.as_object().is_some_and(|args| args.is_empty()) => {

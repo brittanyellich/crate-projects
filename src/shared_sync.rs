@@ -29,7 +29,30 @@ const MAX_WRITERS: usize = 1000;
 /// Projects reads keep only these collections. Other apps (for example
 /// `chat.atagents.message`) share the Space and are folded for verification
 /// but never decoded or held.
+/// The error an `authorizeSpaceSync` refusal maps to. Callers match on it to
+/// tell a rejected delegation from an outage.
+pub const AUTHORITY_DENIED: &str = "Space authority denied fresh access";
+
+/// How `authorizeSpaceSync`'s status is read: an explicit 400/401/403/404
+/// is the authority refusing the delegation (a reused, expired or foreign
+/// token, whatever its XRPC error name); 2xx goes on to parse the body;
+/// anything else (5xx, 429, redirects) is an outage.
+pub fn authority_response(status: u16) -> Result<(), String> {
+    match status {
+        400 | 401 | 403 | 404 => Err(AUTHORITY_DENIED.into()),
+        200..=299 => Ok(()),
+        _ => Err("unexpected shared Spaces server response".into()),
+    }
+}
+
 const PROJECTS_PREFIX: &str = "social.crate.projects.";
+/// The Space's agent guide pointer is also kept: the action API checks it
+/// in the verified rows to know agents are enabled.
+const GUIDE_POINTER: (&str, &str) = ("at.agentapps.space.guide", "self");
+
+fn kept(collection: &str, rkey: &str) -> bool {
+    collection.starts_with(PROJECTS_PREFIX) || (collection, rkey) == GUIDE_POINTER
+}
 const MAX_CACHED_REPOS: usize = 4096;
 
 /// A writer repo's verified head and the Projects records it held there.
@@ -276,11 +299,9 @@ impl SharedSync {
                 Class::for_status(status),
                 "authorizeSpaceSync",
             );
-            return Err(if matches!(status, 400 | 401 | 403 | 404) {
-                "Space authority denied fresh access".into()
-            } else {
+            return Err(authority_response(status).err().unwrap_or_else(|| {
                 "unexpected shared Spaces server response".into()
-            });
+            }));
         }
         let decode = |message: &'static str| {
             diag_fail(
@@ -643,7 +664,7 @@ fn project_rows(
 ) -> Result<BTreeMap<(String, String), SharedRecord>, String> {
     let mut rows = BTreeMap::new();
     for record in full.records {
-        if !record.collection.starts_with(PROJECTS_PREFIX) {
+        if !kept(&record.collection, &record.rkey) {
             continue;
         }
         let value = record
@@ -675,7 +696,7 @@ fn apply_project_ops(
 ) -> Result<(), ()> {
     let mut pending = BTreeSet::new();
     for op in ops {
-        if !op.collection.starts_with(PROJECTS_PREFIX) {
+        if !kept(&op.collection, &op.rkey) {
             continue;
         }
         let key = (op.collection.clone(), op.rkey.clone());
