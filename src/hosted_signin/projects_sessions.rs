@@ -315,6 +315,12 @@ impl Slot {
         }))
     }
 
+    /// The actor's PDS this session was bound to at sign-in, if it is not
+    /// the configured PDS. Legacy and same-PDS sessions have none.
+    pub(super) async fn bound_pds(&self) -> io::Result<Option<Url>> {
+        Ok(self.read().await?.and_then(|record| record.pds()))
+    }
+
     pub(super) fn max_age(&self) -> u64 {
         self.storage.max_age
     }
