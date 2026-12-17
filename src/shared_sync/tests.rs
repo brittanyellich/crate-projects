@@ -887,3 +887,58 @@ async fn projects_sync_follows_the_oplog_and_never_holds_chat_records() {
     assert_eq!(fixture.repo.lock().unwrap().repo_reads, 2);
     server.abort();
 }
+
+#[tokio::test]
+async fn failed_space_credential_exchange_records_only_allowlisted_diagnostics() {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let origin = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    let router = Router::new().route(
+        "/xrpc/com.atproto.space.authorizeSpaceSync",
+        post(|| async {
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({
+                    "error": "UpstreamFailure",
+                    "message": "token eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJ4In0.sig for did:plc:abcdefghijklmnopqrstuvwx",
+                })),
+            )
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let sync = SharedSync {
+        projects_snapshot_http: None,
+        open_members: None,
+        http: reqwest::Client::builder().no_proxy().build().unwrap(),
+        origins: BTreeSet::from([origin.clone()]),
+        plc_directory: origin.join("./plc/").unwrap(),
+        authority_origin: origin.clone(),
+        project_heads: ProjectHeads::default(),
+    };
+    let (result, diag) = crate::diag::scope(sync.exchange_credential(
+        &space_uri(),
+        OWNER,
+        &origin,
+        "delegation-secret-token",
+    ))
+    .await;
+    assert_eq!(
+        result.unwrap_err(),
+        "unexpected shared Spaces server response"
+    );
+    let diag = diag.unwrap();
+    assert_eq!(diag.stage, crate::diag::Stage::AuthorizeSpaceSync);
+    assert_eq!((diag.status, diag.error), (502, "UpstreamFailure"));
+    let header = diag.header_value();
+    assert!(crate::diag::valid_header(&header), "{header}");
+    assert!(!header.contains("did:") && !header.contains("eyJ"));
+    let lines = crate::diag::CAPTURED.lock().unwrap().join("\n");
+    assert!(lines.contains(&format!("ref={}", diag.reference)));
+    assert!(
+        !lines.contains("did:plc")
+            && !lines.contains("eyJ")
+            && !lines.contains("delegation-secret")
+    );
+    server.abort();
+}

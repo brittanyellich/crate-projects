@@ -50,7 +50,7 @@ impl BoardAccess for Store {
         let board = board.to_owned();
         tokio::task::spawn_blocking(move || Store::access(&store, &token, &board, change))
             .await
-            .map_err(|_| Error::Storage)?
+            .map_err(crate::stage_error!(LocalStore))?
     }
 }
 

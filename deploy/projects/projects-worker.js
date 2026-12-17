@@ -209,6 +209,41 @@ export class ProjectsContainer extends DurableObject {
   }
 }
 
+// The container's sanitized failure diagnostic (src/diag.rs). It is logged
+// only when every field is allowlisted, and never reaches the client.
+const diagHeader = "x-crate-diag";
+const diagStages = "pds_refresh|get_delegation_token|authorize_space_sync|get_space|pds_call|did_resolve|policy_read|policy_decode|browser_session_decode|replay_verify|catalog|index_read|local_store|storage";
+const diagErrors = "other|AuthMissing|AuthRequired|InvalidToken|ExpiredToken|InvalidRequest|InvalidGrant|InvalidClient|InvalidDpopProof|UseDpopNonce|MethodNotImplemented|InternalServerError|UpstreamFailure|UpstreamTimeout|NotEnoughResources|RateLimitExceeded|AccountTakedown|AccountDeactivated|AccountNotFound|RepoNotFound|RecordNotFound|InvalidSwap|ScopeMissingError|InsufficientScope|SpaceNotFound|SpaceAlreadyExists|RecordAlreadyExists|Forbidden|NotFound";
+const diagClasses = "xrpc_auth|xrpc_invalid|xrpc_other|network|decode|timeout|internal";
+const diagPattern = new RegExp(`^stage=(${diagStages});status=(\\d{1,3});error=(${diagErrors});class=(${diagClasses});ref=([0-9a-f]{8})$`);
+
+// Fixed labels for exact paths only, so no DID, board id or workspace key
+// from the path reaches the log.
+const diagRoutes = new Map([
+  ["/boards", "boards"], ["/mcp", "mcp"], ["/oauth/atproto/callback", "callback"],
+  ["/oauth/token", "token"], ["/oauth/authorize", "authorize"], ["/oauth/consent", "consent"],
+  ["/members", "members"], ["/spaces/mine", "spaces_mine"],
+]);
+
+function stripDiagnostic(response, pathname) {
+  const route = diagRoutes.get(pathname) ?? "other";
+  const value = response.headers.get(diagHeader);
+  if (value === null) return response;
+  const match = value.length <= 160 ? diagPattern.exec(value) : null;
+  if (match) {
+    console.log(JSON.stringify({
+      diag: { stage: match[1], status: Number(match[2]), error: match[3], class: match[4], ref: match[5] },
+      route,
+      status: response.status,
+    }));
+  } else {
+    console.log(JSON.stringify({ diag: "invalid", route, status: response.status }));
+  }
+  const stripped = new Response(response.body, response);
+  stripped.headers.delete(diagHeader);
+  return stripped;
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -219,7 +254,7 @@ export default {
     if (url.origin !== (env.PROJECTS_ORIGIN ?? productionOrigin) || (!paths.has(url.pathname) && !ownedSpaceMetadata && !ownedSpaceConsent && !/^\/boards\/[a-z0-9-]{1,48}(?:\/invitations)?$/.test(url.pathname))) {
       return new Response("Not found", { status: 404, headers: { "Cache-Control": "no-store" } });
     }
-    const response = await env.PROJECTS.getByName("project.crate.social").fetch(request);
+    const response = stripDiagnostic(await env.PROJECTS.getByName("project.crate.social").fetch(request), url.pathname);
     // Older app images set no-referrer on native sign-in forms. This
     // compatibility header preserves same-site POST Origin validation.
     if (request.method === "GET" && browserFormPaths.has(url.pathname) && response.ok

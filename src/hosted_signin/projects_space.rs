@@ -716,7 +716,7 @@ impl ProjectGrant {
         let entries = index
             .spaces_for(&self.actor)
             .await
-            .map_err(crate::storage_error!())?;
+            .map_err(crate::stage_error!(IndexRead))?;
         let (mut boards, mut invitations) = (Vec::new(), Vec::new());
         for entry in entries {
             let Ok(uri) = SpaceUri::parse(&entry.space) else {
@@ -1433,7 +1433,7 @@ impl ProjectGrant {
                 }
                 catalog = Some(
                     serde_json::from_value(row.value["catalog"].clone())
-                        .map_err(crate::storage_error!())?,
+                        .map_err(crate::stage_error!(Catalog))?,
                 );
                 continue;
             }
@@ -1641,7 +1641,7 @@ impl ProjectGrant {
         let entries = index
             .spaces_for(&self.actor)
             .await
-            .map_err(crate::storage_error!())?;
+            .map_err(crate::stage_error!(IndexRead))?;
         Ok(json!({"spaces": entries}))
     }
 
@@ -1966,7 +1966,10 @@ fn space_error(error: String) -> BoardError {
     if error == "Space authority denied fresh access" {
         BoardError::Forbidden
     } else {
-        eprintln!("projects: Space sync failed: {error}");
+        eprintln!(
+            "projects: Space sync failed: {}",
+            crate_projects::diag::redact(&error)
+        );
         BoardError::Storage
     }
 }
@@ -2048,6 +2051,14 @@ pub(super) async fn xrpc(
                 Some(atrium_xrpc::error::XrpcErrorKind::Undefined(body)) => body.error,
                 _ => None,
             };
+            let status = error.status.as_u16();
+            crate_projects::diag::record(
+                crate_projects::diag::Stage::for_nsid(nsid),
+                Some(status),
+                code.as_deref(),
+                crate_projects::diag::Class::for_status(status),
+                "xrpc",
+            );
             Err(match (error.status.as_u16(), code.as_deref()) {
                 (401, _) => BoardError::Unauthorized,
                 (403, Some("ScopeMissingError" | "InsufficientScope")) => {
@@ -2068,10 +2079,24 @@ pub(super) async fn xrpc(
         }
         Ok(OutputDataOrBytes::Bytes(body)) => {
             eprintln!("projects: {nsid} returned {} unexpected bytes", body.len());
+            crate_projects::diag::record(
+                crate_projects::diag::Stage::for_nsid(nsid),
+                Some(200),
+                None,
+                crate_projects::diag::Class::Decode,
+                "xrpc bytes",
+            );
             Err(BoardError::Storage)
         }
-        Err(error) => {
-            eprintln!("projects: {nsid} transport error: {error:?}");
+        Err(_) => {
+            eprintln!("projects: {nsid} transport error");
+            crate_projects::diag::record(
+                crate_projects::diag::Stage::for_nsid(nsid),
+                None,
+                None,
+                crate_projects::diag::Class::Network,
+                "xrpc transport",
+            );
             Err(BoardError::Storage)
         }
     }
@@ -3643,5 +3668,187 @@ mod tests {
             grant.install_space().await,
             Err(BoardError::Forbidden)
         ));
+    }
+}
+
+#[cfg(test)]
+mod diag_tests {
+    use axum::{body::to_bytes, routing::get};
+    use crate_projects::diag::{self, Stage};
+    use tower::ServiceExt as _;
+
+    use super::*;
+    use crate::project_board::web_result;
+
+    /// A PDS whose every XRPC call fails with one status and body.
+    struct FailingPds {
+        status: u16,
+        body: Value,
+    }
+
+    impl XrpcClient for FailingPds {
+        fn base_uri(&self) -> String {
+            "https://pds.example/".into()
+        }
+    }
+
+    impl atrium_xrpc::HttpClient for FailingPds {
+        async fn send_http(
+            &self,
+            _: atrium_xrpc::http::Request<Vec<u8>>,
+        ) -> Result<atrium_xrpc::http::Response<Vec<u8>>, Box<dyn std::error::Error + Send + Sync>>
+        {
+            Ok(atrium_xrpc::http::Response::builder()
+                .status(self.status)
+                .header("content-type", "application/json")
+                .body(serde_json::to_vec(&self.body)?)?)
+        }
+    }
+
+    const SECRET_BODY: &str =
+        "did:plc:abcdefghijklmnopqrstuvwx eyJhbGciOiJFUzI1NiJ9.eyJ4IjoxfQ.c2ln";
+
+    async fn through_router(
+        stage: fn() -> futures_lite_boxed::Boxed,
+    ) -> (StatusCode, Option<String>, axum::body::Bytes) {
+        let router = axum::Router::new()
+            .route(
+                "/boards",
+                get(move || async move { web_result(stage().await).into_response() }),
+            )
+            .layer(axum::middleware::from_fn(
+                super::super::projects::diag_header,
+            ));
+        let response = router
+            .oneshot(
+                axum::http::Request::get("/boards")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let header = response
+            .headers()
+            .get(diag::HEADER)
+            .map(|value| value.to_str().unwrap().to_owned());
+        (
+            status,
+            header,
+            to_bytes(response.into_body(), 1 << 16).await.unwrap(),
+        )
+    }
+
+    mod futures_lite_boxed {
+        pub type Boxed = std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<serde_json::Value, super::BoardError>>
+                    + Send,
+            >,
+        >;
+    }
+
+    async fn expected(error: BoardError) -> (StatusCode, axum::body::Bytes) {
+        let response = web_result(Err(error)).into_response();
+        (
+            response.status(),
+            to_bytes(response.into_body(), 1 << 16).await.unwrap(),
+        )
+    }
+
+    fn check(header: Option<String>, stage: Stage, status: u16, error: &str) {
+        let header = header.expect("failed response carries a diagnostic");
+        assert!(diag::valid_header(&header), "{header}");
+        assert!(header.starts_with(&format!(
+            "stage={};status={status};error={error};",
+            stage.as_str()
+        )));
+        assert!(!header.contains("did:") && !header.contains("eyJ"));
+        let reference = header.rsplit("ref=").next().unwrap();
+        let lines = diag::CAPTURED.lock().unwrap().join("\n");
+        let line = lines
+            .lines()
+            .find(|line| line.contains(reference))
+            .expect("stderr line for the same ref");
+        assert!(
+            line.contains(&format!("stage={}", stage.as_str())),
+            "{line}"
+        );
+        assert!(!lines.contains("did:plc") && !lines.contains("eyJ"));
+    }
+
+    #[tokio::test]
+    async fn each_owner_stage_sets_an_allowlisted_header_and_keeps_the_body() {
+        // getDelegationToken fails at the PDS with a non-allowlisted name.
+        let (status, header, body) = through_router(|| {
+            Box::pin(async {
+                let pds = FailingPds {
+                    status: 500,
+                    body: json!({"error": SECRET_BODY, "message": SECRET_BODY}),
+                };
+                xrpc(
+                    &pds,
+                    "com.atproto.space.getDelegationToken",
+                    Method::GET,
+                    json!({"space": "x"}),
+                )
+                .await
+            })
+        })
+        .await;
+        assert_eq!((status, body), expected(BoardError::Storage).await);
+        check(header, Stage::GetDelegationToken, 500, "other");
+
+        // getSpace fails with a known XRPC name.
+        let (status, header, body) = through_router(|| {
+            Box::pin(async {
+                let pds = FailingPds {
+                    status: 502,
+                    body: json!({"error": "UpstreamFailure", "message": SECRET_BODY}),
+                };
+                xrpc(
+                    &pds,
+                    "com.atproto.space.getSpace",
+                    Method::GET,
+                    json!({"space": "x"}),
+                )
+                .await
+            })
+        })
+        .await;
+        assert_eq!((status, body), expected(BoardError::Storage).await);
+        check(header, Stage::GetSpace, 502, "UpstreamFailure");
+
+        // An expired PDS token still answers 401 with an unchanged body.
+        let (status, header, body) = through_router(|| {
+            Box::pin(async {
+                let pds = FailingPds {
+                    status: 401,
+                    body: json!({"error": "ExpiredToken", "message": SECRET_BODY}),
+                };
+                xrpc(
+                    &pds,
+                    "com.atproto.space.getDelegationToken",
+                    Method::GET,
+                    json!({}),
+                )
+                .await
+            })
+        })
+        .await;
+        assert_eq!((status, body), expected(BoardError::Unauthorized).await);
+        check(header, Stage::GetDelegationToken, 401, "ExpiredToken");
+
+        // The owner PDS token refresh fails while restoring the session.
+        let (status, header, body) = through_router(|| {
+            Box::pin(async {
+                let restored: Result<(), ()> = Err(());
+                restored.map_err(crate::stage_error!(PdsRefresh))?;
+                Ok(Value::Null)
+            })
+        })
+        .await;
+        assert_eq!((status, body), expected(BoardError::Storage).await);
+        check(header, Stage::PdsRefresh, 0, "other");
     }
 }

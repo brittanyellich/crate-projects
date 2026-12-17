@@ -1,21 +1,42 @@
-/// Maps any error to `BoardError::Storage`, logging the underlying error and
-/// where it happened instead of discarding it.
+/// Maps any error to `BoardError::Storage`, recording a sanitized diagnostic
+/// for the named stage (its type name only, never its text).
+#[macro_export]
+macro_rules! stage_error {
+    ($stage:ident) => {
+        |error| {
+            $crate::stage_error!(@record $stage, &error);
+            $crate::project_board::store::Error::Storage
+        }
+    };
+    (@record $stage:ident, $error:expr) => {{
+        fn kind<E>(_: &E) -> &'static str {
+            let name = std::any::type_name::<E>();
+            let name = name.split('<').next().unwrap_or(name);
+            name.rsplit("::").next().unwrap_or(name)
+        }
+        let kind = kind($error);
+        crate_projects::diag::record(
+            crate_projects::diag::Stage::$stage,
+            None,
+            None,
+            if kind == "Elapsed" {
+                crate_projects::diag::Class::Timeout
+            } else {
+                crate_projects::diag::Class::Internal
+            },
+            &format!("{} at {}:{}", kind, file!(), line!()),
+        );
+    }};
+}
+
+/// Maps any error to `BoardError::Storage` with the generic `storage` stage.
 #[macro_export]
 macro_rules! storage_error {
     () => {
-        $crate::storage_error!("")
+        $crate::stage_error!(Storage)
     };
     ($context:expr) => {
-        |error| {
-            eprintln!(
-                "projects storage error at {}:{} {}: {:?}",
-                file!(),
-                line!(),
-                $context,
-                error
-            );
-            $crate::project_board::store::Error::Storage
-        }
+        $crate::stage_error!(Storage)
     };
 }
 
@@ -1691,6 +1712,7 @@ fn router(catalog: Catalog, broker: Arc<Broker>) -> Router {
     };
     if scope == projects::SCOPE {
         mcp.merge(projects::browser_router(broker))
+            .layer(middleware::from_fn(projects::diag_header))
     } else if scope == private::SCOPE {
         mcp.merge(goal_page::router(broker))
     } else if planner_scope(scope) {

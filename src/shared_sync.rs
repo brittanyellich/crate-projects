@@ -18,7 +18,10 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use url::Url;
 
-use crate::shared::{Household, SharedRecord, check_did};
+use crate::{
+    diag::{Class, Stage},
+    shared::{Household, SharedRecord, check_did},
+};
 
 const MAX_REPO_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_SNAPSHOT_BYTES: usize = 8 * 1024 * 1024;
@@ -142,7 +145,14 @@ impl SharedSync {
                 .get(origin.join("/.well-known/did.json").expect("bare origin"))
                 .send()
                 .await
-                .map_err(|_| "could not resolve shared Spaces identity")?;
+                .map_err(|_| {
+                    diag_fail(
+                        Stage::DidResolve,
+                        None,
+                        Class::Network,
+                        "could not resolve shared Spaces identity",
+                    )
+                })?;
             let doc: Document = bounded_json(response).await?;
             if doc.id != did {
                 return Err("DID document does not match its requested identity".into());
@@ -168,7 +178,14 @@ impl SharedSync {
             )
             .send()
             .await
-            .map_err(|_| "could not resolve shared Spaces identity")?;
+            .map_err(|_| {
+                diag_fail(
+                    Stage::DidResolve,
+                    None,
+                    Class::Network,
+                    "could not resolve shared Spaces identity",
+                )
+            })?;
         let doc: Document = bounded_json(response).await?;
         if doc.id != did {
             return Err("DID document does not match its requested identity".into());
@@ -177,7 +194,10 @@ impl SharedSync {
     }
 
     async fn host(&self, did: &str) -> Result<Url, String> {
-        let document = self.document(did).await?;
+        let document = self
+            .document(did)
+            .await
+            .map_err(|error| diag_fail(Stage::DidResolve, None, Class::Decode, error))?;
         let endpoint = document
             .service_endpoint("atproto_pds")
             .ok_or("DID document does not name its PDS")?;
@@ -223,18 +243,44 @@ impl SharedSync {
         let public_key = to_public(&key).map_err(|_| "could not encode Space binding key")?;
         let response = self.http.post(host.join("/xrpc/com.atproto.space.authorizeSpaceSync").expect("validated origin"))
             .json(&json!({"space": space, "delegationToken":token, "credentialKey":public_key.to_string()}))
-            .send().await.map_err(|_| "Space authorization request failed")?;
-        if matches!(response.status().as_u16(), 400 | 401 | 403 | 404) {
-            return Err("Space authority denied fresh access".into());
+            .send().await.map_err(|error| {
+                let class = if error.is_timeout() { Class::Timeout } else { Class::Network };
+                diag_fail(Stage::AuthorizeSpaceSync, None, class, "Space authorization request failed")
+            })?;
+        let status = response.status().as_u16();
+        if !response.status().is_success() {
+            let name = xrpc_error_name(response).await;
+            crate::diag::record(
+                Stage::AuthorizeSpaceSync,
+                Some(status),
+                name.as_deref(),
+                Class::for_status(status),
+                "authorizeSpaceSync",
+            );
+            return Err(if matches!(status, 400 | 401 | 403 | 404) {
+                "Space authority denied fresh access".into()
+            } else {
+                "unexpected shared Spaces server response".into()
+            });
         }
-        let response: Value = bounded_json(response).await?;
+        let decode = |message: &'static str| {
+            diag_fail(
+                Stage::AuthorizeSpaceSync,
+                Some(status),
+                Class::Decode,
+                message,
+            )
+        };
+        let response: Value = bounded_json(response)
+            .await
+            .map_err(|_| decode("invalid shared Spaces response"))?;
         let token = response["credential"]
             .as_str()
-            .ok_or("Space authority omitted its credential")?;
+            .ok_or_else(|| decode("Space authority omitted its credential"))?;
         let grant = SpaceCredentialGrant::from_parts(token.to_owned(), key)
-            .map_err(|_| "Space authority returned an invalid bound credential")?;
+            .map_err(|_| decode("Space authority returned an invalid bound credential"))?;
         if grant.claims.iss != authority || grant.claims.sub != space {
-            return Err("Space credential does not match the household".into());
+            return Err(decode("Space credential does not match the household"));
         }
         Ok(grant)
     }
@@ -434,14 +480,16 @@ impl SharedSync {
                     // A host without a usable oplog still serves the archive.
                     Err(_) if cached.is_some() => pull_repo(access, space, &repo, None)
                         .await
-                        .map_err(|_| "could not verify a household writer snapshot")?,
-                    Err(_) => return Err("could not verify a household writer snapshot".into()),
+                        .map_err(|_| replay_fail(Class::Decode))?,
+                    Err(_) => return Err(replay_fail(Class::Decode)),
                 };
             let current = match pulled {
                 RepoPull::Empty => None,
                 RepoPull::Snapshot { repo: full, head } => Some(ProjectRepo {
                     head,
-                    rows: project_rows(&repo, *full)?,
+                    rows: project_rows(&repo, *full).map_err(|error| {
+                        diag_fail(Stage::ReplayVerify, None, Class::Decode, error)
+                    })?,
                 }),
                 RepoPull::Changes { ops, head, .. } => {
                     let mut rows = cached.map(|cached| cached.rows).unwrap_or_default();
@@ -453,13 +501,15 @@ impl SharedSync {
                             self.project_heads.lock().unwrap().remove(&key);
                             let full = pull_repo(access, space, &repo, None)
                                 .await
-                                .map_err(|_| "could not verify a household writer snapshot")?;
+                                .map_err(|_| replay_fail(Class::Decode))?;
                             let RepoPull::Snapshot { repo: full, head } = full else {
                                 continue;
                             };
                             Some(ProjectRepo {
                                 head,
-                                rows: project_rows(&repo, *full)?,
+                                rows: project_rows(&repo, *full).map_err(|error| {
+                                    diag_fail(Stage::ReplayVerify, None, Class::Decode, error)
+                                })?,
                             })
                         }
                     }
@@ -475,7 +525,12 @@ impl SharedSync {
                     + repo.len()
                     + row.value.to_string().len();
                 if output.total_bytes > MAX_SNAPSHOT_BYTES || output.rows.len() >= 10_000 {
-                    return Err("household snapshot exceeded the application limit".into());
+                    return Err(diag_fail(
+                        Stage::ReplayVerify,
+                        None,
+                        Class::Internal,
+                        "household snapshot exceeded the application limit",
+                    ));
                 }
                 output.rows.push(row.clone());
             }
@@ -634,6 +689,39 @@ fn apply_project_ops(
         );
     }
     if pending.is_empty() { Ok(()) } else { Err(()) }
+}
+
+/// Records a sanitized stage failure and returns its fixed message.
+fn diag_fail(
+    stage: Stage,
+    status: Option<u16>,
+    class: Class,
+    message: impl Into<String>,
+) -> String {
+    crate::diag::record(stage, status, None, class, "shared sync");
+    message.into()
+}
+
+fn replay_fail(class: Class) -> String {
+    diag_fail(
+        Stage::ReplayVerify,
+        None,
+        class,
+        "could not verify a household writer snapshot",
+    )
+}
+
+/// Only the XRPC `error` field of a small failure body; never its message.
+async fn xrpc_error_name(mut response: reqwest::Response) -> Option<String> {
+    let mut bytes = Vec::new();
+    while let Ok(Some(chunk)) = response.chunk().await {
+        if bytes.len() + chunk.len() > 4096 {
+            return None;
+        }
+        bytes.extend(chunk);
+    }
+    let body: Value = serde_json::from_slice(&bytes).ok()?;
+    Some(body["error"].as_str()?.to_owned())
 }
 
 async fn bounded_json<T: DeserializeOwned>(mut response: reqwest::Response) -> Result<T, String> {
