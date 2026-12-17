@@ -13,14 +13,14 @@ use std::{
 use axum::{
     body::Bytes,
     extract::State,
-    http::{HeaderMap, StatusCode, header},
+    http::{header, HeaderMap, StatusCode},
     response::Response,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use url::{Host, Url};
 
-use super::{Broker, URL_SAFE_NO_PAD, goal_page::escape, no_store, projects_connector};
+use super::{goal_page::escape, no_store, projects_connector, Broker, URL_SAFE_NO_PAD};
 use crate::{
     backup_job::storage::{encryption_key, seal, unseal},
     hosted::json_response,
@@ -261,9 +261,12 @@ fn problem(code: &str, description: &str) -> Response {
 fn listed(body: &Value, field: &str, allowed: &[&str]) -> bool {
     match body.get(field) {
         None | Some(Value::Null) => true,
-        Some(Value::Array(values)) => values
-            .iter()
-            .all(|value| value.as_str().is_some_and(|value| allowed.contains(&value))),
+        Some(Value::Array(values)) => {
+            !values.is_empty()
+                && values
+                    .iter()
+                    .all(|value| value.as_str().is_some_and(|value| allowed.contains(&value)))
+        }
         _ => false,
     }
 }

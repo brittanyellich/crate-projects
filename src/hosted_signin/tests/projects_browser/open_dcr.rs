@@ -748,6 +748,14 @@ async fn registration_rejects_unsafe_metadata() {
             "invalid_client_metadata",
         ),
         (
+            json!({"redirect_uris":[MUSE],"response_types":[]}),
+            "invalid_client_metadata",
+        ),
+        (
+            json!({"redirect_uris":[MUSE],"grant_types":[]}),
+            "invalid_client_metadata",
+        ),
+        (
             json!({"redirect_uris":[MUSE],"token_endpoint_auth_method":"client_secret_post"}),
             "invalid_client_metadata",
         ),
