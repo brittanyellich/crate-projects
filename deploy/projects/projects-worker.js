@@ -276,7 +276,7 @@ export class ProjectsContainer extends DurableObject {
 // The container's sanitized failure diagnostic (src/diag.rs). It is logged
 // only when every field is allowlisted, and never reaches the client.
 const diagHeader = "x-crate-diag";
-const diagStages = "pds_refresh|get_delegation_token|authorize_space_sync|get_space|pds_call|did_resolve|policy_read|policy_decode|browser_session_decode|replay_verify|catalog|index_read|local_store|storage|callback|connector_issue";
+const diagStages = "pds_refresh|get_delegation_token|authorize_space_sync|get_space|pds_call|did_resolve|policy_read|policy_decode|browser_session_decode|replay_verify|catalog|index_read|local_store|storage|callback";
 const diagErrors = "other|AuthMissing|AuthRequired|InvalidToken|ExpiredToken|InvalidRequest|InvalidGrant|InvalidClient|InvalidDpopProof|UseDpopNonce|MethodNotImplemented|InternalServerError|UpstreamFailure|UpstreamTimeout|NotEnoughResources|RateLimitExceeded|AccountTakedown|AccountDeactivated|AccountNotFound|RepoNotFound|RecordNotFound|InvalidSwap|ScopeMissingError|InsufficientScope|SpaceNotFound|SpaceAlreadyExists|RecordAlreadyExists|Forbidden|NotFound|invalid_scope|invalid_request|unauthorized_client|unsupported_response_type|server_error|temporarily_unavailable|login_required|consent_required|interaction_required|account_selection_required";
 const diagClasses = "xrpc_auth|xrpc_invalid|xrpc_other|network|decode|timeout|internal";
 const diagPattern = new RegExp(`^stage=(${diagStages});status=(\\d{1,3});error=(${diagErrors});class=(${diagClasses});ref=([0-9a-f]{8})$`);

@@ -132,18 +132,6 @@ revocation removes that connector's saved grant. Signing out of the owner's
 browser does not remove the agent grant or the separately authorized Space
 policy grant.
 
-With `PROJECTS_MCP_KEY_B64` set, agents of the configured Space that sign in
-without an invitation get the same durable connector: one-hour access, 30 days
-without a refresh, 90 days at most. They sign in upstream with the existing
-agent client (`/oauth/atproto/client-metadata.json`, same scopes), which then
-advertises the `refresh_token` grant; renewal rechecks the agent's roster role
-and board access. A connector consent never falls back to access alone: if the
-upstream session isn't refreshable or the connector session can't be saved or
-restored, `/oauth/token` returns `503 temporarily_unavailable` without an
-access token or saved session, and the container sends the
-`stage=connector_issue` diagnostic. Without the key, agent sign-in stays
-access-only and the metadata doesn't advertise `refresh_token`.
-
 The AT Protocol OAuth profile leaves session and refresh-token lifetimes to
 the authorization server. The inspected vlpds revision
 `a895cf314cd02442680e6d51c6a4ca19811e0022` uses a 730-day session cap and a
