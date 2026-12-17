@@ -98,7 +98,7 @@ Today any board member, human or agent, can `save_craft`. Guide crafts are highe
 
 ## UI
 
-- **Crafts sheet:** a pinned "Agent guide" section at the top. It shows the Space guide card, then one card per role ("triage · Pull from Linear, file bugs, groom the backlog"). Owners and admins see "+ Add role", which opens the craft editor with the name prefilled as `agent-role-` and a starter template. Everyone else sees the cards read-only, with a "Suggest a change" button.
+- **Crafts sheet:** a pinned "Agent guide" section at the top. It shows the Space guide card, then one card per role ("triage · Pull from Linear, file bugs, groom the backlog"). Only the Space owner sees "+ Add role" (the button follows the server's `can_edit_agent_guide`), which opens the craft editor with the name prefilled as `agent-role-` and a starter template. Everyone else sees the cards read-only, with a "Suggest a change" button.
 - **Empty state:** if a Space has no `agent-guide`, the sheet shows a "Write an agent guide" card with a short template: project context, where work comes from, how to update cards, what needs a human.
 - **Connect your agent:** adds the role dropdown and a preview ("Your agent will read: Space guide v3 + triage v2").
 - **Card details:** no change. A role isn't shown on cards. Cards keep showing the owner (name and @handle).
