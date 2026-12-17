@@ -144,7 +144,7 @@ pub(crate) async fn projects_icon() -> impl IntoResponse {
 }
 
 pub(crate) fn board_page(oauth: bool) -> impl IntoResponse {
-    board_page_for(oauth, false)
+    board_page_for(oauth, false, None)
 }
 
 /// Starter text for the agent guide and the default roles: craft name,
@@ -195,7 +195,12 @@ fn with_guide_templates(page: &str) -> String {
 
 /// With `signed_in`, the page opens on a loading state rather than the
 /// signed-out landing page, so a returning member never sees it flash.
-pub(crate) fn board_page_for(oauth: bool, signed_in: bool) -> impl IntoResponse {
+/// `agents` is the rendered For agents block for the signed-out landing.
+pub(crate) fn board_page_for(
+    oauth: bool,
+    signed_in: bool,
+    agents: Option<&str>,
+) -> impl IntoResponse {
     let template = include_str!("../web/project-board.html");
     let content = if oauth {
         std::borrow::Cow::Owned(
@@ -229,7 +234,13 @@ pub(crate) fn board_page_for(oauth: bool, signed_in: bool) -> impl IntoResponse 
     } else {
         std::borrow::Cow::Borrowed(template)
     };
-    let content = with_guide_templates(&content);
+    let content = with_guide_templates(&content).replacen(
+        "      <!-- for-agents -->\n",
+        &agents
+            .map(|block| format!("      {block}\n"))
+            .unwrap_or_default(),
+        1,
+    );
     (
         [
             (header::CACHE_CONTROL, "no-store"),
@@ -716,6 +727,13 @@ fn guide_instructions(guide: Option<&Value>, role: Option<&str>) -> String {
     text
 }
 
+/// Closes the instructions with the For agents purpose, rules and errors.
+fn with_for_agents(mut text: String) -> String {
+    text.push_str("\n\n");
+    text.push_str(&crate::hosted_signin::for_agents::instructions_tail());
+    text
+}
+
 fn guide_sections(guide: Option<&Value>, role: Option<&str>) -> String {
     let mut text = String::from(GUIDE_INSTRUCTIONS);
     if let Some(role) = role {
@@ -982,8 +1000,9 @@ fn milestone_context(board: &Value, key: &MilestoneKey) -> Result<Value, Error> 
 
 impl<B: BoardAccess> ServerHandler for Mcp<B> {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_instructions(guide_instructions(None, self.role.as_deref()))
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
+            with_for_agents(guide_instructions(None, self.role.as_deref())),
+        )
     }
 
     async fn initialize(
@@ -1271,7 +1290,7 @@ impl<B: BoardAccess> Mcp<B> {
                     titles.join(", ")
                 ));
             }
-            return text;
+            return with_for_agents(text);
         };
         let guide = self
             .store
@@ -1279,7 +1298,7 @@ impl<B: BoardAccess> Mcp<B> {
             .await
             .ok()
             .map(|board| agent_guide(&board, self.role.as_deref(), None));
-        guide_instructions(guide.as_ref(), self.role.as_deref())
+        with_for_agents(guide_instructions(guide.as_ref(), self.role.as_deref()))
     }
 
     async fn write_item(

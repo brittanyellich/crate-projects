@@ -2617,8 +2617,15 @@ pub(super) fn browser_router(broker: Arc<Broker>) -> Router {
     Router::new()
         .route(
             "/",
-            get(|headers: HeaderMap| async move {
-                board_page_for(true, cookie_value(&headers, COOKIE).is_some())
+            get({
+                let agents = super::for_agents::ForAgents::from_broker(&broker).block();
+                move |headers: HeaderMap| {
+                    let agents = agents.clone();
+                    async move {
+                        let signed_in = cookie_value(&headers, COOKIE).is_some();
+                        board_page_for(true, signed_in, Some(&agents)).into_response()
+                    }
+                }
             }),
         )
         .route(
