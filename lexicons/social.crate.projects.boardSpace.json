@@ -1,0 +1,18 @@
+{
+  "lexicon": 1,
+  "id": "social.crate.projects.boardSpace",
+  "defs": {
+    "main": {
+      "type": "space",
+      "key": "any",
+      "title": "Crate Projects",
+      "collections": [
+        "social.crate.projects.event",
+        "social.crate.projects.member",
+        "social.crate.projects.invitation",
+        "social.crate.projects.invitationAcceptance",
+        "at.agentapps.space.guide"
+      ]
+    }
+  }
+}
