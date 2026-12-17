@@ -68,7 +68,7 @@ Runtime secrets (signing JWK, session keys, and the migration-only `PROJECTS_AUT
 
 Persisted Workers Logs were on temporarily to diagnose sign-in failures and are now off: `observability.enabled` and `logs.enabled` are `false`, `persist` is `false`, and `redact_query_string`, `invocation_logs: false` and the explicit container `observability.logs.enabled: false` stay set, so turning logs back on can't widen what's recorded. Logs already stored age out at Cloudflare's retention limit (3 days on Free, 7 on Workers Paid). Nothing was exported.
 
-The Worker still writes the two fixed-shape lines from `stripDiagnostic` (`{event:"oauth", route, method, status}` for the OAuth routes, and the allowlisted `x-crate-diag` line), and still strips `x-crate-diag` from every response. With persistence off they're visible only in a live `wrangler tail crate-projects`; `tests/projects-policy-worker.mjs` keeps checking that they carry nothing from the path, query, headers, body, codes, tokens or account.
+The Worker still writes the two fixed-shape lines from `stripDiagnostic` (`{event:"oauth", route, method, status}` for `/oauth/authorize`, `/oauth/atproto/callback`, `/oauth/consent`, `/oauth/token` and `/oauth/register`, and the allowlisted `x-crate-diag` line), and still strips `x-crate-diag` from every response. With persistence off they're visible only in a live `wrangler tail crate-projects`; `tests/projects-policy-worker.mjs` keeps checking that they carry nothing from the path, query, headers, body, codes, tokens or account.
 
 To diagnose again, re-enable in a reviewed PR with `"enabled": true` and `"logs": {"enabled": true, "head_sampling_rate": 1, "invocation_logs": false, "persist": true}`, keeping the rest unchanged, and run **Deploy Projects**.
 
