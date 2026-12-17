@@ -1140,22 +1140,23 @@ async fn for_agents_surfaces_agree_with_the_enforced_values() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(headers[header::CONTENT_TYPE], "text/plain; charset=utf-8");
     assert_eq!(headers[header::CACHE_CONTROL], "public, max-age=3600");
-    assert!(text.contains(&format!("MCP server (Streamable HTTP): {RESOURCE}\n")));
+    assert!(text.contains(&format!("- MCP server: `{RESOURCE}` (Streamable HTTP)\n")));
     assert!(text.contains(&format!("`{}`", projects::SCOPE)));
     assert!(text.contains(&format!(
-        "access tokens {}, never",
+        "Access tokens last {}, never",
         duration(CONNECTOR_TOKEN_TTL.as_secs())
     )));
     assert!(text.contains(&format!(
-        "refresh {} without use",
+        "; {} without use",
         duration(projects_sessions::CONNECTOR_IDLE)
     )));
     assert!(text.contains(&format!(
-        "at most {} from the first sign-in",
+        "at most {} from sign-in",
         duration(projects_sessions::CONNECTOR_ABSOLUTE)
     )));
-    assert!(text.contains(&format!("{HOST}/oauth/register")));
-    assert!(text.contains("First call: `get_agent_guide`"));
+    assert!(text.contains(&format!("`{HOST}/oauth/register`")));
+    assert!(text.contains("(`invalid_client`)"));
+    assert!(text.contains("- First call: `get_agent_guide`: it "));
 
     let (status, _, path_doc) = get(METADATA_PATH).await;
     assert_eq!(status, StatusCode::OK);
@@ -1168,25 +1169,28 @@ async fn for_agents_surfaces_agree_with_the_enforced_values() {
     assert_eq!(doc["authorization_servers"], json!([HOST]));
     assert_eq!(doc["scopes_supported"], json!([projects::SCOPE]));
     assert_eq!(doc["bearer_methods_supported"], json!(["header"]));
-    assert_eq!(doc["resource_documentation"], format!("{HOST}{LLMS_PATH}"));
+    assert_eq!(doc["resource_documentation"], format!("{HOST}/auth/agent"));
 
     let (_, headers, _) = dcr
         .send(axum::extract::Request::post("/mcp"), String::new())
         .await;
-    // The 401 keeps pointing clients at the path form they already follow.
-    assert!(
-        headers[header::WWW_AUTHENTICATE]
-            .to_str()
-            .unwrap()
-            .contains(&format!("resource_metadata=\"{HOST}{METADATA_PATH}\""))
+    // The 401 is unchanged: no `error`, the scope hint, and the path-form
+    // metadata that current clients follow.
+    assert_eq!(
+        headers[header::WWW_AUTHENTICATE],
+        format!(
+            "Bearer resource_metadata=\"{HOST}{METADATA_PATH}\", scope=\"{}\"",
+            projects::SCOPE
+        )
     );
 
     let (status, _, landing) = get("/").await;
     assert_eq!(status, StatusCode::OK);
     assert!(landing.contains("<section id=\"for-agents\""));
     assert!(landing.contains(&format!(
-        "<code class=\"welcome-url\">{RESOURCE}</code></dd>"
+        "<dt>MCP server</dt><dd><code>{RESOURCE}</code> (Streamable HTTP)</dd>"
     )));
+    assert!(landing.contains("<h3>Rules and errors</h3>"));
     assert!(landing.contains("<a href=\"/llms.txt\">"));
     assert!(!landing.contains("<!-- for-agents -->"));
 }
@@ -1199,5 +1203,6 @@ async fn without_the_connector_key_llms_txt_offers_no_registration() {
         .await;
     assert_eq!(status, StatusCode::OK);
     assert!(!text.contains("/oauth/register"));
-    assert!(text.contains("refresh not offered"));
+    assert!(!text.contains("invalid_client"));
+    assert!(text.contains("No refresh token is issued"));
 }

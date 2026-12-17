@@ -20,9 +20,11 @@ test('the For agents block follows the strict CSP and stays responsive', () => {
   const block = rust.slice(start, rust.indexOf('</section>', start));
   assert(block.includes('aria-labelledby="for-agents-title"'));
   assert(!/\sstyle=|\son[a-z]+=|<script/i.test(block));
-  for (const label of ['MCP server', 'Sign-in', 'Scopes', 'Lifetimes', 'First call']) assert(block.includes(`<dt>${label}</dt>`));
+  for (const label of ['MCP server', 'Sign-in', 'Scopes', 'Lifetimes', 'First call']) assert(rust.includes(`label: "${label}"`));
+  assert(block.includes('<dl>'));
   assert(block.includes('href="{LLMS_PATH}"'));
-  assert(block.includes('class="for-agents-rules"'));
+  assert(block.includes('<h3>Rules and errors</h3>'));
+  assert(block.includes('<ul class="for-agents-rules"'));
   assert.match(html, /\.for-agents dd \{[^}]*overflow-wrap: anywhere/);
   assert.match(html, /@media \(max-width: 640px\) \{ \.for-agents dl \{ grid-template-columns: minmax\(0, 1fr\)/);
 });

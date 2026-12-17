@@ -1,8 +1,8 @@
 //! "For agents" facts, built from one config so every surface says the same
 //! thing: the homepage block, `/llms.txt`, the MCP `initialize` instructions
 //! and the protected-resource metadata. Ported from the Agent App Kit
-//! template (`templates/for-agents/render.mjs`); Projects-specific values
-//! come from the constants that enforce them.
+//! template (agent-app-kit#55 @ 93b1e2c, `templates/for-agents/render.mjs`); the
+//! Projects values come from the constants that enforce them.
 
 use std::sync::Arc;
 
@@ -20,28 +20,120 @@ use super::{
 
 pub(super) const LLMS_PATH: &str = "/llms.txt";
 pub(super) const ROOT_METADATA_PATH: &str = "/.well-known/oauth-protected-resource";
-pub(super) const NAME: &str = "Projects";
-pub(super) const PURPOSE: &str = "Shared project boards for a team of people and their agents. Boards live in the team's own atproto Space, and each person and agent signs in with their own account.";
-pub(crate) const FIRST_CALL_TOOL: &str = "get_agent_guide";
-pub(super) const FIRST_CALL_WHY: &str = "returns this Space's agent guide and your role instructions for a board; call it with a board at the start of every task, because the guide can change after you connect";
+const DOCS_PATH: &str = "/auth/agent";
+const NAME: &str = "Projects";
+const PURPOSE: &str = "Shared project boards for a team of people and their agents. Boards live in the team's own atproto Space, and each person and agent signs in with their own account.";
+const SCOPE_WHAT: &str = "read and write the boards you are a member of";
+const FIRST_CALL_TOOL: &str = "get_agent_guide";
+const FIRST_CALL_WHY: &str = "returns this Space's agent guide and your role instructions for a board. Call it with a board at the start of every task; the guide can change after you connect";
 
-/// The Kit's rules, adapted where Projects behaves more specifically. Shared
-/// with the MCP `initialize` instructions in `project_board.rs`.
-pub(crate) const RULES: [&str; 4] = [
-    "Re-read state before acting again. After a timeout or an unclear error, read first; never re-post a write, because it may already have happened. A board write that loses a race fails with HTTP 409 (`conflict`) or the tool error \"Board changed…\": read the current board and apply your change to the new revision.",
-    "Unknown query parameters on the MCP URL are ignored (for example a client-added `?codemode=false`), so they never change behavior or cause an error. `role` and `board` are read when valid.",
-    "A 401 means sign in (or renew) through OAuth; follow `resource_metadata` in the `WWW-Authenticate` header. A 403 means you are signed in but not allowed; asking again won't help. \"Projects needs updated permissions\" means sign in again to grant `projects:board`.",
-    "A 429 or 503 `temporarily_unavailable` may carry `Retry-After`; wait that long (or a few seconds) before the next call.",
+/// The Kit's rules, word for word. The unknown-query rule is shown only with
+/// `IGNORES_UNKNOWN_QUERY`; Projects has no end-to-end test for it yet.
+const REREAD_RULE: &str = "Re-read state before acting again. After a timeout or an unclear error, read first; never re-post a write, because it may already have happened.";
+const UNKNOWN_QUERY_RULE: &str = "Unknown query parameters on the MCP URL are ignored (for example a client-added `?codemode=false`), so they never change behavior or cause an error.";
+const IGNORES_UNKNOWN_QUERY: bool = false;
+/// The MCP text for a lost board write is `project_board::message(Conflict)`.
+const EXTRA_RULES: [&str; 1] = [
+    "Over MCP, a board write that lost a race fails with \"Board changed or the current item state no longer allows this action. Read the current board.\" Read the current board, then decide again.",
 ];
+
+fn rule_lines() -> Vec<String> {
+    let mut lines = vec![REREAD_RULE.to_owned()];
+    if IGNORES_UNKNOWN_QUERY {
+        lines.push(UNKNOWN_QUERY_RULE.to_owned());
+    }
+    lines.extend(EXTRA_RULES.iter().map(|rule| rule.to_string()));
+    lines
+}
+
+struct ErrorRow {
+    status: u16,
+    /// The app-native code Projects returns (action API `error` field, or the
+    /// OAuth `error` on /oauth/*).
+    code: Option<&'static str>,
+    meaning: &'static str,
+    action: &'static str,
+    /// The reply sends `Retry-After` (in some cases); only then may the row mention it.
+    retry_after: bool,
+}
+
+/// What each status means in Projects. Codes: `actions.rs` `board_failure`
+/// (forbidden, conflict); `hosted_signin.rs` `sign_in_busy`, `dcr.rs`
+/// (429 temporarily_unavailable with Retry-After) and
+/// `connector_renewal_failure` (503 with Retry-After).
+const ERRORS: [ErrorRow; 5] = [
+    ErrorRow {
+        status: 401,
+        code: None,
+        meaning: "not signed in, or the token is no longer valid",
+        action: "sign in or renew through OAuth; follow `resource_metadata` in the `WWW-Authenticate` header. If a tool says Projects needs updated permissions, sign in again",
+        retry_after: false,
+    },
+    ErrorRow {
+        status: 403,
+        code: Some("forbidden"),
+        meaning: "signed in, but this account can't do that here, for example because it isn't a member of the Space",
+        action: "asking again won't help; ask the Space owner for access",
+        retry_after: false,
+    },
+    ErrorRow {
+        status: 409,
+        code: Some("conflict"),
+        meaning: "the board changed since you last read it",
+        action: "re-read the board, then decide again; never resend the same write blindly",
+        retry_after: false,
+    },
+    ErrorRow {
+        status: 429,
+        code: Some("temporarily_unavailable"),
+        meaning: "too many sign-ins or client registrations at once",
+        action: "when the reply has a `Retry-After` header, wait that long; otherwise try again later",
+        retry_after: true,
+    },
+    ErrorRow {
+        status: 503,
+        code: Some("temporarily_unavailable"),
+        meaning: "renewing the token failed for a moment; the refresh token still works",
+        action: "when the reply has a `Retry-After` header, wait that long, then renew with the same refresh token",
+        retry_after: true,
+    },
+];
+
+/// Projects keeps `get_agent_guide` first: `project_board.rs` opens the
+/// instructions with it and the Space guide, then adds this tail. Sign-in,
+/// scopes and lifetimes are left out: the agent is already connected and
+/// the local server has no OAuth.
+pub(crate) fn instructions_tail() -> String {
+    let mut lines = vec![format!("Purpose: {PURPOSE}")];
+    lines.extend(rule_lines());
+    lines.extend(error_rows());
+    lines.join("\n")
+}
+
+fn error_rows() -> Vec<String> {
+    ERRORS
+        .iter()
+        .map(|e| {
+            let code = e.code.map(|c| format!(" `{c}`")).unwrap_or_default();
+            let mut action = e.action.to_owned();
+            action[..1].make_ascii_uppercase();
+            format!("{}{code}: {}. {action}.", e.status, e.meaning)
+        })
+        .collect()
+}
 
 pub(super) struct ForAgents {
     pub(super) mcp: String,
     pub(super) issuer: String,
-    pub(super) scope: &'static str,
-    /// Refresh tokens and Dynamic Client Registration are both enabled by the
-    /// connector key (`dcr::enabled` and `projects_connector::key_path`).
+    /// Refresh tokens need the connector key (`projects_connector::key_path`).
     pub(super) renewable: bool,
+    /// Open registration needs the same key (`dcr::enabled`).
     pub(super) dcr: bool,
+}
+
+struct Fact {
+    label: &'static str,
+    text: String,
 }
 
 impl ForAgents {
@@ -49,99 +141,92 @@ impl ForAgents {
         Self {
             mcp: broker.resource.as_str().to_owned(),
             issuer: broker.issuer.clone(),
-            scope: projects::SCOPE,
             renewable: projects_connector::key_path(broker).is_some(),
             dcr: dcr::enabled(broker),
         }
     }
 
-    pub(super) fn metadata_root(&self) -> String {
-        format!("{}{ROOT_METADATA_PATH}", self.issuer)
+    fn docs_url(&self) -> String {
+        format!("{}{DOCS_PATH}", self.issuer)
     }
 
-    pub(super) fn metadata_path(&self) -> String {
-        format!("{}{METADATA_PATH}", self.issuer)
-    }
-
-    pub(super) fn access_lifetime(&self) -> String {
-        if self.renewable {
+    /// The Kit's fact sections in its llms.txt/block order (`limits` is
+    /// omitted: Projects publishes no rate or size limit for agents).
+    fn facts(&self) -> [Fact; 5] {
+        let issuer = &self.issuer;
+        let registration = if self.dcr {
             format!(
-                "{}, never past the connection's refresh deadline",
-                duration(CONNECTOR_TOKEN_TTL.as_secs())
+                "Register your client with Dynamic Client Registration at `{issuer}{}`. If a stored client ID is refused (`invalid_client`), register again, then sign in again.",
+                dcr::PATH
             )
         } else {
-            duration(TOKEN_TTL.as_secs())
-        }
-    }
-
-    pub(super) fn refresh_lifetime(&self) -> String {
-        if self.renewable {
+            "Client registration: this server accepts only its pinned client metadata documents; it offers no Dynamic Client Registration.".to_owned()
+        };
+        let lifetimes = if self.renewable {
             format!(
-                "{} without use, and each refresh resets that window; at most {} from the first sign-in, which refreshing never extends",
+                "Access tokens last {}, never past the renewal deadline. Renewal: rotating refresh tokens; {} without use, and each renewal resets that window; at most {} from sign-in, which renewing never extends.",
+                duration(CONNECTOR_TOKEN_TTL.as_secs()),
                 duration(projects_sessions::CONNECTOR_IDLE),
                 duration(projects_sessions::CONNECTOR_ABSOLUTE)
             )
         } else {
-            "not offered; sign in again when the access token expires".to_owned()
-        }
+            format!(
+                "Access tokens last {}. No refresh token is issued; sign in again when it expires.",
+                duration(TOKEN_TTL.as_secs())
+            )
+        };
+        [
+            Fact {
+                label: "MCP server",
+                text: format!("`{}` (Streamable HTTP)", self.mcp),
+            },
+            Fact {
+                label: "Sign-in",
+                text: format!(
+                    "OAuth 2.1 with PKCE (S256). Authorization server `{issuer}`, metadata `{issuer}/.well-known/oauth-authorization-server`. {registration} Protected-resource metadata: `{issuer}{ROOT_METADATA_PATH}` and `{issuer}{METADATA_PATH}`."
+                ),
+            },
+            Fact {
+                label: "Scopes",
+                text: format!(
+                    "`{}` ({SCOPE_WHAT}). Ask only for what the task needs.",
+                    projects::SCOPE
+                ),
+            },
+            Fact {
+                label: "Lifetimes",
+                text: lifetimes,
+            },
+            Fact {
+                label: "First call",
+                text: format!("`{FIRST_CALL_TOOL}`: it {FIRST_CALL_WHY}."),
+            },
+        ]
     }
 
-    fn sign_in(&self) -> String {
-        if self.dcr {
-            format!(
-                "OAuth 2.1 with PKCE (S256). Register your client with Dynamic Client Registration at {}/oauth/register; its metadata is at {}/.well-known/oauth-authorization-server. A registration left unused expires: `invalid_client` means register again.",
-                self.issuer, self.issuer
-            )
-        } else {
-            format!(
-                "OAuth 2.1 with PKCE (S256). This server accepts only its pinned client metadata documents and does not offer Dynamic Client Registration; its metadata is at {}/.well-known/oauth-authorization-server.",
-                self.issuer
-            )
-        }
+    fn rules(&self) -> Vec<String> {
+        rule_lines().into_iter().chain(error_rows()).collect()
     }
 
     pub(super) fn llms_txt(&self) -> String {
-        let rules: Vec<_> = RULES.iter().map(|rule| format!("- {rule}")).collect();
+        let facts: Vec<_> = self
+            .facts()
+            .iter()
+            .map(|f| format!("- {}: {}", f.label, f.text))
+            .collect();
+        let rules: Vec<_> = self.rules().iter().map(|r| format!("- {r}")).collect();
         format!(
-            "# {NAME}
-
-> {PURPOSE}
-
-## For agents
-
-- MCP server (Streamable HTTP): {mcp}
-- Sign-in: {sign_in}
-- Protected-resource metadata: {root} and {path}
-- Scopes: `{scope}` (read and write the boards you are a member of). It is the only scope.
-- Lifetimes: access tokens {access}; refresh {refresh}.
-- First call: `{FIRST_CALL_TOOL}`, which {FIRST_CALL_WHY}.
-
-## Rules
-
-{rules}
-
-## More
-
-- [Agent setup guide]({issuer}/auth/agent)
-- [Agent prompt]({issuer}/projects-agent-prompt.txt)
-",
-            mcp = self.mcp,
-            sign_in = self.sign_in(),
-            root = self.metadata_root(),
-            path = self.metadata_path(),
-            scope = self.scope,
-            access = self.access_lifetime(),
-            refresh = self.refresh_lifetime(),
-            rules = rules.join("\n"),
-            issuer = self.issuer,
+            "# {NAME}\n\n> {PURPOSE}\n\n## For agents\n\n{}\n\n## Rules\n\n{}\n\n## More\n\n- [Agent docs](<{}>)\n",
+            facts.join("\n"),
+            rules.join("\n"),
+            self.docs_url()
         )
     }
 
     pub(super) fn block(&self) -> String {
-        let code = |s: &str| format!("<code>{}</code>", escape(s));
-        let rule = |r: &str| {
+        let html = |t: &str| {
             let mut out = String::new();
-            for (i, part) in escape(r).split('`').enumerate() {
+            for (i, part) in escape(t).split('`').enumerate() {
                 if i % 2 == 1 {
                     out.push_str(&format!("<code>{part}</code>"));
                 } else {
@@ -150,38 +235,30 @@ impl ForAgents {
             }
             out
         };
-        let sign_in = if self.dcr {
-            "OAuth 2.1 with PKCE (S256) and Dynamic Client Registration."
-        } else {
-            "OAuth 2.1 with PKCE (S256); pinned client metadata documents only."
-        };
-        let rules: String = RULES
+        let facts: Vec<_> = self
+            .facts()
             .iter()
-            .map(|r| format!("<li>{}</li>", rule(r)))
+            .map(|f| format!("          <dt>{}</dt><dd>{}</dd>", f.label, html(&f.text)))
+            .collect();
+        let rules: String = self
+            .rules()
+            .iter()
+            .map(|r| format!("<li>{}</li>", html(r)))
             .collect();
         format!(
             r#"<section id="for-agents" class="welcome-section for-agents" aria-labelledby="for-agents-title">
         <h2 id="for-agents-title">For agents</h2>
         <p>{purpose}</p>
         <dl>
-          <dt>MCP server</dt><dd><code class="welcome-url">{mcp}</code></dd>
-          <dt>Sign-in</dt><dd>{sign_in} Metadata: {root} and {path}</dd>
-          <dt>Scopes</dt><dd><ul><li>{scope}: read and write the boards you are a member of</li></ul></dd>
-          <dt>Lifetimes</dt><dd>Access tokens {access}; refresh {refresh}.</dd>
-          <dt>First call</dt><dd>{first}: {why}.</dd>
+{facts}
         </dl>
+        <h3>Rules and errors</h3>
         <ul class="for-agents-rules">{rules}</ul>
-        <p>Machine-readable: <a href="{LLMS_PATH}">/llms.txt</a> · <a href="/auth/agent">Agent setup guide</a></p>
+        <p>Machine-readable: <a href="{LLMS_PATH}">/llms.txt</a> · <a href="{docs}">Agent docs</a></p>
       </section>"#,
             purpose = escape(PURPOSE),
-            mcp = escape(&self.mcp),
-            root = code(&self.metadata_root()),
-            path = code(&self.metadata_path()),
-            scope = code(self.scope),
-            access = escape(&self.access_lifetime()),
-            refresh = escape(&self.refresh_lifetime()),
-            first = code(FIRST_CALL_TOOL),
-            why = escape(FIRST_CALL_WHY),
+            facts = facts.join("\n"),
+            docs = escape(DOCS_PATH),
         )
     }
 
@@ -191,9 +268,9 @@ impl ForAgents {
         json!({
             "resource": self.mcp,
             "authorization_servers": [self.issuer],
-            "scopes_supported": [self.scope],
+            "scopes_supported": [projects::SCOPE],
             "bearer_methods_supported": ["header"],
-            "resource_documentation": format!("{}{LLMS_PATH}", self.issuer),
+            "resource_documentation": self.docs_url(),
         })
     }
 }
@@ -230,64 +307,138 @@ mod tests {
         ForAgents {
             mcp: "https://project.crate.social/mcp".into(),
             issuer: "https://project.crate.social".into(),
-            scope: projects::SCOPE,
             renewable: on,
             dcr: on,
         }
     }
 
     #[test]
-    fn llms_txt_states_the_enforced_values() {
+    fn llms_txt_has_the_kit_shape_and_enforced_values() {
         let text = fixture(true).llms_txt();
-        assert!(
-            text.contains("- MCP server (Streamable HTTP): https://project.crate.social/mcp\n")
+        let headings: Vec<_> = text
+            .lines()
+            .filter(|l| l.starts_with('#') || l.starts_with('>'))
+            .collect();
+        assert_eq!(
+            headings,
+            [
+                "# Projects",
+                &format!("> {PURPOSE}"),
+                "## For agents",
+                "## Rules",
+                "## More"
+            ]
         );
-        assert!(text.contains("`projects:board`"));
+        assert!(
+            text.contains("- MCP server: `https://project.crate.social/mcp` (Streamable HTTP)\n")
+        );
+        assert!(text.contains("- Scopes: `projects:board` ("));
         assert!(text.contains(&format!(
-            "access tokens {}, never",
+            "Access tokens last {}, never",
             duration(CONNECTOR_TOKEN_TTL.as_secs())
         )));
         assert!(text.contains(&format!(
-            "refresh {} without use",
+            "; {} without use",
             duration(projects_sessions::CONNECTOR_IDLE)
         )));
         assert!(text.contains(&format!(
-            "at most {} from the first sign-in",
+            "at most {} from sign-in",
             duration(projects_sessions::CONNECTOR_ABSOLUTE)
         )));
-        assert!(text.contains("https://project.crate.social/oauth/register"));
-        assert!(text.contains("https://project.crate.social/.well-known/oauth-protected-resource and https://project.crate.social/.well-known/oauth-protected-resource/mcp"));
-        assert!(text.contains("First call: `get_agent_guide`"));
-        for rule in RULES {
-            assert!(text.contains(rule));
-        }
+        assert!(text.contains("at `https://project.crate.social/oauth/register`. If a stored client ID is refused (`invalid_client`)"));
+        assert!(text.contains("- First call: `get_agent_guide`: it "));
+        assert!(text.contains("- 403 `forbidden`: "));
+        assert!(text.contains("- 409 `conflict`: "));
+        assert!(text.ends_with("- [Agent docs](<https://project.crate.social/auth/agent>)\n"));
+        assert!(text.contains(REREAD_RULE));
+        assert!(!text.contains(UNKNOWN_QUERY_RULE));
+        assert!(text.contains("\"Board changed or the current item state"));
     }
 
     #[test]
     fn without_the_connector_key_there_is_no_dcr_or_refresh() {
         let text = fixture(false).llms_txt();
         assert!(!text.contains("/oauth/register"));
-        assert!(text.contains("does not offer Dynamic Client Registration"));
-        assert!(text.contains(&format!("access tokens {};", duration(TOKEN_TTL.as_secs()))));
-        assert!(text.contains("refresh not offered"));
+        assert!(!text.contains("invalid_client"));
+        assert!(!text.contains("Dynamic Client Registration at"));
+        assert!(text.contains(&format!(
+            "Access tokens last {}. No refresh token is issued",
+            duration(TOKEN_TTL.as_secs())
+        )));
+    }
+
+    /// Mirrors the Kit's `assertConfigured` and `checkErrors` checks.
+    #[test]
+    fn config_passes_the_kit_validation() {
+        let text = |v: &str| !v.trim().is_empty();
+        for value in [NAME, PURPOSE, SCOPE_WHAT, FIRST_CALL_TOOL, FIRST_CALL_WHY] {
+            assert!(text(value));
+        }
+        assert!(
+            projects::SCOPE
+                .bytes()
+                .all(|b| b == 0x21 || (0x23..=0x5b).contains(&b) || (0x5d..=0x7e).contains(&b))
+        );
+        for c in [fixture(true), fixture(false)] {
+            for fact in c.facts() {
+                assert!(text(&fact.text) && !fact.text.contains("{{"));
+            }
+        }
+        for row in ERRORS {
+            assert!((400..=599).contains(&row.status));
+            assert!(text(row.meaning) && text(row.action));
+            if let Some(code) = row.code {
+                let mut bytes = code.bytes();
+                assert!(bytes.next().is_some_and(|b| b.is_ascii_lowercase()));
+                assert!(bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'));
+            }
+            let mentions = format!("{} {}", row.meaning, row.action)
+                .to_ascii_lowercase()
+                .contains("retry-after");
+            assert!(!mentions || row.retry_after, "{}", row.status);
+        }
+        for rule in EXTRA_RULES {
+            assert!(text(rule) && !rule.to_ascii_lowercase().contains("retry-after"));
+        }
+    }
+
+    #[test]
+    fn the_mcp_conflict_message_is_quoted_exactly() {
+        let message = crate::project_board::message(crate::project_board::store::Error::Conflict);
+        assert!(EXTRA_RULES[0].contains(&format!("\"{message}\"")));
     }
 
     #[test]
     fn block_matches_llms_txt_and_escapes() {
         let c = fixture(true);
         let block = c.block();
-        assert!(
-            block.contains(r#"<code class="welcome-url">https://project.crate.social/mcp</code>"#)
-        );
+        assert!(block.contains("<dt>MCP server</dt><dd><code>https://project.crate.social/mcp</code> (Streamable HTTP)</dd>"));
         assert!(block.contains("<code>projects:board</code>"));
-        assert!(block.contains(&escape(&c.refresh_lifetime())));
-        assert!(block.contains(r#"<a href="/llms.txt">"#));
-        assert!(block.contains("<code>get_agent_guide</code>"));
-        assert!(block.contains("<code>conflict</code>"));
         assert!(
-            block.contains("won&#39;t") || block.contains("won&#x27;t") || block.contains("won't")
+            block.contains("<h3>Rules and errors</h3>\n        <ul class=\"for-agents-rules\">")
+        );
+        assert!(block.contains("<ul class=\"for-agents-rules\""));
+        assert!(block.contains(r#"<a href="/llms.txt">"#));
+        assert!(block.contains("won&#39;t") || block.contains("won&#x27;t"));
+        assert_eq!(
+            block.matches("<li>").count(),
+            rule_lines().len() + ERRORS.len()
         );
         assert!(!block.contains("style=") && !block.contains("onclick"));
+    }
+
+    #[test]
+    fn instructions_tail_keeps_the_rules_and_errors() {
+        let tail = instructions_tail();
+        assert!(tail.starts_with("Purpose: "));
+        for line in c_rules() {
+            assert!(tail.contains(&line));
+        }
+        assert!(!tail.contains(FIRST_CALL_TOOL));
+    }
+
+    fn c_rules() -> Vec<String> {
+        fixture(true).rules()
     }
 
     #[test]

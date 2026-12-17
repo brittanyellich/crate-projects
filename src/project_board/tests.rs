@@ -1195,12 +1195,10 @@ async fn agent_guide_crafts_are_pinned_human_edited_and_served_by_role() {
     assert!(instructions.contains("## Your role: triage (agent-role-triage v2)\nTriage v2."));
     assert!(!instructions.contains("## Chat"));
     let no_board = mcp(1, None).instructions().await;
-    // The For agents rules close every instructions string, after the guide.
+    // The For agents purpose, rules and errors close every instructions string.
+    let tail = crate::hosted_signin::for_agents::instructions_tail();
     for text in [&instructions, &no_board] {
-        let rules = text.rfind("\n\n## Rules\n").unwrap();
-        for rule in crate::hosted_signin::for_agents::RULES {
-            assert!(text[rules..].contains(rule));
-        }
+        assert!(text.ends_with(&format!("\n\n{tail}")));
     }
     assert!(!no_board.contains("## Your role"));
     assert!(!no_board.contains("did:"));
