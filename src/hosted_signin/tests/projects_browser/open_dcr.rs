@@ -1123,3 +1123,81 @@ async fn the_rate_limit_keys_only_on_cf_connecting_ip() {
         assert_eq!(status, expected, "{n}");
     }
 }
+
+#[tokio::test]
+async fn for_agents_surfaces_agree_with_the_enforced_values() {
+    use super::super::for_agents::{LLMS_PATH, ROOT_METADATA_PATH};
+    let duration = |secs: u64| {
+        if secs % 86_400 == 0 {
+            format!("{} days", secs / 86_400)
+        } else {
+            format!("{} hour", secs / 3600)
+        }
+    };
+    let dcr = Dcr::new().await;
+    let get = |path: &'static str| dcr.send(axum::extract::Request::get(path), String::new());
+    let (status, headers, text) = get(LLMS_PATH).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CONTENT_TYPE], "text/plain; charset=utf-8");
+    assert_eq!(headers[header::CACHE_CONTROL], "public, max-age=3600");
+    assert!(text.contains(&format!("MCP server (Streamable HTTP): {RESOURCE}\n")));
+    assert!(text.contains(&format!("`{}`", projects::SCOPE)));
+    assert!(text.contains(&format!(
+        "access tokens {}, never",
+        duration(CONNECTOR_TOKEN_TTL.as_secs())
+    )));
+    assert!(text.contains(&format!(
+        "refresh {} without use",
+        duration(projects_sessions::CONNECTOR_IDLE)
+    )));
+    assert!(text.contains(&format!(
+        "at most {} from the first sign-in",
+        duration(projects_sessions::CONNECTOR_ABSOLUTE)
+    )));
+    assert!(text.contains(&format!("{HOST}/oauth/register")));
+    assert!(text.contains("First call: `get_agent_guide`"));
+
+    let (status, _, path_doc) = get(METADATA_PATH).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, headers, root_doc) = get(ROOT_METADATA_PATH).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CONTENT_TYPE], "application/json");
+    assert_eq!(root_doc, path_doc);
+    let doc: Value = serde_json::from_str(&root_doc).unwrap();
+    assert_eq!(doc["resource"], RESOURCE);
+    assert_eq!(doc["authorization_servers"], json!([HOST]));
+    assert_eq!(doc["scopes_supported"], json!([projects::SCOPE]));
+    assert_eq!(doc["bearer_methods_supported"], json!(["header"]));
+    assert_eq!(doc["resource_documentation"], format!("{HOST}{LLMS_PATH}"));
+
+    let (_, headers, _) = dcr
+        .send(axum::extract::Request::post("/mcp"), String::new())
+        .await;
+    // The 401 keeps pointing clients at the path form they already follow.
+    assert!(
+        headers[header::WWW_AUTHENTICATE]
+            .to_str()
+            .unwrap()
+            .contains(&format!("resource_metadata=\"{HOST}{METADATA_PATH}\""))
+    );
+
+    let (status, _, landing) = get("/").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(landing.contains("<section id=\"for-agents\""));
+    assert!(landing.contains(&format!(
+        "<code class=\"welcome-url\">{RESOURCE}</code></dd>"
+    )));
+    assert!(landing.contains("<a href=\"/llms.txt\">"));
+    assert!(!landing.contains("<!-- for-agents -->"));
+}
+
+#[tokio::test]
+async fn without_the_connector_key_llms_txt_offers_no_registration() {
+    let dcr = Dcr::with_key(false).await;
+    let (status, _, text) = dcr
+        .send(axum::extract::Request::get("/llms.txt"), String::new())
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!text.contains("/oauth/register"));
+    assert!(text.contains("refresh not offered"));
+}

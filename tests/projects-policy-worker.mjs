@@ -748,3 +748,21 @@ test('saved observability is off, with redaction kept', async () => {
   assert.equal(source.match(/console\.(log|info|warn|error|debug)\(/g).length, 3);
   assert(!/console\.(info|warn|error|debug)\(/.test(source));
 });
+
+test('the Worker forwards the For agents discovery documents', async () => {
+  const requests = [];
+  const env = { PROJECTS: { getByName: () => ({
+    fetch: async request => {
+      requests.push([request.method, new URL(request.url).pathname]);
+      return new Response('ok');
+    },
+  }) } };
+  const paths = ['/llms.txt', '/.well-known/oauth-protected-resource', '/.well-known/oauth-protected-resource/mcp'];
+  for (const path of paths) {
+    assert.equal((await worker.fetch(new Request(`https://${name}${path}`), env)).status, 200, path);
+  }
+  assert.deepEqual(requests, paths.map(path => ['GET', path]));
+  for (const path of ['/llms.txt/x', '/.well-known/oauth-protected-resource/other', '/LLMS.txt']) {
+    assert.equal((await worker.fetch(new Request(`https://${name}${path}`), env)).status, 404, path);
+  }
+});

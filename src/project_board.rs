@@ -144,7 +144,7 @@ pub(crate) async fn projects_icon() -> impl IntoResponse {
 }
 
 pub(crate) fn board_page(oauth: bool) -> impl IntoResponse {
-    board_page_for(oauth, false)
+    board_page_for(oauth, false, None)
 }
 
 /// Starter text for the agent guide and the default roles: craft name,
@@ -195,7 +195,12 @@ fn with_guide_templates(page: &str) -> String {
 
 /// With `signed_in`, the page opens on a loading state rather than the
 /// signed-out landing page, so a returning member never sees it flash.
-pub(crate) fn board_page_for(oauth: bool, signed_in: bool) -> impl IntoResponse {
+/// `agents` is the rendered For agents block for the signed-out landing.
+pub(crate) fn board_page_for(
+    oauth: bool,
+    signed_in: bool,
+    agents: Option<&str>,
+) -> impl IntoResponse {
     let template = include_str!("../web/project-board.html");
     let content = if oauth {
         std::borrow::Cow::Owned(
@@ -229,7 +234,13 @@ pub(crate) fn board_page_for(oauth: bool, signed_in: bool) -> impl IntoResponse 
     } else {
         std::borrow::Cow::Borrowed(template)
     };
-    let content = with_guide_templates(&content);
+    let content = with_guide_templates(&content).replacen(
+        "      <!-- for-agents -->\n",
+        &agents
+            .map(|block| format!("      {block}\n"))
+            .unwrap_or_default(),
+        1,
+    );
     (
         [
             (header::CACHE_CONTROL, "no-store"),
@@ -712,6 +723,11 @@ fn guide_instructions(guide: Option<&Value>, role: Option<&str>) -> String {
             Some(room) => text.push_str(&format!(", passing room {room}.")),
             None => text.push('.'),
         }
+    }
+    text.push_str("\n\n## Rules");
+    for rule in crate::hosted_signin::for_agents::RULES {
+        text.push_str("\n- ");
+        text.push_str(rule);
     }
     text
 }
