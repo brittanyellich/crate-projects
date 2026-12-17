@@ -377,6 +377,19 @@ struct RecoveryTransport<T> {
     did: Did,
     browser: Option<super::projects_sessions::Slot>,
     revoked: Option<Arc<AtomicBool>>,
+    /// Set when the upstream proved unreachable or failing (a transport
+    /// error, a 5xx, or a refresh refused only for a DPoP nonce), and cleared
+    /// by a successful refresh, so callers can tell an outage from a lost
+    /// grant.
+    outage: Option<Arc<AtomicBool>>,
+}
+
+impl<T> RecoveryTransport<T> {
+    fn mark_outage(&self, down: bool) {
+        if let Some(outage) = &self.outage {
+            outage.store(down, Ordering::Release);
+        }
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -404,7 +417,24 @@ impl<T: HttpClient + Sync> HttpClient for RecoveryTransport<T> {
                 == Some("application/x-www-form-urlencoded")
             && url::form_urlencoded::parse(request.body())
                 .any(|(key, value)| key == "grant_type" && value == "refresh_token");
-        let response = self.inner.send_http(request).await?;
+        let response = match self.inner.send_http(request).await {
+            Ok(response) => response,
+            Err(error) => {
+                self.mark_outage(true);
+                return Err(error);
+            }
+        };
+        if response.status().is_server_error() {
+            self.mark_outage(true);
+        }
+        if refresh
+            && response.status().as_u16() == 400
+            && serde_json::from_slice::<Value>(response.body())
+                .ok()
+                .is_some_and(|body| body["error"] == "use_dpop_nonce")
+        {
+            self.mark_outage(true);
+        }
         if refresh
             && !response.status().is_success()
             && serde_json::from_slice::<Value>(response.body())
@@ -419,6 +449,7 @@ impl<T: HttpClient + Sync> HttpClient for RecoveryTransport<T> {
             }
         }
         if refresh && response.status().is_success() {
+            self.mark_outage(false);
             let subject: RefreshSubject = serde_json::from_slice(response.body())
                 .map_err(|_| std::io::Error::other("invalid recovery refresh response subject"))?;
             if subject
@@ -486,6 +517,7 @@ impl<T: HttpClient + Clone + Send + Sync + 'static> PdsLogin<T> {
             did: self.did.clone(),
             browser: None,
             revoked,
+            outage: None,
         };
         let http = Arc::new(transport.clone());
         let resolver = CommonDidResolver::new(CommonDidResolverConfig {
@@ -687,10 +719,20 @@ impl<T: HttpClient + Clone + Send + Sync + 'static> PdsLogin<T> {
         Err(())
     }
 
-    async fn resolved_member_origin(&self, did: &Did) -> Result<Url, ()> {
+    async fn resolved_member_origin(
+        &self,
+        did: &Did,
+        outage: Option<Arc<AtomicBool>>,
+    ) -> Result<Url, ()> {
         let resolver = CommonDidResolver::new(CommonDidResolverConfig {
             plc_directory_url: self.plc.to_string(),
-            http_client: Arc::new(self.transport.clone()),
+            http_client: Arc::new(RecoveryTransport {
+                inner: self.transport.clone(),
+                did: did.clone(),
+                browser: None,
+                revoked: None,
+                outage,
+            }),
         });
         let doc = resolver.resolve(did).await.map_err(|_| ())?;
         if doc.id != did.as_str() {
@@ -704,8 +746,27 @@ impl<T: HttpClient + Clone + Send + Sync + 'static> PdsLogin<T> {
         slot: super::projects_sessions::Slot,
         did: Did,
     ) -> Result<impl XrpcClient + Sync + use<T>, ()> {
+        self.restore_projects_watched(slot, did, Default::default(), Default::default())
+            .await
+    }
+
+    /// [`Self::restore_projects`], setting `outage` whenever the upstream
+    /// (PLC, PDS or its authorization server) fails transiently, during the
+    /// restore or any later call on the session, and `revoked` when an
+    /// upstream refresh is refused with `invalid_grant` (which also removes
+    /// the saved session).
+    pub(super) async fn restore_projects_watched(
+        self,
+        slot: super::projects_sessions::Slot,
+        did: Did,
+        outage: Arc<AtomicBool>,
+        revoked: Arc<AtomicBool>,
+    ) -> Result<impl XrpcClient + Sync + use<T>, ()> {
         let expected = if self.open_members {
-            Some(self.resolved_member_origin(&did).await?)
+            Some(
+                self.resolved_member_origin(&did, Some(outage.clone()))
+                    .await?,
+            )
         } else {
             None
         };
@@ -713,7 +774,8 @@ impl<T: HttpClient + Clone + Send + Sync + 'static> PdsLogin<T> {
             inner: self.transport,
             did: did.clone(),
             browser: Some(slot.clone()),
-            revoked: None,
+            revoked: Some(revoked),
+            outage: Some(outage),
         };
         let http = Arc::new(transport.clone());
         let client = OAuthClient::new(OAuthClientConfig {
