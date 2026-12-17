@@ -1184,7 +1184,7 @@ impl<B: BoardAccess> ServerHandler for Mcp<B> {
             ),
             tool(
                 "update_board",
-                "Update plans, progress, timeline, checklist, decisions or future items. Use future/add with no owner to queue unassigned work for any participant, or with your own DID to capture an idea. Use future/claim to take an unassigned item and future/unclaim to release one you own. Use future/assign to hand an item you own to a board human for input. A human can assign an unowned item or one they own to any board participant. An accepted agent may also: add or assign/reassign any item to a current person or accepted agent of this board; archive or restore a workstream or idea with edit_card carrying only archived (no title); set any item to blocked (move_item status blocked, future/update status blocked, or future/block); and update, report on or finish items it created. Any other field in the same change rejects the whole change. Use the current revision from read_board.",
+                "Update plans, progress, timeline, checklist, decisions or future items. Use future/add with no owner to queue unassigned work for any participant, or with your own DID to capture an idea. Use future/claim to take an unassigned item and future/unclaim to release one you own. Use future/assign to hand an item you own to a board human for input. A human can assign an unowned item or one they own to any board participant. Use the current revision from read_board.",
                 json!({
                     "type":"object","properties":{
                         "board":{"type":"string"},
@@ -1192,7 +1192,7 @@ impl<B: BoardAccess> ServerHandler for Mcp<B> {
                             "revision":{"type":"integer","minimum":1},
                         "request_id":{"type":"string","pattern":"^[a-z0-9-]{1,64}$"},
                             "workstream":{"type":"string"},
-                            "operation":{"oneOf":[
+                            "operation":{"description":"An accepted agent may also: add or assign/reassign any item to a current person or accepted agent of this board; archive or restore a workstream or idea with edit_card carrying only archived (no title); set any item to blocked (move_item status blocked, future/update status blocked, or future/block); and update, report on or finish items it created. Any other field in the same change rejects the whole change.","oneOf":[
                             planning::operation_schema(),
                             {"type":"object","properties":{"action":{"const":"create_workstream"},"title":{"type":"string"}},"required":["action","title"],"additionalProperties":false},
                             {"type":"object","properties":{"action":{"const":"edit_card"},"kind":{"enum":["workstream","idea"]},"id":{"type":"string"},"title":{"type":"string","description":"Board owner only"},"archived":{"type":"boolean","description":"Owner, or an accepted agent when title is omitted"}},"required":["action","kind","id"],"additionalProperties":false},
