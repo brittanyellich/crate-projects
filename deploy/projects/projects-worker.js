@@ -21,6 +21,14 @@ const paths = new Set([
 const policyStoreOrigin = "http://projects-policy-store.internal";
 const policyStoreKey = "projects-owner-policy-v1";
 const maxPolicyGrantBytes = 64 * 1024;
+// One-use service-auth token ids: only sha256(iss|jti) and its expiry are kept.
+const jtiPrefix = "projects-jti-v1:";
+const jtiExpiryPrefix = "projects-jti-expiry-v1:";
+const jtiCountKey = "projects-jti-count-v1";
+const jtiCapacity = 10_000;
+const jtiCleanupBatch = 50;
+const jtiMaxLifetime = 600;
+const expiryKey = (exp, hash) => `${jtiExpiryPrefix}${String(exp).padStart(12, "0")}:${hash}`;
 
 export class ProjectsPolicyStore extends WorkerEntrypoint {
   async fetch(request) {
@@ -29,6 +37,10 @@ export class ProjectsPolicyStore extends WorkerEntrypoint {
     const connectorSlot = /^\/connector-session\/([A-Za-z0-9_-]{43})$/.exec(url.pathname);
     const browserSlot = /^\/browser-session\/([A-Za-z0-9_-]{43})$/.exec(url.pathname);
     const indexSlot = /^\/space-index\/([A-Za-z0-9_-]{43})$/.exec(url.pathname);
+    const jtiSlot = /^\/jti\/([A-Za-z0-9_-]{43})$/.exec(url.pathname);
+    if (jtiSlot && url.origin === policyStoreOrigin && !url.search) {
+      return await this.claimJti(request, jtiSlot[1]);
+    }
     if (url.origin !== policyStoreOrigin || url.search ||
         (url.pathname !== "/grant" && !workspaceSlot && !browserSlot && !connectorSlot && !indexSlot) ||
         (connectorSlot && !this.env.PROJECTS_MCP_KEY_B64) ||
@@ -85,6 +97,22 @@ export class ProjectsPolicyStore extends WorkerEntrypoint {
         return new Response(null, { status: 405, headers });
     }
   }
+
+  async claimJti(request, hash) {
+    const headers = { "Cache-Control": "no-store" };
+    if (request.method !== "POST") return new Response(null, { status: 405, headers });
+    const now = Math.floor(Date.now() / 1000);
+    const text = request.headers.get("x-jti-exp") ?? "";
+    const exp = /^[0-9]{1,12}$/.test(text) ? Number(text) : NaN;
+    if (!(exp > now && exp <= now + jtiMaxLifetime)) return new Response(null, { status: 400, headers });
+    try {
+      const result = await this.env.PROJECTS.getByName("project.crate.social").claimJti(hash, exp, now);
+      const status = { created: 201, replay: 409 }[result] ?? 503;
+      return new Response(null, { status, headers });
+    } catch {
+      return new Response(null, { status: 503, headers });
+    }
+  }
 }
 
 export class ProjectsContainer extends DurableObject {
@@ -109,6 +137,42 @@ export class ProjectsContainer extends DurableObject {
     });
   }
 
+  // Insert-if-absent with expiry. Each call first removes at most
+  // jtiCleanupBatch expired ids; when every slot is live it refuses ("full").
+  async claimJti(hash, exp, now) {
+    return await this.ctx.storage.transaction(async transaction => {
+      let count = (await transaction.get(jtiCountKey)) ?? 0;
+      const expired = await transaction.list({
+        prefix: jtiExpiryPrefix, end: expiryKey(now + 1, ""), limit: jtiCleanupBatch,
+      });
+      for (const key of expired.keys()) {
+        const old = key.slice(key.lastIndexOf(":") + 1);
+        await transaction.delete(key);
+        if (expiryKey(await transaction.get(jtiPrefix + old), old) === key) {
+          await transaction.delete(jtiPrefix + old);
+          count = Math.max(0, count - 1);
+        }
+      }
+      const existing = await transaction.get(jtiPrefix + hash);
+      if (existing !== undefined && existing > now) {
+        await transaction.put(jtiCountKey, count);
+        return "replay";
+      }
+      if (existing !== undefined) {
+        await transaction.delete(expiryKey(existing, hash));
+      } else if (count >= jtiCapacity) {
+        await transaction.put(jtiCountKey, count);
+        return "full";
+      } else {
+        count += 1;
+      }
+      await transaction.put(jtiPrefix + hash, exp);
+      await transaction.put(expiryKey(exp, hash), 1);
+      await transaction.put(jtiCountKey, count);
+      return "created";
+    });
+  }
+
   async ready() {
     const container = this.ctx.container;
     const image = container.images.base;
@@ -127,17 +191,17 @@ export class ProjectsContainer extends DurableObject {
     // running one, so a restarted Durable Object that finds its container still
     // running installs it once per instance; a new container needs it again.
     // https://developers.cloudflare.com/containers/api/durable-object-container/#interceptoutboundhttp
-    if (this.env.PROJECTS_POLICY_KEY_B64 || this.env.PROJECTS_MCP_KEY_B64 || this.env.PROJECTS_BROWSER_KEY_B64) {
-      if (!container.running) this.interceptionReady = undefined;
-      this.interceptionReady ??= container.interceptOutboundHttp(
-        new URL(policyStoreOrigin).hostname,
-        this.ctx.exports.ProjectsPolicyStore,
-      ).catch(error => {
-        this.interceptionReady = undefined;
-        throw error;
-      });
-      await this.interceptionReady;
-    }
+    // Always installed: the one-use token store needs no key, and the other
+    // slots still refuse when their key isn't configured.
+    if (!container.running) this.interceptionReady = undefined;
+    this.interceptionReady ??= container.interceptOutboundHttp(
+      new URL(policyStoreOrigin).hostname,
+      this.ctx.exports.ProjectsPolicyStore,
+    ).catch(error => {
+      this.interceptionReady = undefined;
+      throw error;
+    });
+    await this.interceptionReady;
     if (!container.running) {
       const keys = [
         "PROJECTS_SIGNING_JWK", "PROJECTS_AUTHORITY_DID",
@@ -223,10 +287,11 @@ const diagRoutes = new Map([
   ["/boards", "boards"], ["/mcp", "mcp"], ["/oauth/atproto/callback", "callback"],
   ["/oauth/token", "token"], ["/oauth/authorize", "authorize"], ["/oauth/consent", "consent"],
   ["/members", "members"], ["/spaces/mine", "spaces_mine"],
+  ["/.well-known/did.json", "did_document"],
 ]);
 
-function stripDiagnostic(response, pathname) {
-  const route = diagRoutes.get(pathname) ?? "other";
+function stripDiagnostic(response, pathname, label) {
+  const route = label ?? diagRoutes.get(pathname) ?? "other";
   const value = response.headers.get(diagHeader);
   if (value === null) return response;
   const match = value.length <= 160 ? diagPattern.exec(value) : null;
@@ -251,10 +316,19 @@ export default {
       /^\/oauth\/atproto\/projects-owned-(?:members|policy|agent)\/did:plc:[a-z2-7]{24}\/workspace-[a-z0-9-]{1,38}$/.test(url.pathname);
     const ownedSpaceConsent = request.method === "POST" &&
       /^\/auth\/(?:members\/workspace-[a-z0-9-]{1,38}|policy\/workspace-[a-z0-9-]{1,38}(?:\/remove)?)$/.test(url.pathname);
-    if (url.origin !== (env.PROJECTS_ORIGIN ?? productionOrigin) || (!paths.has(url.pathname) && !ownedSpaceMetadata && !ownedSpaceConsent && !/^\/boards\/[a-z0-9-]{1,48}(?:\/invitations)?$/.test(url.pathname))) {
+    // Shared Atmosphere MCP action API, its service DID document, and the
+    // owner's one-time agent guide consent.
+    const actionApi = request.method === "POST" && /^\/api\/actions\/[a-z_]{1,40}$/.test(url.pathname);
+    const didDocument = request.method === "GET" && url.pathname === "/.well-known/did.json";
+    const guideConsent = request.method === "POST" && /^\/auth\/guide\/[a-z0-9-]{1,48}\/(?:enable|disable)$/.test(url.pathname);
+    const guideMetadata = request.method === "GET" &&
+      /^\/oauth\/atproto\/projects-guide\/did:plc:[a-z2-7]{24}\/[a-z0-9-]{1,48}$/.test(url.pathname);
+    const actionRoute = actionApi || didDocument || guideConsent || guideMetadata;
+    if (url.origin !== (env.PROJECTS_ORIGIN ?? productionOrigin) || (!paths.has(url.pathname) && !ownedSpaceMetadata && !ownedSpaceConsent && !actionRoute && !/^\/boards\/[a-z0-9-]{1,48}(?:\/invitations)?$/.test(url.pathname))) {
       return new Response("Not found", { status: 404, headers: { "Cache-Control": "no-store" } });
     }
-    const response = stripDiagnostic(await env.PROJECTS.getByName("project.crate.social").fetch(request), url.pathname);
+    const response = stripDiagnostic(await env.PROJECTS.getByName("project.crate.social").fetch(request), url.pathname,
+      actionApi ? "action_api" : guideConsent ? "guide_consent" : guideMetadata ? "guide_metadata" : undefined);
     // Older app images set no-referrer on native sign-in forms. This
     // compatibility header preserves same-site POST Origin validation.
     if (request.method === "GET" && browserFormPaths.has(url.pathname) && response.ok

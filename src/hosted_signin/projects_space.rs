@@ -22,6 +22,7 @@ use crate::project_board::store::{
 
 pub(super) const SPACE_TYPE: &str = "social.crate.projects.boardSpace";
 pub(super) const COLLECTION: &str = "social.crate.projects.event";
+pub(super) const GUIDE_POINTER_COLLECTION: &str = "at.agentapps.space.guide";
 const INVITATION_REQUEST_PREFIX: &str = "invite-";
 pub(super) type Call = Arc<
     dyn Fn(
@@ -44,6 +45,12 @@ pub(super) struct ProjectsSpace {
     pub(super) plc: Option<Url>,
     #[cfg(test)]
     pub(super) fixture_records: std::sync::Mutex<Option<Vec<crate_projects::shared::SharedRecord>>>,
+    #[cfg(test)]
+    pub(super) fixture_exchanges: std::sync::Mutex<Option<std::collections::HashSet<String>>>,
+    /// Forces the fake authority's next answers: `Ok(status)` or `Err(())`
+    /// for a connection error.
+    #[cfg(test)]
+    pub(super) fixture_authority: std::sync::Mutex<Option<Result<u16, ()>>>,
     owner_policy: tokio::sync::Mutex<Option<(Instant, PolicyCheck)>>,
     pub(super) durable_policy: std::sync::OnceLock<PolicyCheck>,
     saved_policy: Arc<std::sync::OnceLock<SavedPolicy>>,
@@ -82,6 +89,47 @@ pub(super) struct ProjectGrant {
     pub(super) browser_seed: Option<atrium_oauth::store::session::Session>,
     /// The PDS the actor's DID document named at sign-in.
     pub(super) actor_pds: Option<url::Url>,
+    /// Set for action API write proposals: events are collected here instead
+    /// of being written, so nothing is persisted.
+    pub(super) proposal: Option<Arc<std::sync::Mutex<Vec<ProposedRecord>>>>,
+    /// Set for action API calls: the caller's own delegation token, the only
+    /// read credential the call has. It is exchanged once and then dropped.
+    delegated: Option<Arc<DelegatedRead>>,
+}
+
+/// The read seam for an action API call. The token is taken on first use and
+/// the verified rows are reused for the rest of the call, because the
+/// authority spends a delegation's `jti` on exchange.
+pub(super) struct DelegatedRead {
+    token: std::sync::Mutex<Option<String>>,
+    rows: tokio::sync::Mutex<Option<Vec<crate_projects::shared::SharedRecord>>>,
+}
+
+/// Why an action API call can't get a grant.
+#[derive(Debug)]
+pub(super) enum ActionDenied {
+    /// The Space authority's guide pointer is absent: agents are off.
+    AgentsDisabled,
+    /// The pointer couldn't be checked, so the call fails closed.
+    CheckUnavailable,
+    /// The Space authority explicitly refused the caller's delegation.
+    DelegationRejected,
+    Board(BoardError),
+}
+
+/// An event the action API proposes for the agent to write itself.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct ProposedRecord {
+    pub(super) repo: String,
+    pub(super) collection: &'static str,
+    pub(super) rkey: String,
+    pub(super) value: Value,
+}
+
+/// The stored value of a board event. Every event Projects writes or
+/// proposes goes through here, so a field such as a receipt is added once.
+fn event_value(board: &str, change: Change, at: String) -> Value {
+    json!({"$type": COLLECTION, "event": Event { board: board.into(), change, at }})
 }
 
 impl ProjectsSpace {
@@ -158,6 +206,10 @@ impl ProjectsSpace {
             pds: pds.into(),
             #[cfg(test)]
             fixture_records: Default::default(),
+            #[cfg(test)]
+            fixture_exchanges: Default::default(),
+            #[cfg(test)]
+            fixture_authority: Default::default(),
             owner_policy: Default::default(),
             durable_policy: Default::default(),
             saved_policy,
@@ -333,6 +385,29 @@ impl ProjectsSpace {
         })
     }
 
+    /// The runtime for a Space the action API was asked about: this
+    /// configured Space, or one of its owner's owned Spaces on the same PDS.
+    pub(super) fn action_space(self: &Arc<Self>, uri: &SpaceUri) -> Option<Arc<Self>> {
+        if *uri == self.space {
+            return Some(self.clone());
+        }
+        let (authority, key) = (uri.space_did.as_str(), uri.space_key.as_str());
+        if Self::owned_uri(authority, key).ok()? != *uri {
+            return None;
+        }
+        #[cfg(test)]
+        if let Some(space) = TEST_SPACES
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|space| space.space == *uri)
+        {
+            return Some(space.clone());
+        }
+        self.sibling(authority, key, &self.pds, authority.into())
+            .ok()
+    }
+
     // Owned Space grants are reconstructed for each request. Serialize their
     // revision checks and writes by Space URI, even across separate grants.
     fn transaction(&self) -> &'static tokio::sync::Mutex<()> {
@@ -483,7 +558,94 @@ impl ProjectsSpace {
             browser_seed: None,
             manage_members: false,
             owned_spaces: false,
+            proposal: None,
+            delegated: None,
         }
+    }
+
+    /// A grant for an action API request from `actor`, whose identity a
+    /// service-auth token proved. It reads only through `delegation`, the
+    /// caller's own verified delegation token, exchanged on the same verified
+    /// sync path `/mcp` uses; no owner grant is involved. Writes are collected
+    /// as proposals. Agents must be enabled (the authority's guide pointer
+    /// present in the verified rows), and the role comes from membership.
+    pub(super) async fn action_grant(
+        self: &Arc<Self>,
+        actor: String,
+        delegation: String,
+    ) -> Result<(ProjectGrant, Arc<std::sync::Mutex<Vec<ProposedRecord>>>), ActionDenied> {
+        // No PDS calls: reads come only from the delegated rows.
+        let call: Call = Arc::new(|_, _, _| Box::pin(async { Err(BoardError::Forbidden) }));
+        let owner = actor == self.space.space_did.as_str();
+        let mut grant = self.grant(actor, Role::Agent, false, call);
+        grant.delegated = Some(Arc::new(DelegatedRead {
+            token: std::sync::Mutex::new(Some(delegation)),
+            rows: Default::default(),
+        }));
+        let rows = grant.checked_records().await.map_err(|error| match error {
+            // `space_error` maps only an explicit authority refusal here.
+            BoardError::Forbidden => ActionDenied::DelegationRejected,
+            _ => ActionDenied::CheckUnavailable,
+        })?;
+        if !self.guide_pointer_present(&rows) {
+            return Err(ActionDenied::AgentsDisabled);
+        }
+        // Membership records decide the role, so a removed member is refused
+        // even if an older roster still lists them.
+        grant.role = if owner {
+            Role::Human
+        } else {
+            self.effective(&rows)
+                .get(&grant.actor)
+                .map(|member| board_role(member.role))
+                .ok_or(ActionDenied::Board(BoardError::Forbidden))?
+        };
+        let proposal = Arc::new(std::sync::Mutex::new(Vec::new()));
+        grant.proposal = Some(proposal.clone());
+        Ok((grant, proposal))
+    }
+
+    /// Whether verified rows hold the Space authority's own guide pointer. A
+    /// pointer in any other member's repo doesn't count.
+    pub(super) fn guide_pointer_present(
+        &self,
+        rows: &[crate_projects::shared::SharedRecord],
+    ) -> bool {
+        rows.iter().any(|row| {
+            row.repo == self.space.space_did.as_str()
+                && row.collection == GUIDE_POINTER_COLLECTION
+                && row.rkey == "self"
+                && row.verified_cid.is_some()
+                && row.value["$type"] == GUIDE_POINTER_COLLECTION
+        })
+    }
+
+    /// The one-time consent scope for turning agents on or off: create and
+    /// delete of the guide pointer only, pinned to this exact Space.
+    pub(super) fn guide_scope_for(space: &SpaceUri) -> String {
+        format!(
+            "space:{SPACE_TYPE}?authority={}&skey={}&action=create&action=delete&collection={GUIDE_POINTER_COLLECTION}",
+            space.space_did, space.space_key
+        )
+    }
+
+    /// The owner's grant for a one-time guide consent session. It writes only
+    /// the guide pointer and is dropped once the callback finishes.
+    pub(super) fn guide_grant(
+        self: &Arc<Self>,
+        actor: String,
+        pds: impl XrpcClient + Sync + 'static,
+    ) -> Result<ProjectGrant, ()> {
+        if actor != self.space.space_did.as_str() {
+            return Err(());
+        }
+        let session = Arc::new(pds);
+        let call: Call = Arc::new(move |nsid, method, value| {
+            let session = session.clone();
+            Box::pin(async move { xrpc(session.as_ref(), nsid, method, value).await })
+                as Pin<Box<dyn Future<Output = Result<Value, BoardError>> + Send>>
+        });
+        Ok(self.grant(actor, Role::Human, false, call))
     }
 
     fn members(
@@ -1120,6 +1282,35 @@ impl ProjectGrant {
     async fn checked_records(
         &self,
     ) -> Result<Vec<crate_projects::shared::SharedRecord>, BoardError> {
+        if let Some(delegated) = &self.delegated {
+            let mut rows = delegated.rows.lock().await;
+            if let Some(rows) = rows.as_ref() {
+                return Ok(rows.clone());
+            }
+            let token = delegated
+                .token
+                .lock()
+                .map_err(|_| BoardError::Forbidden)?
+                .take()
+                .ok_or(BoardError::Forbidden)?;
+            #[cfg(test)]
+            if let Some(seen) = self.space.fixture_exchanges.lock().unwrap().as_mut() {
+                // A fake authority, read through the real status mapping: a
+                // spent delegation gets its 400 InvalidToken refusal.
+                let answer = match *self.space.fixture_authority.lock().unwrap() {
+                    Some(Ok(status)) => crate_projects::shared_sync::authority_response(status),
+                    Some(Err(())) => Err("Space authorization request failed".into()),
+                    None if !seen.insert(token.clone()) => {
+                        crate_projects::shared_sync::authority_response(400)
+                    }
+                    None => Ok(()),
+                };
+                answer.map_err(space_error)?;
+            }
+            let fresh = self.records(&token).await?;
+            *rows = Some(fresh.clone());
+            return Ok(fresh);
+        }
         let owner = self
             .space
             .owner_policy
@@ -1565,9 +1756,8 @@ impl ProjectGrant {
                 self.add_space_member(did).await?;
             }
             let key = format!("{board}-{}", change.revision);
-            let record =
-                json!({"$type":COLLECTION,"event":Event { board: board.into(), change, at }});
-            self.create_event(&uri, &key, record).await?;
+            self.create_event(&uri, &key, event_value(board, change, at))
+                .await?;
         }
         if !board.is_empty() {
             view["can_edit_agent_guide"] = json!(can_edit_agent_guide);
@@ -1878,6 +2068,9 @@ impl ProjectGrant {
         collection: &str,
         key: &str,
     ) -> Result<(), BoardError> {
+        if self.proposal.is_some() {
+            return Err(BoardError::Forbidden);
+        }
         #[cfg(test)]
         if let Some(rows) = self.space.fixture_records.lock().unwrap().as_mut() {
             rows.retain(|row| {
@@ -1894,6 +2087,78 @@ impl ProjectGrant {
         Ok(())
     }
 
+    /// The Space this owner grant writes the agent guide pointer into: the
+    /// connection's own Space, or an owned Space picked by its key.
+    fn pointer_space(&self, board: &str) -> Result<Self, BoardError> {
+        if self.setup || !self.is_owner() || Self::parse_shared(board).is_some() {
+            return Err(BoardError::Forbidden);
+        }
+        if board.starts_with(Self::OWNED_PREFIX) && self.managed_workspace_key() != Some(board) {
+            return self.owned_space(board);
+        }
+        Ok(self.clone())
+    }
+
+    /// The Space a board's guide pointer lives in, for the owner only.
+    pub(super) fn guide_space(&self, board: &str) -> Result<Arc<ProjectsSpace>, BoardError> {
+        self.pointer_space(board).map(|grant| grant.space)
+    }
+
+    /// Writes (`Some`) or deletes (`None`) `at.agentapps.space.guide/self`
+    /// in this grant's own Space, replacing an earlier pointer.
+    pub(super) async fn set_guide(&self, pointer: Option<Value>) -> Result<(), BoardError> {
+        if self.setup || !self.is_owner() || self.proposal.is_some() {
+            return Err(BoardError::Forbidden);
+        }
+        let uri = self.space.space.to_string();
+        let Some(pointer) = pointer else {
+            return match self
+                .delete_record(&uri, GUIDE_POINTER_COLLECTION, "self")
+                .await
+            {
+                Err(BoardError::Missing) => Ok(()),
+                result => result,
+            };
+        };
+        match self
+            .create_record(&uri, GUIDE_POINTER_COLLECTION, "self", pointer.clone())
+            .await
+        {
+            Err(BoardError::Conflict) => {
+                self.delete_record(&uri, GUIDE_POINTER_COLLECTION, "self")
+                    .await?;
+                self.create_record(&uri, GUIDE_POINTER_COLLECTION, "self", pointer)
+                    .await
+            }
+            result => result,
+        }
+    }
+
+    /// Whether the owner's guide pointer exists in the board's Space.
+    pub(super) async fn agents_enabled(&self, board: &str) -> Result<bool, BoardError> {
+        let grant = self.pointer_space(board)?;
+        #[cfg(test)]
+        if let Some(rows) = grant.space.fixture_records.lock().unwrap().as_ref() {
+            return Ok(rows.iter().any(|row| {
+                row.repo == grant.actor
+                    && row.collection == GUIDE_POINTER_COLLECTION
+                    && row.rkey == "self"
+            }));
+        }
+        match (grant.call)(
+            "com.atproto.space.getRecord",
+            Method::GET,
+            json!({"space": grant.space.space.to_string(), "repo": grant.actor,
+                "collection": GUIDE_POINTER_COLLECTION, "rkey": "self"}),
+        )
+        .await
+        {
+            Ok(record) => Ok(record["value"]["$type"] == GUIDE_POINTER_COLLECTION),
+            Err(BoardError::Missing) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     async fn create_event(&self, uri: &str, key: &str, record: Value) -> Result<(), BoardError> {
         self.create_record(uri, COLLECTION, key, record).await
     }
@@ -1905,6 +2170,22 @@ impl ProjectGrant {
         key: &str,
         record: Value,
     ) -> Result<(), BoardError> {
+        if let Some(proposal) = &self.proposal {
+            if collection != COLLECTION {
+                return Err(BoardError::Forbidden);
+            }
+            let mut proposal = proposal.lock().map_err(crate::storage_error!())?;
+            if !proposal.is_empty() {
+                return Err(BoardError::Forbidden);
+            }
+            proposal.push(ProposedRecord {
+                repo: self.actor.clone(),
+                collection: COLLECTION,
+                rkey: key.into(),
+                value: record,
+            });
+            return Ok(());
+        }
         #[cfg(test)]
         if let Some(rows) = self.space.fixture_records.lock().unwrap().as_mut() {
             if rows.iter().any(|row| {
@@ -1919,7 +2200,11 @@ impl ProjectGrant {
                 // Fixture records model an already verified snapshot.
                 verified_cid: matches!(
                     collection,
-                    COLLECTION | INVITATION_COLLECTION | ACCEPTANCE_COLLECTION | MEMBER_COLLECTION
+                    COLLECTION
+                        | INVITATION_COLLECTION
+                        | ACCEPTANCE_COLLECTION
+                        | MEMBER_COLLECTION
+                        | GUIDE_POINTER_COLLECTION
                 )
                 .then(|| {
                     "QmYwAPJzv5CZsnAzt8auVZRnGi2C7HHtT2pVnqAeAYwvyy"
@@ -1985,7 +2270,7 @@ fn catalog_record(owner: &str, title: &str, icon: Option<&str>) -> Value {
 }
 
 fn space_error(error: String) -> BoardError {
-    if error == "Space authority denied fresh access" {
+    if error == crate_projects::shared_sync::AUTHORITY_DENIED {
         BoardError::Forbidden
     } else {
         eprintln!(
@@ -3656,6 +3941,8 @@ mod tests {
             browser_seed: None,
             manage_members: false,
             owned_spaces: false,
+            proposal: None,
+            delegated: None,
         };
         assert!(matches!(
             grant.access("crate", None).await,
@@ -3714,6 +4001,8 @@ mod tests {
             browser_seed: None,
             manage_members: false,
             owned_spaces: false,
+            proposal: None,
+            delegated: None,
         };
         assert!(matches!(
             grant.access("", None).await,

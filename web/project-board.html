@@ -2872,6 +2872,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
     const listArea = add(panel, 'div');
     const permissionsArea = add(parent, 'div');
     renderPermissions(permissionsArea, snapshot);
+    renderEnableAgents(add(parent, 'div'), snapshot);
 
     let body = {members: [], can_manage: false, can_manage_admins: false};
     try {
@@ -3130,6 +3131,32 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
     toggle.setAttribute('role', 'switch');
     toggle.setAttribute('aria-label', label);
     toggle.setAttribute('aria-checked', String(Boolean(removePolicy)));
+  }
+
+  // Owner-only: publishes or removes this Space's agent guide pointer so the
+  // shared Atmosphere MCP can find its actions. Each change asks the owner's
+  // PDS for a one-time consent; coming back here shows the new state.
+  function renderEnableAgents(parent, snapshot) {
+    if (typeof snapshot.agents_toggle_path !== 'string') return;
+    const panel = add(parent, 'section');
+    panel.className = 'agent-panel';
+    add(panel, 'h3', 'Shared agents');
+    const row = add(panel, 'div');
+    row.className = 'agent-permission';
+    const description = add(row, 'div');
+    const label = 'Enable agents';
+    add(description, 'strong', label);
+    add(description, 'small', snapshot.agents_enabled
+      ? 'Agents using the Atmosphere MCP can find and use this Space’s actions. Members still need a role here to act. Turning it off stops their action calls too.'
+      : 'Lets agents using the Atmosphere MCP find and use this Space’s actions. Only members can act. Your PDS asks you to confirm.');
+    const form = add(row, 'form');
+    form.method = 'post';
+    form.action = snapshot.agents_toggle_path;
+    const toggle = add(form, 'button');
+    toggle.className = 'agent-switch';
+    toggle.setAttribute('role', 'switch');
+    toggle.setAttribute('aria-label', label);
+    toggle.setAttribute('aria-checked', String(Boolean(snapshot.agents_enabled)));
   }
 
   function settingsUrl(section) {

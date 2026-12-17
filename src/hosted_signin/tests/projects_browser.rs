@@ -2719,3 +2719,75 @@ async fn declined_workspace_policy_consent_returns_to_that_workspace() {
         format!("{HOST}/?agent_access=skipped")
     );
 }
+
+#[tokio::test]
+async fn action_api_and_did_document_sit_beside_unchanged_routes() {
+    use tower::ServiceExt;
+    let fixture = Fixture::new();
+    let broker = fixture_broker(
+        fixture.directory.path(),
+        fixture.encryption.path(),
+        fixture.signing.path(),
+        fixture.pds.clone(),
+        &[DID, OTHER_DID],
+        true,
+    );
+    let app = router(Catalog::default(), broker);
+    let send = |request: axum::http::Request<axum::body::Body>| {
+        let app = app.clone();
+        async move { app.oneshot(request).await.unwrap() }
+    };
+    let did = send(
+        axum::http::Request::get("/.well-known/did.json")
+            .body(axum::body::Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(did.status(), StatusCode::OK);
+    // No OAuth client, no Projects session: only the service-auth token decides.
+    let action = send(
+        axum::http::Request::post("/api/actions/read_board")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(
+                json!({"space": "x", "input": {}}).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(action.status(), StatusCode::UNAUTHORIZED);
+    let body = axum::body::to_bytes(action.into_body(), 1 << 16)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["error"],
+        "unauthorized"
+    );
+    let unknown = send(
+        axum::http::Request::post("/api/actions/delete_board")
+            .body(axum::body::Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+    // Existing routes keep their behavior.
+    let mcp = send(
+        axum::http::Request::post("/mcp")
+            .body(axum::body::Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(mcp.status(), StatusCode::UNAUTHORIZED);
+    for path in [
+        "/",
+        "/.well-known/oauth-protected-resource/mcp",
+        "/.well-known/oauth-authorization-server",
+    ] {
+        let response = send(
+            axum::http::Request::get(path)
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+    }
+}

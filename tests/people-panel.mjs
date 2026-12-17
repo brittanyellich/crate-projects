@@ -96,3 +96,16 @@ test('Connect an agent fills the role into hosted and local setup commands', () 
   assert.equal(JSON.parse(local.json).mcpServers.projects.env.CRATE_BOARD_ROLE, 'implementation');
   assert.ok(page.includes("connect.id = 'people-connect-agent';"));
 });
+
+test('Enable agents is an owner-only switch that starts the one-time consent', () => {
+  const start = page.indexOf('function renderEnableAgents(');
+  const body = page.slice(start, page.indexOf('\n  }\n', start));
+  assert.ok(start > 0);
+  assert.match(body, /typeof snapshot\.agents_toggle_path !== 'string'\) return;/);
+  assert.match(body, /form\.method = 'post';/);
+  assert.match(body, /form\.action = snapshot\.agents_toggle_path;/);
+  assert.doesNotMatch(body, /disabled/);
+  assert.match(body, /setAttribute\('role', 'switch'\)/);
+  assert.doesNotMatch(body, /did:/);
+  assert.match(page, /renderEnableAgents\(add\(parent, 'div'\), snapshot\);/);
+});
