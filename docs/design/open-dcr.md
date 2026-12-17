@@ -241,6 +241,28 @@ validated redirect.
   returned. Any earlier failure removes the staged session (if that removal
   fails too, the leftover has no secret, no marker and an expiry) and never
   touches a marker, which may belong to another live grant of the client.
+- **Unknown commit outcomes:** the Worker answers 4xx only before writing
+  and 503 only after its transaction rolled back, so those are definite
+  failures. A transport error, a lost reply or any 5xx (which might come
+  from the platform after a commit) is ambiguous, and the container
+  re-reads the session:
+  - published with this issuance's secret: the commit happened. Nothing is
+    deleted and the prebuilt token response is returned, since it matches
+    the committed grant (a 503 would strand a grant the client can never
+    use, because the authorization code is already spent);
+  - still the exact staged version: removed by a CAS on that version;
+  - anything else, or the read fails: left alone (unusable or a live grant;
+    a staged leftover has no secret, no marker and an expiry) and 503.
+  No path deletes without a CAS on the staged version.
+- **Refresh with an unknown outcome:** if the re-read shows the rotated
+  secret, the rotation committed and the old refresh token is spent; the
+  container returns the new tokens it already built. If the re-read shows
+  the old secret, nothing changed and the old token works on retry. If the
+  re-read itself fails, the client gets 503 and may retry the old token:
+  if the rotation did commit, that retry gets 503 with `Retry-After` for
+  the 60-second reuse grace, then counts as a replay, which ends the
+  session (`invalid_grant`, sign in again). This is the existing replay
+  rule; a client that loses both the reply and the re-read must reconnect.
 - **Past the window**, `/oauth/authorize` reads the marker. If `until` is in
   the future, the client has a live grant and may start new authorizations.
   Otherwise the response is 400 `invalid_client` with "This client

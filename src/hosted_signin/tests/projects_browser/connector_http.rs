@@ -85,6 +85,12 @@ pub(super) async fn failing_policy_store() -> (String, Slots, Arc<std::sync::ato
 /// Slot key that, when present, makes the fake store behave like a Worker
 /// that predates `/connector-commit` (route absent, 404).
 pub(super) const NO_COMMIT_ROUTE: &str = "/test/no-connector-commit";
+/// Slot key that makes the next `/connector-commit` commit and then drop the
+/// connection without a reply (the client sees a transport error).
+pub(super) const LOSE_COMMIT_REPLY: &str = "/test/lose-connector-commit-reply";
+/// Slot key that makes the next `/connector-commit` refuse before writing
+/// (a definite 412 grant conflict).
+pub(super) const REJECT_COMMIT: &str = "/test/reject-connector-commit";
 
 /// The Worker's `/connector-commit`: the connector grant and the DCR marker,
 /// each CAS'd on its own version, written together or not at all.
@@ -129,6 +135,13 @@ async fn commit_connector(
     if fail {
         return status(500).into_response();
     }
+    if slots.remove(REJECT_COMMIT).is_some() {
+        let mut response = status(412).into_response();
+        response
+            .headers_mut()
+            .insert("x-conflict", "grant".parse().unwrap());
+        return response;
+    }
     let grant_key = format!("/connector-session/{id}");
     let marker_key = format!("/dcr-client/{marker_id}");
     let tag = |key: &str| {
@@ -155,6 +168,11 @@ async fn commit_connector(
     let _ = until;
     slots.insert(grant_key, (body.to_vec(), format!("\"{}\"", nonce())));
     slots.insert(marker_key, (marker, format!("\"{}\"", nonce())));
+    if slots.remove(LOSE_COMMIT_REPLY).is_some() {
+        drop(slots);
+        // Committed; aborting the handler drops the connection unanswered.
+        std::panic::resume_unwind(Box::new("injected: connector commit reply lost"));
+    }
     status(204).into_response()
 }
 

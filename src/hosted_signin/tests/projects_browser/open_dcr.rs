@@ -2,7 +2,9 @@
 //! /oauth/authorize, the PDS sign-in, consent, /oauth/token, /mcp, a restart
 //! and a refresh through the durable connector path.
 
-use super::connector_http::{NO_COMMIT_ROUTE, Slots, failing_policy_store};
+use super::connector_http::{
+    LOSE_COMMIT_REPLY, NO_COMMIT_ROUTE, REJECT_COMMIT, Slots, failing_policy_store,
+};
 use super::*;
 use projects_connector::TEST_KEY_PATH;
 use projects_sessions::TEST_POLICY_STORE;
@@ -1469,4 +1471,120 @@ async fn a_failed_issuance_leaves_another_grants_marker_intact() {
         assert_eq!(status, StatusCode::OK, "{refreshed}");
         skew(0);
     }
+}
+
+impl Dcr {
+    fn arm(&self, flag: &str) {
+        self.slots
+            .lock()
+            .unwrap()
+            .insert(flag.into(), (Vec::new(), "\"x\"".into()));
+    }
+
+    fn armed(&self, flag: &str) -> bool {
+        self.slots.lock().unwrap().contains_key(flag)
+    }
+
+    fn connector_slot(&self, client: &str, token: &str) -> projects_sessions::Slot {
+        projects_connector::Refresh::decode(self.broker(), client, token)
+            .unwrap()
+            .slot(self.broker(), client)
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn a_committed_grant_whose_reply_was_lost_is_kept_and_returned() {
+    let mut dcr = Dcr::new().await;
+    let client = dcr.register("Claude", &[CLAUDE]).await;
+    dcr.arm(LOSE_COMMIT_REPLY);
+    // The Worker commits grant and marker, then the reply is lost. The
+    // re-read finds the published grant, so the prebuilt response stands.
+    let body = dcr.grant(&client, CLAUDE).await;
+    assert!(!dcr.armed(LOSE_COMMIT_REPLY), "the commit ran");
+    assert_eq!(dcr.keys("/connector-session/").len(), 1);
+    assert_eq!(dcr.keys("/dcr-client/").len(), 1);
+    let (status, board) = dcr.read_board(body["access_token"].as_str().unwrap()).await;
+    assert_eq!(status, StatusCode::OK, "{board}");
+    dcr.restart();
+    let (status, _, refreshed) = dcr
+        .refresh(&client, body["refresh_token"].as_str().unwrap())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{refreshed}");
+}
+
+#[tokio::test]
+async fn a_committed_refresh_whose_reply_was_lost_returns_the_new_tokens() {
+    let dcr = Dcr::new().await;
+    let client = dcr.register("Claude", &[CLAUDE]).await;
+    let body = dcr.grant(&client, CLAUDE).await;
+    let old = body["refresh_token"].as_str().unwrap();
+    dcr.arm(LOSE_COMMIT_REPLY);
+    let (status, _, refreshed) = dcr.refresh(&client, old).await;
+    assert!(!dcr.armed(LOSE_COMMIT_REPLY), "the commit ran");
+    // The rotation committed, so the old token is spent; the client gets
+    // the new tokens the re-read confirmed.
+    assert_eq!(status, StatusCode::OK, "{refreshed}");
+    let new = refreshed["refresh_token"].as_str().unwrap();
+    assert_ne!(new, old);
+    assert_eq!(dcr.keys("/connector-session/").len(), 1);
+    assert_eq!(dcr.keys("/dcr-client/").len(), 1);
+    let (status, board) = dcr
+        .read_board(refreshed["access_token"].as_str().unwrap())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{board}");
+    // A client that retried the old token anyway gets the busy answer for
+    // the reuse grace (never invalid_grant), and the new token works.
+    let (status, headers, _) = dcr.refresh(&client, old).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(headers.contains_key(header::RETRY_AFTER));
+    let (status, _, again) = dcr.refresh(&client, new).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+}
+
+#[tokio::test]
+async fn a_definitely_refused_commit_removes_only_the_staged_session() {
+    let dcr = Dcr::new().await;
+    let client = dcr.register("Claude", &[CLAUDE]).await;
+    dcr.arm(REJECT_COMMIT);
+    let (status, body) = dcr.try_grant(&client, CLAUDE).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(!dcr.armed(REJECT_COMMIT), "the commit was refused");
+    assert!(dcr.keys("/connector-session/").is_empty());
+    assert!(dcr.keys("/dcr-client/").is_empty());
+    dcr.grant(&client, CLAUDE).await;
+    assert_eq!(dcr.keys("/connector-session/").len(), 1);
+    assert_eq!(dcr.keys("/dcr-client/").len(), 1);
+}
+
+#[tokio::test]
+async fn a_stale_cleanup_never_removes_a_concurrently_published_grant() {
+    let dcr = Dcr::new().await;
+    let client = dcr.register("Claude", &[CLAUDE]).await;
+    let body = dcr.grant(&client, CLAUDE).await;
+    let token = body["refresh_token"].as_str().unwrap();
+    let secret = projects_connector::Refresh::decode(dcr.broker(), &client, token)
+        .unwrap()
+        .secret;
+    let publisher = dcr.connector_slot(&client, token);
+    publisher.unpublish_for_test().await;
+    // A cleanup reads the staged version...
+    let cleanup = dcr.connector_slot(&client, token);
+    assert!(cleanup.connector_expiry_for_test().await.is_some());
+    // ...the issuance publishes meanwhile...
+    publisher.publish_connector(&secret).await.unwrap();
+    let published = (dcr.keys("/connector-session/"), dcr.keys("/dcr-client/"));
+    // ...and the stale delete is refused by its CAS.
+    assert!(cleanup.remove().await.is_err());
+    // A cleanup that reads after publication leaves it alone too.
+    dcr.connector_slot(&client, token)
+        .discard_staged()
+        .await
+        .unwrap();
+    assert_eq!(
+        (dcr.keys("/connector-session/"), dcr.keys("/dcr-client/")),
+        published
+    );
+    let (status, _, refreshed) = dcr.refresh(&client, token).await;
+    assert_eq!(status, StatusCode::OK, "{refreshed}");
 }

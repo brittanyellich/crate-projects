@@ -1586,7 +1586,7 @@ async fn exchange(State(broker): State<Arc<Broker>>, headers: HeaderMap, body: B
             Ok(project) => project,
             Err(_) => {
                 failed(Stage::ConnectorRestore);
-                slot.remove_browser().await.map_err(|_| ())?;
+                let _ = slot.discard_staged().await;
                 return Err(());
             }
         };
@@ -1604,14 +1604,15 @@ async fn exchange(State(broker): State<Arc<Broker>>, headers: HeaderMap, body: B
         let access = match access {
             Ok(access) => access,
             Err(response) => {
-                slot.remove_browser().await.map_err(|_| ())?;
+                let _ = slot.discard_staged().await;
                 return Ok(response);
             }
         };
+        // Cleanup of a failed or unknown commit happens inside, by CAS on
+        // the staged version only. `Ok` includes a commit whose reply was
+        // lost: the prebuilt response then matches the committed grant.
         if slot.publish_connector(&refresh.secret).await.is_err() {
             failed(Stage::ConnectorStore);
-            // Nothing was committed; the staged session can't be used.
-            let _ = slot.remove_browser().await;
             return Err(());
         }
         Ok(access.publish(&mut *broker.store.lock().await))

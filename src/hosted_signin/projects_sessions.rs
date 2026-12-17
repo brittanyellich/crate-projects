@@ -104,6 +104,31 @@ pub(super) struct ActiveMarker {
 
 const STORE_ORIGIN: &str = "http://projects-policy-store.internal";
 
+/// A connector commit whose outcome is unknown: the request may have reached
+/// the Worker and committed, but no definite answer came back (a transport
+/// error, a lost reply, or a 5xx that may have come from outside the
+/// Worker's own rollback path). Only a re-read can tell.
+#[derive(Debug)]
+struct AmbiguousCommit(String);
+
+impl std::fmt::Display for AmbiguousCommit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Projects connector commit outcome unknown: {}", self.0)
+    }
+}
+
+impl std::error::Error for AmbiguousCommit {}
+
+fn ambiguous(error: impl std::fmt::Display) -> io::Error {
+    io::Error::other(AmbiguousCommit(error.to_string()))
+}
+
+fn is_ambiguous(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<AmbiguousCommit>())
+}
+
 #[derive(Clone)]
 pub(super) struct Slot {
     /// Set for DCR clients: connector grants are then only written together
@@ -393,6 +418,14 @@ impl Slot {
         self.write(record, true).await.unwrap();
     }
 
+    /// Turns a published connector back into its staged, unpublished form.
+    #[cfg(test)]
+    pub(super) async fn unpublish_for_test(&self) {
+        let mut record = self.read().await.unwrap().expect("fixture session");
+        record.connector_secret = None;
+        self.write(record, true).await.unwrap();
+    }
+
     #[cfg(test)]
     pub(super) async fn connector_issued_for_test(&self) -> Option<u64> {
         self.read().await.unwrap().map(|record| record.issued())
@@ -542,13 +575,17 @@ impl Slot {
                 .body(ciphertext.clone())
                 .send()
                 .await
-                .map_err(io::Error::other)?;
+                .map_err(ambiguous)?;
+            // The Worker answers 4xx only before writing anything and 503
+            // only after its transaction rolled back, but a 5xx may also come
+            // from the platform after a commit, so any 5xx is ambiguous.
             match response.status().as_u16() {
                 204 => return Ok(()),
                 412 if response
                     .headers()
                     .get("x-conflict")
                     .is_some_and(|value| value == "marker") => {}
+                status @ 500.. => return Err(ambiguous(format!("status {status}"))),
                 _ => return Err(io::Error::other("Projects connector commit failed")),
             }
         }
@@ -793,6 +830,12 @@ impl Slot {
     /// The last fallible step of issuing a connector: binds `secret` to the
     /// staged session and, for a DCR client, commits it together with the
     /// client's active marker. Hold the slot lock.
+    ///
+    /// `Ok` means the grant is committed, including when the commit's reply
+    /// was lost and a re-read shows it. On `Err` nothing usable was
+    /// committed; the staged record is removed only by a CAS on the exact
+    /// staged version, and left alone (unusable, expiring) if that can't be
+    /// established. A marker is never removed.
     pub(super) async fn publish_connector(&self, secret: &str) -> io::Result<()> {
         if !opaque(secret) {
             return Err(io::Error::other("invalid Projects connector secret"));
@@ -804,8 +847,43 @@ impl Slot {
         else {
             return Err(io::Error::other("Projects connector is not staged"));
         };
-        record.connector_secret = Some(fingerprint(secret));
-        self.write_connector(record, true).await
+        let staged = self.worker_version();
+        let published = fingerprint(secret);
+        record.connector_secret = Some(published);
+        let Err(error) = self.write_connector(record, true).await else {
+            return Ok(());
+        };
+        let unknown = is_ambiguous(&error);
+        match self.read().await {
+            Ok(Some(record)) if record.connector_secret == Some(published) => {
+                eprintln!("projects: a connector commit's reply was lost; it had committed");
+                Ok(())
+            }
+            Ok(Some(record))
+                if record.connector_secret.is_none() && self.worker_version() == staged =>
+            {
+                // `remove` is a CAS on the version just read, the staged one.
+                let _ = self.remove().await;
+                Err(error)
+            }
+            Ok(_) => Err(error),
+            Err(_) if unknown => Err(error),
+            Err(_) => {
+                // Definitely not committed: CAS on the staged version.
+                *self.worker_version.lock().unwrap() = staged;
+                let _ = self.remove().await;
+                Err(error)
+            }
+        }
+    }
+
+    /// Removes this connector's session only while it is still unpublished,
+    /// by a CAS on the version read here; a published grant is never removed.
+    pub(super) async fn discard_staged(&self) -> io::Result<()> {
+        match self.read().await? {
+            Some(record) if record.connector_secret.is_none() => self.remove().await,
+            _ => Ok(()),
+        }
     }
 
     // Hold the slot lock across proof validation, upstream restoration, and rotation.
@@ -850,11 +928,23 @@ impl Slot {
         record.issued = Some(record.issued());
         record.previous_connector_secret = record.connector_secret;
         record.rotated = Some(now);
-        record.connector_secret = Some(fingerprint(replacement));
+        let rotated = fingerprint(replacement);
+        record.connector_secret = Some(rotated);
         record.expires = connector_deadline(now, record.issued(), None);
         let expires = record.expires;
-        self.write_connector(record, true).await?;
-        Ok(Some(expires))
+        let Err(error) = self.write_connector(record, true).await else {
+            return Ok(Some(expires));
+        };
+        // The reply may be lost after the rotation committed. Then the old
+        // secret is spent, so report success and let the caller hand out
+        // the new tokens it already holds; otherwise nothing changed.
+        match self.read().await {
+            Ok(Some(record)) if record.connector_secret == Some(rotated) => {
+                eprintln!("projects: a connector rotation's reply was lost; it had committed");
+                Ok(Some(record.expires))
+            }
+            _ => Err(error),
+        }
     }
 
     pub(super) async fn revoke_connector(&self, secret: &str) -> io::Result<bool> {
