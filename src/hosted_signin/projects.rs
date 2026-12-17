@@ -189,15 +189,15 @@ impl<T: atrium_xrpc::HttpClient + Clone + Send + Sync + 'static> Upstream for Pr
     }
 
     fn start_for(&self, account: String, setup: bool) -> LoginResult<UpstreamFlow> {
-        self.start_account(account, setup, false, false, false, false, None)
+        self.start_account(account, setup, false, false, false, false, None, false)
     }
 
     fn start_browser_for(&self, account: String, setup: bool) -> LoginResult<UpstreamFlow> {
-        self.start_account(account, setup, true, false, false, false, None)
+        self.start_account(account, setup, true, false, false, false, None, false)
     }
 
     fn start_projects_spaces(&self, account: String) -> LoginResult<UpstreamFlow> {
-        self.start_account(account, false, true, false, true, false, None)
+        self.start_account(account, false, true, false, true, false, None, false)
     }
 
     fn projects_spaces_metadata(&self, create: bool) -> Option<Value> {
@@ -276,45 +276,53 @@ impl<T: atrium_xrpc::HttpClient + Clone + Send + Sync + 'static> Upstream for Pr
             if did.as_str() == space.space.space_did.as_str() {
                 return Err(BoardError::Unauthorized);
             }
-            let session = match client
-                .clone()
-                .restore_projects(slot.clone(), did.clone())
+            let outage = Outage::default();
+            let mut grant = bind_agent(&client, &space, &slot, &did, &outage).await?;
+            grant
+                .verify_selected_invitation(&locator)
                 .await
-            {
-                Ok(session) => session,
-                // A store that can't be read is an outage, not a lost grant.
-                Err(()) => {
-                    slot.subject().await.map_err(crate::storage_error!())?;
-                    return Err(BoardError::Unauthorized);
-                }
-            };
-            let mut grant = space
-                .bind(did.as_str().to_owned(), false, true, session)
-                .await
-                .map_err(|_| BoardError::Unauthorized)?;
-            grant.verify_selected_invitation(&locator).await?;
-            grant.call = Arc::new(move |nsid, method, value| {
-                let (client, slot, did) = (client.clone(), slot.clone(), did.clone());
-                Box::pin(async move {
-                    let _lock = slot.lock().await;
-                    if slot
-                        .subject()
-                        .await
-                        .map_err(crate::storage_error!())?
-                        .as_ref()
-                        != Some(&did)
-                    {
-                        return Err(BoardError::Unauthorized);
-                    }
-                    let session = client
-                        .restore_projects(slot.clone(), did)
-                        .await
-                        .map_err(|_| BoardError::Unauthorized)?;
-                    xrpc(&session, nsid, method, value).await
-                })
-            });
+                .map_err(|failure| outage.classify(failure))?;
+            restore_calls(&mut grant, client, slot, did);
             Ok(grant)
         })
+    }
+
+    fn start_projects_agent(&self, account: String) -> LoginResult<UpstreamFlow> {
+        self.start_account(account, false, false, false, false, false, None, true)
+    }
+
+    fn restore_projects_agent(&self, slot: Slot) -> RestoreBrowser {
+        let upstream = self.upstream.clone();
+        let space = self.space.clone();
+        Box::pin(async move {
+            let client = agent_client(upstream).map_err(crate::storage_error!())?;
+            let did = slot
+                .subject()
+                .await
+                .map_err(crate::storage_error!())?
+                .ok_or(BoardError::Unauthorized)?;
+            let known = space.roster.contains_key(did.as_str());
+            let outage = Outage::default();
+            let mut grant = bind_agent(&client, &space, &slot, &did, &outage).await?;
+            // The same checks the agent's sign-in passed.
+            if !role_matches(&grant, false, false) {
+                return Err(BoardError::Unauthorized);
+            }
+            if known {
+                grant
+                    .check_login()
+                    .await
+                    .map_err(|failure| outage.classify(failure))?;
+            }
+            restore_calls(&mut grant, client, slot, did);
+            Ok(grant)
+        })
+    }
+
+    fn projects_agent_metadata(&self) -> Option<Value> {
+        agent_client(self.upstream.clone())
+            .ok()
+            .map(|client| client.metadata())
     }
 
     fn projects_owned_agent_metadata(&self, authority: &str, key: &str) -> Option<Value> {
@@ -329,7 +337,7 @@ impl<T: atrium_xrpc::HttpClient + Clone + Send + Sync + 'static> Upstream for Pr
         account: String,
         space: Option<Arc<ProjectsSpace>>,
     ) -> LoginResult<UpstreamFlow> {
-        self.start_account(account, false, true, true, false, false, space)
+        self.start_account(account, false, true, true, false, false, space, false)
     }
 
     fn resolve_projects_invitee(&self, account: String) -> LoginResult<String> {
@@ -364,7 +372,7 @@ impl<T: atrium_xrpc::HttpClient + Clone + Send + Sync + 'static> Upstream for Pr
         if self.policy_slot.is_none() {
             return Box::pin(async { Err(()) });
         }
-        self.start_account(account, false, true, false, false, true, selected)
+        self.start_account(account, false, true, false, false, true, selected, false)
     }
 
     fn projects_policy_metadata(&self) -> Option<Value> {
@@ -673,7 +681,9 @@ impl<T: atrium_xrpc::HttpClient + Clone + Send + Sync + 'static> ProjectsUpstrea
         create_space: bool,
         policy: bool,
         member_space: Option<Arc<ProjectsSpace>>,
+        connector: bool,
     ) -> LoginResult<UpstreamFlow> {
+        let connector = connector && !browser && !setup && !manage_members && !policy;
         let upstream = self.upstream.clone();
         let space = self.space.clone();
         let personal = self.personal_client(setup);
@@ -774,6 +784,8 @@ impl<T: atrium_xrpc::HttpClient + Clone + Send + Sync + 'static> ProjectsUpstrea
                 upstream
                     .with_projects_client(BROWSER_METADATA, "Projects", space.scope())?
                     .with_projects_browser(BROWSER_METADATA)?
+            } else if connector {
+                agent_client(upstream)?
             } else {
                 upstream
             };
@@ -830,6 +842,15 @@ impl<T: atrium_xrpc::HttpClient + Clone + Send + Sync + 'static> ProjectsUpstrea
                             if policy && grant.browser_seed.is_none() {
                                 return Err(());
                             }
+                        }
+                        if connector {
+                            let subject = did.parse().map_err(|_| ())?;
+                            grant.connector_seed = txn
+                                .sessions
+                                .get(&subject)
+                                .await
+                                .map_err(|_| ())?
+                                .filter(refreshable_session);
                         }
                         let project = Some(grant);
                         Ok(VerifiedLogin {
@@ -1927,6 +1948,7 @@ fn browser_request(account: String, target: &str, resource: &str) -> Authorize {
         account: Some(account),
         project_invitation: None,
         browser_goal: Some(target.into()),
+        connector: false,
     }
 }
 
@@ -2737,6 +2759,104 @@ pub(super) fn complete_guide(broker: &Broker, board: &str, enable: bool) -> Resp
         if enable { "on" } else { "off" }
     );
     redirect(&location, cookie("", 0))
+}
+
+/// The configured Space's agent client with a refresh grant, for connectors;
+/// the same client ID and scopes as a plain agent sign-in.
+fn agent_client<T>(upstream: pds::PdsLogin<T>) -> Result<pds::PdsLogin<T>, ()> {
+    upstream.with_projects_browser(AT_CLIENT)
+}
+
+/// Tells an upstream outage from a lost grant for connector renewal.
+#[derive(Clone, Default)]
+struct Outage {
+    down: Arc<std::sync::atomic::AtomicBool>,
+    revoked: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Outage {
+    /// An upstream `invalid_grant` ends the grant. Otherwise a refusal while
+    /// the upstream was failing is retryable (`Storage`, which renewal
+    /// answers with 503) and keeps the connector, and any other refusal
+    /// stands.
+    fn classify(&self, failure: BoardError) -> BoardError {
+        use std::sync::atomic::Ordering::Acquire;
+        if self.revoked.load(Acquire) {
+            BoardError::Unauthorized
+        } else if self.down.load(Acquire) {
+            crate_projects::diag::record(
+                crate_projects::diag::Stage::ConnectorOutage,
+                None,
+                None,
+                crate_projects::diag::Class::Network,
+                "upstream outage",
+            );
+            BoardError::Storage
+        } else {
+            failure
+        }
+    }
+}
+
+/// Binds an agent's Space from its connector slot.
+async fn bind_agent<T: atrium_xrpc::HttpClient + Clone + Send + Sync + 'static>(
+    client: &pds::PdsLogin<T>,
+    space: &Arc<ProjectsSpace>,
+    slot: &Slot,
+    did: &atrium_api::types::string::Did,
+    outage: &Outage,
+) -> Result<ProjectGrant, BoardError> {
+    let session = match client
+        .clone()
+        .restore_projects_watched(
+            slot.clone(),
+            did.clone(),
+            outage.down.clone(),
+            outage.revoked.clone(),
+        )
+        .await
+    {
+        Ok(session) => session,
+        // A store that can't be read is an outage, not a lost grant.
+        Err(()) => {
+            slot.subject().await.map_err(crate::storage_error!())?;
+            return Err(outage.classify(BoardError::Unauthorized));
+        }
+    };
+    space
+        .bind(did.as_str().to_owned(), false, true, session)
+        .await
+        .map_err(|_| outage.classify(BoardError::Unauthorized))
+}
+
+/// Makes every later Space call restore the session again under the slot
+/// lock, so upstream refreshes persist.
+fn restore_calls<T: atrium_xrpc::HttpClient + Clone + Send + Sync + 'static>(
+    grant: &mut ProjectGrant,
+    client: pds::PdsLogin<T>,
+    slot: Slot,
+    did: atrium_api::types::string::Did,
+) {
+    grant.call = Arc::new(move |nsid, method, value| {
+        let (client, slot, did) = (client.clone(), slot.clone(), did.clone());
+        Box::pin(async move {
+            let _lock = slot.lock().await;
+            if slot
+                .subject()
+                .await
+                .map_err(crate::storage_error!())?
+                .as_ref()
+                != Some(&did)
+            {
+                return Err(BoardError::Unauthorized);
+            }
+            let session = client
+                .restore_projects(slot.clone(), did)
+                .await
+                .map_err(|_| BoardError::Unauthorized)?;
+            xrpc(&session, nsid, method, value).await
+        })
+    });
 }
 
 fn owned_agent_client<T: atrium_xrpc::HttpClient + Clone + Send + Sync + 'static>(
