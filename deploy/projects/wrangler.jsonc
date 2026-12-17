@@ -13,10 +13,9 @@
   }],
   "durable_objects": {"bindings": [{"name": "PROJECTS", "class_name": "ProjectsContainer"}]},
   "observability": {
-    "enabled": true,
-    "head_sampling_rate": 1,
+    "enabled": false,
     "redact_query_string": true,
-    "logs": {"enabled": true, "head_sampling_rate": 1, "invocation_logs": false, "persist": true},
+    "logs": {"enabled": false, "invocation_logs": false, "persist": false},
     "traces": {"enabled": false},
     "issues": {"enabled": false}
   },
