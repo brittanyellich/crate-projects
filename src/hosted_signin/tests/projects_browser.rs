@@ -2254,9 +2254,16 @@ async fn create_space_upstream_invalid_scope_is_explained_not_invalid_grant() {
     let (binding, state) = start_create_space(&fixture, &http, &base).await;
     let callback = upstream_error(&http, &base, &binding, &state, "invalid_scope").await;
     assert_eq!(callback.status(), StatusCode::BAD_GATEWAY);
+    let diag = callback.headers()[projects_diag_header()]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(crate_projects::diag::valid_header(&diag), "{diag}");
+    assert!(diag.starts_with("stage=callback;status=0;error=invalid_scope;class=xrpc_auth;ref="));
     let page = callback.text().await.unwrap();
     assert!(!page.contains("invalid_grant"), "{page}");
-    assert!(page.contains("refused the permissions Projects asked for"));
+    assert!(page.contains(&diag[diag.len() - 8..]));
+    assert!(page.contains("refused the permissions Projects requested"));
     assert!(page.contains("Reference: <code>"));
 }
 
@@ -2315,4 +2322,76 @@ async fn upstream_access_denied_still_cancels_space_creation() {
     let callback = upstream_error(&http, &base, &binding, &state, "access_denied").await;
     assert_eq!(callback.status(), StatusCode::SEE_OTHER);
     assert_eq!(callback.headers()[header::LOCATION], format!("{HOST}/"));
+}
+
+#[tokio::test]
+async fn space_refusal_keeps_the_browser_session() {
+    let fixture = Fixture::new();
+    let (base, _server) = fixture.start().await;
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let owner = sign_in(&http, &base, &fixture.pds).await;
+    let boards = || {
+        http.get(format!("{base}/boards"))
+            .header(header::COOKIE, &owner)
+            .send()
+    };
+    assert_eq!(boards().await.unwrap().status(), StatusCode::OK);
+    fixture.pds.0.lock().unwrap().space_unauthorized = true;
+    let refused = boards().await.unwrap().status();
+    assert_ne!(refused, StatusCode::UNAUTHORIZED);
+    assert_ne!(refused, StatusCode::OK);
+    fixture.pds.0.lock().unwrap().space_unauthorized = false;
+    assert_eq!(boards().await.unwrap().status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn connector_callback_upstream_error_keeps_the_generic_response() {
+    let fixture = Fixture::new();
+    let (base, _server) = fixture.start().await;
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()
+        .unwrap();
+    let verifier = nonce();
+    let start = http
+        .get(format!("{base}/oauth/authorize"))
+        .query(&[
+            ("response_type", "code"),
+            ("client_id", CODEX_PUBLIC_CLIENT),
+            ("redirect_uri", "http://127.0.0.1:49152/callback"),
+            ("resource", RESOURCE),
+            ("scope", projects::SCOPE),
+            ("state", "connector-state"),
+            ("code_challenge_method", "S256"),
+            ("account", OTHER_DID),
+        ])
+        .query(&[(
+            "code_challenge",
+            URL_SAFE_NO_PAD.encode(fingerprint(&verifier)),
+        )])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(start.status(), StatusCode::SEE_OTHER);
+    let binding = start.headers()[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let state = fixture.pds.0.lock().unwrap().state.clone();
+    let callback = upstream_error(&http, &base, &binding, &state, "invalid_scope").await;
+    assert_eq!(callback.status(), StatusCode::BAD_REQUEST);
+    assert!(!callback.headers().contains_key(projects_diag_header()));
+    let body: Value = serde_json::from_slice(&callback.bytes().await.unwrap()).unwrap();
+    assert_eq!(body["error"], "invalid_grant");
+}
+
+fn projects_diag_header() -> &'static str {
+    crate_projects::diag::HEADER
 }

@@ -32,6 +32,7 @@ struct Consent {
     projects_agent_revoked: bool,
     refreshes: usize,
     reject_refresh: bool,
+    space_unauthorized: bool,
     browser_tokens: HashMap<String, (String, String, String)>,
     expire_browser_access: bool,
     expired_tokens: std::collections::HashSet<String>,
@@ -300,6 +301,12 @@ impl HttpClient for SyntheticPds {
                 assert_eq!(url.host_str(), Some("fixture-pds.example"));
                 assert!(request.headers().contains_key("dpop"));
                 let method = path.rsplit('.').next().unwrap();
+                if self.0.lock().unwrap().space_unauthorized {
+                    return Ok(PdsResponse::builder()
+                        .status(401)
+                        .header("content-type", "application/json")
+                        .body(br#"{"error":"AuthMissing"}"#.to_vec())?);
+                }
                 {
                     let mut consent = self.0.lock().unwrap();
                     if consent.returning_projects {

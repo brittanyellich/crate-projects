@@ -494,11 +494,20 @@ impl<T: atrium_xrpc::HttpClient + Clone + Send + Sync + 'static> Upstream for Pr
                         .restore_projects(slot.clone(), did)
                         .await
                         .map_err(crate::stage_error!(PdsRefresh))?;
-                    let result = xrpc(&session, nsid, method, value).await;
-                    if matches!(
-                        result,
-                        Err(BoardError::Unauthorized | BoardError::Reauthorize)
-                    ) {
+                    let result = match xrpc(&session, nsid, method, value).await {
+                        // The session just restored (and refreshed if due), so a
+                        // 401 here is the Space or its authority refusing this
+                        // call, not a revoked OAuth grant. A revoked grant fails
+                        // the refresh and removes the slot there.
+                        Err(BoardError::Unauthorized) => {
+                            eprintln!(
+                                "projects: {nsid} refused with 401; keeping the browser session"
+                            );
+                            Err(BoardError::Forbidden)
+                        }
+                        result => result,
+                    };
+                    if matches!(result, Err(BoardError::Reauthorize)) {
                         slot.remove().await.map_err(crate::storage_error!())?;
                     }
                     if slot
@@ -1239,7 +1248,7 @@ impl UpstreamError {
     fn message(self) -> &'static str {
         match self {
             Self::InvalidScope => {
-                "Your account’s server refused the permissions Projects asked for. Creating or opening a Space needs a server (PDS) that supports private atproto Spaces."
+                "Your account’s server refused the permissions Projects requested. This can depend on the server’s support for Projects Spaces or on the published permission definitions."
             }
             Self::ServerError | Self::TemporarilyUnavailable => {
                 "Your account’s server couldn’t finish the sign-in right now. Try again in a minute."
@@ -1260,14 +1269,21 @@ impl UpstreamError {
 /// The authorization server sent the browser back with an OAuth error for a
 /// callback already bound to a live pending transaction.
 pub(super) fn authorization_refused(refused: UpstreamError) -> Response {
-    let reference: String = rand::random::<[u8; 6]>()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    eprintln!(
-        "projects: stage=callback upstream_error={} ref={reference}",
-        refused.code()
-    );
+    use crate_projects::diag;
+    let class = match refused {
+        UpstreamError::ServerError | UpstreamError::TemporarilyUnavailable => {
+            diag::Class::XrpcOther
+        }
+        _ => diag::Class::XrpcAuth,
+    };
+    let reference = diag::record(
+        diag::Stage::Callback,
+        None,
+        Some(refused.code()),
+        class,
+        "oauth callback error",
+    )
+    .reference;
     let mut response = html(
         "Projects couldn’t finish signing you in",
         format!(

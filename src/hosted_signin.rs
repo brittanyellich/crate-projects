@@ -907,6 +907,10 @@ async fn callback(
             .expect("verified pending flow remains under lock")
     };
     if let Some(refused) = refused {
+        // Connector and MCP-client callbacks keep the generic response.
+        if pending.request.browser_goal.is_none() {
+            return expired_browser_consent(&broker);
+        }
         return projects::authorization_refused(refused);
     }
     if cancelled {
