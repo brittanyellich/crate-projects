@@ -745,15 +745,12 @@ impl Slot {
     }
 
     /// Saves a new connector session and returns its deadline (Unix seconds).
-    pub(super) async fn create_connector(
-        &self,
-        session: Session,
-        subject: &Did,
-        secret: &str,
-    ) -> io::Result<u64> {
-        if !opaque(secret) {
-            return Err(io::Error::other("invalid Projects connector secret"));
-        }
+    /// Saves a new connector's upstream session unpublished: no connector
+    /// secret, so no refresh token, revocation or `/mcp` grant can use it,
+    /// and no DCR marker. Upstream restoration may update the session in
+    /// place. [`Slot::publish_connector`] makes it a live grant. Returns its
+    /// deadline.
+    pub(super) async fn stage_connector(&self, session: Session, subject: &Did) -> io::Result<u64> {
         self.validate(&session, subject, self.actor_pds.as_ref())?;
         let worker = matches!(self.storage.backend, Backend::Worker { .. });
         if worker && self.read().await?.is_some() {
@@ -761,11 +758,11 @@ impl Slot {
         }
         let now = now();
         let expires = connector_deadline(now, now, None);
-        self.write_connector(
+        self.write(
             Record {
                 expires,
                 session,
-                connector_secret: Some(fingerprint(secret)),
+                connector_secret: None,
                 pds: self.actor_pds.as_ref().map(Url::to_string),
                 issued: Some(now),
                 previous_connector_secret: None,
@@ -775,6 +772,40 @@ impl Slot {
         )
         .await?;
         Ok(expires)
+    }
+
+    /// Stage and publish at once (no restoration in between).
+    #[cfg(test)]
+    pub(super) async fn create_connector(
+        &self,
+        session: Session,
+        subject: &Did,
+        secret: &str,
+    ) -> io::Result<u64> {
+        if !opaque(secret) {
+            return Err(io::Error::other("invalid Projects connector secret"));
+        }
+        let expires = self.stage_connector(session, subject).await?;
+        self.publish_connector(secret).await?;
+        Ok(expires)
+    }
+
+    /// The last fallible step of issuing a connector: binds `secret` to the
+    /// staged session and, for a DCR client, commits it together with the
+    /// client's active marker. Hold the slot lock.
+    pub(super) async fn publish_connector(&self, secret: &str) -> io::Result<()> {
+        if !opaque(secret) {
+            return Err(io::Error::other("invalid Projects connector secret"));
+        }
+        let Some(mut record) = self
+            .read()
+            .await?
+            .filter(|record| record.connector_secret.is_none() && record.issued.is_some())
+        else {
+            return Err(io::Error::other("Projects connector is not staged"));
+        };
+        record.connector_secret = Some(fingerprint(secret));
+        self.write_connector(record, true).await
     }
 
     // Hold the slot lock across proof validation, upstream restoration, and rotation.

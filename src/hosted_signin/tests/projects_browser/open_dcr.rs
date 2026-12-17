@@ -1367,3 +1367,106 @@ async fn without_the_connector_key_llms_txt_offers_no_registration() {
     assert!(!text.contains("invalid_client"));
     assert!(text.contains("No refresh token is issued"));
 }
+
+/// How a grant's issuance is made to fail after its session is staged.
+#[derive(Clone, Copy)]
+enum LateFailure {
+    /// Upstream restoration: the Space refuses the agent.
+    Restore,
+    /// `issue_access` (`prepare_access`) refuses, as a full token table would.
+    IssueAccess,
+}
+
+impl Dcr {
+    /// Approves, then breaks the step after staging, then exchanges.
+    async fn failed_grant(&self, client: &str, redirect: &str, failure: LateFailure) -> Value {
+        let verifier = nonce();
+        let (_, _, target) = self.approve(client, redirect, &verifier).await;
+        let code = target
+            .query_pairs()
+            .find(|(key, _)| key == "code")
+            .unwrap()
+            .1
+            .into_owned();
+        match failure {
+            LateFailure::Restore => self.fixture.pds.0.lock().unwrap().space_unauthorized = true,
+            LateFailure::IssueAccess => TEST_ACCESS_FAILS.with(|fails| fails.set(true)),
+        }
+        let (status, _, body) = self.exchange(client, redirect, &code, &verifier).await;
+        assert_ne!(status, StatusCode::OK, "{body}");
+        assert!(body.get("access_token").is_none(), "{body}");
+        assert!(body.get("refresh_token").is_none(), "{body}");
+        match failure {
+            LateFailure::Restore => self.fixture.pds.0.lock().unwrap().space_unauthorized = false,
+            LateFailure::IssueAccess => {
+                assert!(
+                    !TEST_ACCESS_FAILS.with(|fails| fails.get()),
+                    "failure not reached"
+                );
+            }
+        }
+        body
+    }
+}
+
+async fn a_late_failure_leaves_no_grant_and_no_marker(failure: LateFailure) {
+    let dcr = Dcr::new().await;
+    skew(-(WINDOW - DAY));
+    let client = dcr.register("Claude", &[CLAUDE]).await;
+    skew(0);
+    let grants = dcr.broker().store.lock().await.grants.len();
+    dcr.failed_grant(&client, CLAUDE, failure).await;
+    assert!(dcr.keys("/connector-session/").is_empty());
+    assert!(dcr.keys("/dcr-client/").is_empty());
+    assert_eq!(dcr.broker().store.lock().await.grants.len(), grants);
+    // The registration didn't become "used": past the window it is refused.
+    skew(2 * DAY);
+    assert_expired(dcr.authorize_status(&client, CLAUDE).await);
+    skew(0);
+    // A retry inside the window issues normally, with both records.
+    let fresh = dcr.register("Claude", &[CLAUDE]).await;
+    dcr.grant(&fresh, CLAUDE).await;
+    assert_eq!(dcr.keys("/connector-session/").len(), 1);
+    assert_eq!(dcr.keys("/dcr-client/").len(), 1);
+}
+
+#[tokio::test]
+async fn a_restore_failure_after_staging_leaves_no_grant_and_no_marker() {
+    a_late_failure_leaves_no_grant_and_no_marker(LateFailure::Restore).await;
+}
+
+#[tokio::test]
+async fn an_issue_access_failure_after_staging_leaves_no_grant_and_no_marker() {
+    a_late_failure_leaves_no_grant_and_no_marker(LateFailure::IssueAccess).await;
+}
+
+#[tokio::test]
+async fn a_failed_issuance_leaves_another_grants_marker_intact() {
+    for failure in [LateFailure::Restore, LateFailure::IssueAccess] {
+        let mut dcr = Dcr::new().await;
+        skew(-(WINDOW - DAY));
+        let client = dcr.register("Claude", &[CLAUDE]).await;
+        skew(0);
+        let live = dcr.grant(&client, CLAUDE).await;
+        let before = (dcr.keys("/connector-session/"), dcr.keys("/dcr-client/"));
+        assert_eq!(before.1.len(), 1);
+
+        dcr.failed_grant(&client, CLAUDE, failure).await;
+        assert_eq!(
+            (dcr.keys("/connector-session/"), dcr.keys("/dcr-client/")),
+            before
+        );
+        // The live grant and its marker still carry the client past the window.
+        skew(2 * DAY);
+        dcr.restart();
+        assert_eq!(
+            dcr.authorize_status(&client, CLAUDE).await.0,
+            StatusCode::SEE_OTHER
+        );
+        let (status, _, refreshed) = dcr
+            .refresh(&client, live["refresh_token"].as_str().unwrap())
+            .await;
+        assert_eq!(status, StatusCode::OK, "{refreshed}");
+        skew(0);
+    }
+}

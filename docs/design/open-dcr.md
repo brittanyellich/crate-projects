@@ -232,6 +232,15 @@ validated redirect.
   a Worker that predates the route, is 503 `temporarily_unavailable` and
   nothing was written; on refresh the old refresh token is untouched and
   works on retry. There is no prewrite and no marker-only write.
+- **Commit last:** a new connector's upstream session is first saved
+  unpublished (no connector secret, so no refresh token, revocation or
+  access can use it, and no marker). Upstream restoration and the token
+  response (`prepare_access`) run against it; only then does
+  `publish_connector` bind the secret and commit grant and marker. After
+  that only the in-memory access token is inserted and the built response
+  returned. Any earlier failure removes the staged session (if that removal
+  fails too, the leftover has no secret, no marker and an expiry) and never
+  touches a marker, which may belong to another live grant of the client.
 - **Past the window**, `/oauth/authorize` reads the marker. If `until` is in
   the future, the client has a live grant and may start new authorizations.
   Otherwise the response is 400 `invalid_client` with "This client
