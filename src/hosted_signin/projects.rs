@@ -1747,7 +1747,13 @@ pub(super) async fn complete_policy(
     allow: bool,
 ) -> Response {
     if !allow {
-        return policy_skipped(broker, None);
+        // Only a workspace policy grant names its own (verified) Space.
+        let workspace = login
+            .project
+            .as_ref()
+            .filter(|grant| grant.is_owner() && grant.selected_policy_slot.is_some())
+            .and_then(|grant| grant.workspace_key());
+        return policy_skipped(broker, workspace);
     }
     let Some(project) = login.project.filter(|grant| {
         grant.is_owner() && (grant.actor == broker.operator || grant.selected_policy_slot.is_some())

@@ -2637,3 +2637,85 @@ fn skipped_policy_redirect_keeps_only_a_valid_workspace_key_on_this_origin() {
         );
     }
 }
+
+/// Declining the policy consent returns to the workspace the verified grant
+/// is for; a main-Space or non-workspace grant gets no key.
+#[tokio::test]
+async fn declined_workspace_policy_consent_returns_to_that_workspace() {
+    let fixture = Fixture::new();
+    let broker = fixture_broker(
+        fixture.directory.path(),
+        fixture.encryption.path(),
+        fixture.signing.path(),
+        fixture.pds.clone(),
+        &[DID],
+        true,
+    );
+    let key = "workspace-0123456789abcdef0123456789abcdef";
+    let configured = ProjectsSpace::new(
+        DID,
+        "projects",
+        PDS,
+        std::collections::BTreeMap::from([(
+            DID.into(),
+            Profile {
+                role: Role::Human,
+                label: "Owner".into(),
+            },
+        )]),
+    )
+    .unwrap();
+    let sessions = tempfile::tempdir().unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(sessions.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let slot = BrowserSessions::open(
+        sessions.path().into(),
+        fixture.encryption.path().into(),
+        Url::parse(PDS).unwrap(),
+        &format!("{HOST}{}", projects::BROWSER_METADATA),
+        vec!["atproto".into(), configured.scope()],
+    )
+    .unwrap()
+    .slot(&nonce())
+    .unwrap();
+    let decline = |space: Arc<ProjectsSpace>, slot: Option<_>| {
+        let mut grant = projects_space::ProjectGrant::offline_owner(space);
+        grant.selected_policy_slot = slot;
+        let login = VerifiedLogin {
+            did: DID.into(),
+            goals: None,
+            weekly: None,
+            weekly_setup: None,
+            project: Some(grant),
+            rhythms: None,
+            weekly_session: None,
+            rhythm_agent: None,
+        };
+        let broker = &broker;
+        async move {
+            let response = projects::complete_policy(broker, login, false).await;
+            assert_eq!(response.status(), StatusCode::SEE_OTHER);
+            assert!(!response.headers().contains_key(header::SET_COOKIE));
+            response.headers()[header::LOCATION]
+                .to_str()
+                .unwrap()
+                .to_owned()
+        }
+    };
+    let workspace = configured.sibling(DID, key, PDS, "Owner".into()).unwrap();
+    assert_eq!(
+        decline(workspace.clone(), Some(slot.clone())).await,
+        format!("{HOST}/?space={key}&agent_access=skipped")
+    );
+    // No workspace policy slot: the main Space's policy, no key.
+    assert_eq!(
+        decline(workspace, None).await,
+        format!("{HOST}/?agent_access=skipped")
+    );
+    assert_eq!(
+        decline(configured, Some(slot)).await,
+        format!("{HOST}/?agent_access=skipped")
+    );
+}

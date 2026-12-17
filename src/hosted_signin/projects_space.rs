@@ -591,6 +591,18 @@ fn role_name(role: MemberRole) -> &'static str {
 }
 
 impl ProjectGrant {
+    /// An owner grant on `space` that may make no network calls.
+    #[cfg(test)]
+    pub(super) fn offline_owner(space: Arc<ProjectsSpace>) -> Self {
+        let actor = space.space.space_did.clone();
+        space.grant(
+            actor,
+            Role::Human,
+            false,
+            Arc::new(|_, _, _| panic!("no network call in this test")),
+        )
+    }
+
     #[cfg(test)]
     pub(super) fn space_pds(&self) -> &str {
         &self.space.pds
