@@ -15,7 +15,7 @@ const paths = new Set([
   "/auth/members", "/oauth/atproto/projects-members-metadata.json",
   "/auth/policy", "/auth/policy/remove", "/oauth/atproto/projects-policy-metadata.json",
   "/auth/spaces", "/oauth/atproto/projects-spaces-metadata.json", "/oauth/atproto/projects-create-space-metadata.json",
-  "/oauth/authorize", "/oauth/consent", "/oauth/token", "/oauth/revoke",
+  "/oauth/authorize", "/oauth/consent", "/oauth/token", "/oauth/revoke", "/oauth/register",
 ]);
 
 const policyStoreOrigin = "http://projects-policy-store.internal";
@@ -286,6 +286,7 @@ const diagPattern = new RegExp(`^stage=(${diagStages});status=(\\d{1,3});error=(
 const diagRoutes = new Map([
   ["/boards", "boards"], ["/mcp", "mcp"], ["/oauth/atproto/callback", "callback"],
   ["/oauth/token", "token"], ["/oauth/authorize", "authorize"], ["/oauth/consent", "consent"],
+  ["/oauth/register", "register"],
   ["/members", "members"], ["/spaces/mine", "spaces_mine"],
   ["/.well-known/did.json", "did_document"],
 ]);

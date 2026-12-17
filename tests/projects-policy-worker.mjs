@@ -285,6 +285,24 @@ test('the Worker forwards the browser OAuth client metadata route', async () => 
   assert.deepEqual(requests, [path]);
 });
 
+test('the Worker forwards dynamic client registration to the container', async () => {
+  const requests = [];
+  const env = {
+    PROJECTS: { getByName: () => ({
+      fetch: async request => {
+        requests.push([request.method, new URL(request.url).pathname]);
+        return Response.json({ client_id: 'dcr1.x' }, { status: 201 });
+      },
+    }) },
+  };
+  const response = await worker.fetch(new Request(`https://${name}/oauth/register`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
+  }), env);
+  assert.equal(response.status, 201);
+  assert.deepEqual(requests, [['POST', '/oauth/register']]);
+  assert.equal((await worker.fetch(new Request(`https://${name}/oauth/register/x`, { method: 'POST' }), env)).status, 404);
+});
+
 test('the Worker forwards member management routes', async () => {
   const requests = [];
   const env = {
