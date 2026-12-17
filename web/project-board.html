@@ -1320,7 +1320,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
     };
   }
   let statusFilter = 'all';
-  function showStatus() {
+  function showFilterStatus() {
     for (const section of document.querySelectorAll('#lanes > .lane:not(#archived-cards)')) {
       section.classList.toggle('filtered-out', statusFilter !== 'all' && section.querySelector('.cards').id !== statusFilter);
     }
@@ -1332,7 +1332,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
   for (const button of element('status-tabs').querySelectorAll('button')) {
     button.onclick = () => {
       statusFilter = button.dataset.status;
-      showStatus();
+      showFilterStatus();
     };
   }
   for (const button of element('layouts').querySelectorAll('button')) {
@@ -1705,7 +1705,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
       if (!count) add(lane, 'p', 'No cards').className = 'empty';
     }
     element('status-tabs').querySelector('[data-status="all"] output').textContent = allCount;
-    showStatus();
+    showFilterStatus();
     if (drawer.open) {
       if (cardDetails.has(drawerKey)) openDetails(drawerKey);
       else drawer.close();
