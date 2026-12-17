@@ -443,7 +443,7 @@ impl Verifier {
             || claims.exp <= now
             || claims.exp > now + MAX_TOKEN_SECONDS
             || claims.iat > now + IAT_SKEW_SECONDS
-            || claims.exp - claims.iat > MAX_TOKEN_SECONDS
+            || claims.exp.saturating_sub(claims.iat) > MAX_TOKEN_SECONDS
             || claims.jti.is_empty()
             || claims.jti.len() > 256
         {
