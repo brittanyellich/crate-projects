@@ -37,13 +37,15 @@ export class ProjectsPolicyStore extends WorkerEntrypoint {
     const connectorSlot = /^\/connector-session\/([A-Za-z0-9_-]{43})$/.exec(url.pathname);
     const browserSlot = /^\/browser-session\/([A-Za-z0-9_-]{43})$/.exec(url.pathname);
     const indexSlot = /^\/space-index\/([A-Za-z0-9_-]{43})$/.exec(url.pathname);
+    // Sealed "this registered client has a live grant" marker (open DCR).
+    const dcrClientSlot = /^\/dcr-client\/([A-Za-z0-9_-]{43})$/.exec(url.pathname);
     const jtiSlot = /^\/jti\/([A-Za-z0-9_-]{43})$/.exec(url.pathname);
     if (jtiSlot && url.origin === policyStoreOrigin && !url.search) {
       return await this.claimJti(request, jtiSlot[1]);
     }
     if (url.origin !== policyStoreOrigin || url.search ||
-        (url.pathname !== "/grant" && !workspaceSlot && !browserSlot && !connectorSlot && !indexSlot) ||
-        (connectorSlot && !this.env.PROJECTS_MCP_KEY_B64) ||
+        (url.pathname !== "/grant" && !workspaceSlot && !browserSlot && !connectorSlot && !indexSlot && !dcrClientSlot) ||
+        ((connectorSlot || dcrClientSlot) && !this.env.PROJECTS_MCP_KEY_B64) ||
         (browserSlot && !this.env.PROJECTS_BROWSER_KEY_B64)) {
       return new Response(null, { status: 404 });
     }
@@ -52,6 +54,7 @@ export class ProjectsPolicyStore extends WorkerEntrypoint {
     if (connectorSlot) key = `projects-connector-session-v1:${connectorSlot[1]}`;
     if (browserSlot) key = `projects-browser-session-v1:${browserSlot[1]}`;
     if (indexSlot) key = `projects-space-index-v1:${indexSlot[1]}`;
+    if (dcrClientSlot) key = `projects-dcr-client-v1:${dcrClientSlot[1]}`;
     const storage = this.env.PROJECTS.getByName("project.crate.social");
     const headers = { "Cache-Control": "no-store" };
     switch (request.method) {
@@ -318,6 +321,21 @@ function stripDiagnostic(response, pathname, label, method) {
   return stripped;
 }
 
+// The container keys registration limits on CF-Connecting-IP alone. Cloudflare
+// overwrites that header at the edge, and the container has no public port:
+// it is reached only through this Worker's Durable Object binding. The Worker
+// still sets it explicitly from the edge value it received, and drops it when
+// there is none, so the container falls back to one shared bucket. Other
+// client-address headers (X-Forwarded-For, True-Client-IP, X-Real-IP) are
+// never consulted.
+function withClientAddress(request) {
+  const address = request.headers.get("cf-connecting-ip");
+  const forwarded = new Request(request);
+  forwarded.headers.delete("cf-connecting-ip");
+  if (address && address.length <= 64) forwarded.headers.set("cf-connecting-ip", address);
+  return forwarded;
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -336,7 +354,7 @@ export default {
     if (url.origin !== (env.PROJECTS_ORIGIN ?? productionOrigin) || (!paths.has(url.pathname) && !ownedSpaceMetadata && !ownedSpaceConsent && !actionRoute && !/^\/boards\/[a-z0-9-]{1,48}(?:\/invitations)?$/.test(url.pathname))) {
       return new Response("Not found", { status: 404, headers: { "Cache-Control": "no-store" } });
     }
-    const response = stripDiagnostic(await env.PROJECTS.getByName("project.crate.social").fetch(request), url.pathname,
+    const response = stripDiagnostic(await env.PROJECTS.getByName("project.crate.social").fetch(withClientAddress(request)), url.pathname,
       actionApi ? "action_api" : guideConsent ? "guide_consent" : guideMetadata ? "guide_metadata" : undefined,
       request.method);
     // Older app images set no-referrer on native sign-in forms. This

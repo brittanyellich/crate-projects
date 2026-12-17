@@ -13,14 +13,16 @@ use std::{
 use axum::{
     body::Bytes,
     extract::State,
-    http::{header, HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode, header},
     response::Response,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use url::{Host, Url};
 
-use super::{goal_page::escape, no_store, projects_connector, Broker, URL_SAFE_NO_PAD};
+use super::{
+    Broker, URL_SAFE_NO_PAD, fingerprint, goal_page::escape, no_store, projects_connector,
+};
 use crate::{
     backup_job::storage::{encryption_key, seal, unseal},
     hosted::json_response,
@@ -69,11 +71,193 @@ impl Limits {
     }
 }
 
+/// How long an unused registration may start new authorizations. A client
+/// that has a live durable grant (see [`mark_active`]) is not limited.
+pub(super) const UNUSED_WINDOW: u64 = 30 * 24 * 60 * 60;
+/// The registration time assumed for a client ID sealed without one:
+/// 2026-12-16T00:00:00Z, the day the lifecycle was added. No such IDs were
+/// issued in production; this keeps any test or preview ID decodable.
+pub(super) const LEGACY_ISSUED: u64 = 1_797_379_200;
+const MARKER_ENDPOINT: &str = "http://projects-policy-store.internal/dcr-client";
+
+fn legacy_issued() -> u64 {
+    LEGACY_ISSUED
+}
+
 #[derive(Deserialize, Serialize)]
 pub(super) struct Registration {
     pub(super) client_name: String,
     pub(super) redirect_uris: Vec<String>,
+    /// Unix seconds when the client registered, sealed into the ID.
+    #[serde(default = "legacy_issued")]
     issued: u64,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Seconds added to the lifecycle clock on this test thread.
+    pub(super) static TEST_CLOCK_SKEW: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+}
+
+/// The clock for registration times and the unused window.
+pub(super) fn now() -> u64 {
+    let real = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |time| time.as_secs());
+    #[cfg(test)]
+    let real = real.saturating_add_signed(TEST_CLOCK_SKEW.with(std::cell::Cell::get));
+    real
+}
+
+/// A client ID in the format sealed before registration times were added.
+#[cfg(test)]
+pub(super) fn legacy_id_for_test(broker: &Broker, redirect_uris: &[&str]) -> String {
+    let key = encryption_key(&projects_connector::key_path(broker).unwrap()).unwrap();
+    let plain =
+        serde_json::to_vec(&json!({"client_name":"Old","redirect_uris":redirect_uris})).unwrap();
+    let sealed = seal(&key, &aad(broker), plain).unwrap();
+    format!("{PREFIX}{}", URL_SAFE_NO_PAD.encode(sealed))
+}
+
+/// The sealed marker: until when this registration has a live grant.
+#[derive(Deserialize, Serialize)]
+struct Active {
+    until: u64,
+}
+
+fn marker_url(client: &str) -> String {
+    format!(
+        "{MARKER_ENDPOINT}/{}",
+        URL_SAFE_NO_PAD.encode(fingerprint(client))
+    )
+}
+
+fn marker_aad(broker: &Broker, client: &str) -> Vec<u8> {
+    serde_json::to_vec(&("projects-dcr-client-v1", broker.resource.as_str(), client))
+        .expect("string tuple is serializable")
+}
+
+fn store_client() -> std::io::Result<reqwest::Client> {
+    let builder = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(5));
+    #[cfg(test)]
+    let builder = match super::projects_sessions::TEST_POLICY_STORE
+        .with(|proxy| proxy.borrow().clone())
+    {
+        Some(proxy) => builder.proxy(reqwest::Proxy::http(proxy).map_err(std::io::Error::other)?),
+        None => builder,
+    };
+    builder.build().map_err(std::io::Error::other)
+}
+
+/// Reads the marker and its store version. A marker that doesn't unseal (for
+/// another key or resource) counts as absent.
+async fn read_marker(
+    broker: &Broker,
+    client: &str,
+    http: &reqwest::Client,
+) -> std::io::Result<(Option<u64>, header::HeaderValue)> {
+    let response = http
+        .get(marker_url(client))
+        .send()
+        .await
+        .map_err(std::io::Error::other)?;
+    if !matches!(response.status().as_u16(), 200 | 404) {
+        return Err(std::io::Error::other("DCR marker read failed"));
+    }
+    let version = response
+        .headers()
+        .get(header::ETAG)
+        .and_then(|tag| header::HeaderValue::from_bytes(tag.as_bytes()).ok())
+        .ok_or_else(|| std::io::Error::other("missing DCR marker version"))?;
+    if response.status().as_u16() == 404 {
+        return Ok((None, version));
+    }
+    let mut bytes = response
+        .bytes()
+        .await
+        .map_err(std::io::Error::other)?
+        .to_vec();
+    if bytes.len() > 1024 {
+        return Ok((None, version));
+    }
+    let key = encryption_key(
+        &projects_connector::key_path(broker)
+            .ok_or_else(|| std::io::Error::other("no connector key"))?,
+    )?;
+    let until = unseal(&key, &marker_aad(broker, client), &mut bytes)
+        .ok()
+        .and_then(|plain| serde_json::from_slice::<Active>(plain).ok())
+        .map(|active| active.until);
+    Ok((until, version))
+}
+
+/// Records that `client` has a durable grant that lives until `until` (Unix
+/// seconds, the connector deadline). The marker only moves forward, so one
+/// grant expiring or being revoked never shortens another's. Called when a
+/// grant is issued and on every refresh; it never gates either.
+pub(super) async fn mark_active(broker: &Broker, client: &str, until: u64) -> std::io::Result<()> {
+    if Registration::decode(broker, client).is_none() {
+        return Ok(());
+    }
+    let key = encryption_key(
+        &projects_connector::key_path(broker)
+            .ok_or_else(|| std::io::Error::other("no connector key"))?,
+    )?;
+    let http = store_client()?;
+    for _ in 0..3 {
+        let (current, version) = read_marker(broker, client, &http).await?;
+        if current.is_some_and(|current| current >= until) {
+            return Ok(());
+        }
+        let sealed = seal(
+            &key,
+            &marker_aad(broker, client),
+            serde_json::to_vec(&Active { until }).map_err(std::io::Error::other)?,
+        )?;
+        let status = http
+            .put(marker_url(client))
+            .header(header::IF_MATCH, version)
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .body(sealed)
+            .send()
+            .await
+            .map_err(std::io::Error::other)?
+            .status()
+            .as_u16();
+        match status {
+            204 => return Ok(()),
+            412 => continue,
+            _ => break,
+        }
+    }
+    Err(std::io::Error::other("DCR marker write failed"))
+}
+
+/// Why a registered client may not start a new authorization: it is older
+/// than [`UNUSED_WINDOW`] and has no live grant. Only `/oauth/authorize`
+/// asks; refresh and `/mcp` never check registration age.
+pub(super) enum Stale {
+    Expired,
+    Unavailable,
+}
+
+pub(super) async fn stale(broker: &Broker, client: &str) -> Option<Stale> {
+    let registration = Registration::decode(broker, client)?;
+    let now = now();
+    if now < registration.issued.saturating_add(UNUSED_WINDOW) {
+        return None;
+    }
+    let Ok(http) = store_client() else {
+        return Some(Stale::Unavailable);
+    };
+    match read_marker(broker, client, &http).await {
+        Ok((Some(until), _)) if until > now => None,
+        Ok(_) => Some(Stale::Expired),
+        Err(_) => Some(Stale::Unavailable),
+    }
 }
 
 /// Open registration needs the connector key that seals client IDs; it is the
@@ -396,9 +580,7 @@ pub(super) async fn register(
             return problem("invalid_client_metadata", "client_name must be a string.");
         }
     };
-    let issued = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |time| time.as_secs());
+    let issued = now();
     let registration = Registration {
         client_name,
         redirect_uris,

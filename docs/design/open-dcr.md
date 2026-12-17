@@ -185,8 +185,9 @@ validated redirect.
   AAD `("projects-mcp-dcr-v1", resource)`. A forged, tampered or
   other-deployment ID doesn't decrypt and is unknown. Registrations survive
   restarts without a store.
-- **No cleanup is needed.** With nothing stored per registration, there are
-  no stale rows to sweep and nothing grows with abuse. #124 stores clients
+- **No cleanup is needed for rows.** With nothing stored per registration,
+  there are no stale rows to sweep and nothing grows with abuse. Unused
+  registrations still expire (section 5a). #124 stores clients
   without expiry and defers pruning to a follow-up, and its 5000-client cap
   exists because it stores them; neither applies here. Connector sessions
   for DCR grants are the same #78 sessions as every other connector, with
@@ -203,6 +204,67 @@ validated redirect.
   working. Clients can register again. Rotating `PROJECTS_MCP_KEY_B64` does
   the same but also ends every connector refresh token. A per-ID denylist is
   a possible follow-up if this is ever needed.
+
+## 5a. Unused-registration lifecycle
+
+- The registration time (`issued`, Unix seconds) is sealed into every client
+  ID and returned as `client_id_issued_at`. An ID sealed without it (before
+  this change; none reached production) counts as registered at
+  `LEGACY_ISSUED`, 2026-12-16T00:00:00Z.
+- **Window:** `UNUSED_WINDOW` is 30 days. A registration may start new
+  authorizations at `/oauth/authorize` while `now < issued + 30 days`.
+- **Used:** when a DCR grant is issued, and on every refresh, Projects writes
+  a small marker to the Worker's internal store
+  (`/dcr-client/<sha256(client_id)>`, key `projects-dcr-client-v1:…`, the
+  same Durable Object storage and key gate as #78 connector sessions). It is
+  sealed with the connector key (AAD: label, resource, client ID) and holds
+  only `until`, the latest connector deadline issued to that client (30 days
+  idle, 90 days absolute). It only moves forward.
+- **Past the window**, `/oauth/authorize` reads the marker. If `until` is in
+  the future, the client has a live grant and may start new authorizations.
+  Otherwise the response is 400 `invalid_client` with "This client
+  registration expired unused. Register again at /oauth/register." (RFC 7591
+  clients re-register on `invalid_client`.) If the store can't be read, the
+  response is 503 `temporarily_unavailable`, never a redirect.
+- **Never checked:** refresh, `/mcp` and revocation don't look at
+  registration age or the marker. An existing grant keeps working until its
+  own connector deadline.
+- **Revocation and expiry:** once every grant's deadline has passed, the
+  marker no longer extends the window. Revoking one grant doesn't shorten the
+  marker, because another grant of the same client may still be live; the
+  marker then lapses at that grant's deadline at the latest. Marker writes are
+  best effort: if one fails at issue, the next refresh writes it again.
+- **Restarts:** the marker is in Durable Object storage, so it survives
+  container restarts and deploys. Markers are a few hundred bytes, one per
+  client that ever got a grant, and stop mattering once `until` passes.
+- Tests: `open_dcr::an_unused_registration_stops_starting_authorizations_after_the_window`,
+  `a_client_with_a_live_grant_keeps_working_past_the_window_and_across_restarts`
+  and `registrations_sealed_without_a_time_count_from_the_lifecycle_date`,
+  all with the injectable `dcr::TEST_CLOCK_SKEW` clock.
+
+## 5b. Client address trust chain
+
+1. **Cloudflare edge.** `project.crate.social` is a Workers custom domain
+   (`deploy/projects/wrangler.jsonc`: `routes` custom_domain, `workers_dev:
+   false`, `preview_urls: false`). Cloudflare sets `CF-Connecting-IP` on
+   every request it hands to the Worker, overwriting any value the client
+   sent.
+2. **Worker.** `withClientAddress` in `deploy/projects/projects-worker.js`
+   copies the edge `CF-Connecting-IP` onto the forwarded request explicitly
+   and removes it if it's missing or longer than 64 bytes. It never reads
+   `X-Forwarded-For`, `True-Client-IP`, `X-Real-IP` or
+   `x-collective-client-ip`.
+3. **Container.** It has no public port: Cloudflare containers are reached
+   only through the Durable Object's `getTcpPort` (`ProjectsContainer.fetch`),
+   and the only entry into that object is this Worker's `PROJECTS` binding.
+   `EXPOSE 8084` in the Dockerfile is inside that private network.
+4. **Rate limiter** (`register` in `src/hosted_signin/dcr.rs`) keys on
+   `CF-Connecting-IP` alone. A missing or oversized header shares the one
+   `unknown` bucket, never another client header.
+
+Tests: the Worker test "the forwarded CF-Connecting-IP is the edge value,
+whatever other address headers say" and
+`open_dcr::the_rate_limit_keys_only_on_cf_connecting_ip`.
 
 ## 6. Threats
 

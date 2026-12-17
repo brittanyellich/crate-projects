@@ -406,6 +406,43 @@ test('browser sign-out preserves policy, connector, and neighboring browser sess
   assert.equal((await worker.fetch(new Request(`https://${name}${session('a').pathname}`), env)).status, 404);
 });
 
+test('the forwarded CF-Connecting-IP is the edge value, whatever other address headers say', async () => {
+  const seen = [];
+  const env = { PROJECTS: { getByName: () => ({
+    fetch: async request => {
+      seen.push(request.headers.get('cf-connecting-ip'));
+      return Response.json({}, { status: 201 });
+    },
+  }) } };
+  const register = headers => worker.fetch(new Request(`https://${name}/oauth/register`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: '{}',
+  }), env);
+  await register({ 'CF-Connecting-IP': '203.0.113.9' });
+  await register({ 'CF-Connecting-IP': '203.0.113.9', 'X-Forwarded-For': '198.51.100.1',
+    'True-Client-IP': '198.51.100.2', 'X-Real-IP': '198.51.100.3', 'x-collective-client-ip': '198.51.100.4' });
+  await register({ 'X-Forwarded-For': '198.51.100.1', 'True-Client-IP': '198.51.100.2' });
+  await register({ 'CF-Connecting-IP': 'x'.repeat(65) });
+  assert.deepEqual(seen, ['203.0.113.9', '203.0.113.9', null, null]);
+});
+
+test('DCR client markers are internal, keyed and need the connector key', async () => {
+  const ctx = context();
+  const object = new ProjectsContainer(ctx, {});
+  const env = { PROJECTS: { getByName: () => object } };
+  const marker = new URL('/dcr-client/' + 'a'.repeat(43), grantUrl);
+  const internal = new ProjectsPolicyStore(env);
+  const request = (method, version, body) => internal.fetch(new Request(marker, {
+    method, body, headers: { 'content-type': 'application/octet-stream', ...(version ? { 'if-match': version } : {}) },
+  }));
+  assert.equal((await request('GET')).status, 404);
+  env.PROJECTS_MCP_KEY_B64 = 'synthetic-connector-key';
+  const empty = await request('GET');
+  assert.equal((await request('PUT', empty.headers.get('etag'), 'sealed marker')).status, 204);
+  assert.equal(await (await request('GET')).text(), 'sealed marker');
+  assert(ctx.storage.get('projects-dcr-client-v1:' + 'a'.repeat(43)));
+  assert.equal((await worker.fetch(new Request(`https://${name}${marker.pathname}`), env)).status, 404);
+});
+
 test('connector grants rotate and revoke independently across Worker reconstruction', async () => {
   const ctx = context();
   let object = new ProjectsContainer(ctx, {});

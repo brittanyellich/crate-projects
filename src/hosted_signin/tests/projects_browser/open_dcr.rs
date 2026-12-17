@@ -339,7 +339,8 @@ impl Dcr {
         let rows = self.slots.lock().unwrap().len();
         let (status, _, body) = self.exchange(&client, redirect, &code, &verifier).await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(self.slots.lock().unwrap().len(), rows + 1);
+        // One connector session and this registration's active-grant marker.
+        assert_eq!(self.slots.lock().unwrap().len(), rows + 2);
         let access = body["access_token"].as_str().unwrap();
         let token = body["refresh_token"]
             .as_str()
@@ -954,4 +955,171 @@ async fn pinned_clients_keep_their_consent_page_and_policy() {
     // A pinned client ID is not a registration.
     assert!(dcr.broker().registered(CODEX_PUBLIC_CLIENT).is_none());
     assert!(dcr::redirect_origin(dcr.broker(), CODEX_PUBLIC_CLIENT, redirect).is_none());
+}
+
+const DAY: i64 = 24 * 60 * 60;
+const WINDOW: i64 = dcr::UNUSED_WINDOW as i64;
+
+fn skew(seconds: i64) {
+    dcr::TEST_CLOCK_SKEW.with(|clock| clock.set(seconds));
+}
+
+impl Dcr {
+    async fn authorize_status(&self, client: &str, redirect: &str) -> (StatusCode, Value) {
+        let (status, _, body) = self
+            .authorize(
+                client,
+                redirect,
+                &[
+                    ("code_challenge_method", "S256"),
+                    ("code_challenge", &nonce()),
+                ],
+            )
+            .await;
+        (status, serde_json::from_str(&body).unwrap_or(Value::Null))
+    }
+
+    async fn grant(&self, client: &str, redirect: &str) -> Value {
+        let verifier = nonce();
+        let (_, _, target) = self.approve(client, redirect, &verifier).await;
+        let code = target
+            .query_pairs()
+            .find(|(key, _)| key == "code")
+            .unwrap()
+            .1
+            .into_owned();
+        let (status, _, body) = self.exchange(client, redirect, &code, &verifier).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body
+    }
+}
+
+fn assert_expired((status, body): (StatusCode, Value)) {
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"], "invalid_client");
+    assert!(
+        body["error_description"]
+            .as_str()
+            .unwrap()
+            .contains("Register again"),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn an_unused_registration_stops_starting_authorizations_after_the_window() {
+    let dcr = Dcr::new().await;
+    let client = dcr.register("Muse", &[MUSE]).await;
+    skew(WINDOW - DAY);
+    assert_eq!(
+        dcr.authorize_status(&client, MUSE).await.0,
+        StatusCode::SEE_OTHER
+    );
+    skew(WINDOW + 1);
+    assert_expired(dcr.authorize_status(&client, MUSE).await);
+    // A fresh registration works at once.
+    let again = dcr.register("Muse", &[MUSE]).await;
+    assert_eq!(
+        dcr.authorize_status(&again, MUSE).await.0,
+        StatusCode::SEE_OTHER
+    );
+    skew(0);
+}
+
+#[tokio::test]
+async fn a_client_with_a_live_grant_keeps_working_past_the_window_and_across_restarts() {
+    let mut dcr = Dcr::new().await;
+    // Registered 29 days ago, so the grant is issued inside the window.
+    skew(-(WINDOW - DAY));
+    let client = dcr.register("Claude", &[CLAUDE]).await;
+    skew(0);
+    let body = dcr.grant(&client, CLAUDE).await;
+    let marker = dcr
+        .slots
+        .lock()
+        .unwrap()
+        .keys()
+        .filter(|key| key.starts_with("/dcr-client/"))
+        .count();
+    assert_eq!(marker, 1);
+
+    // Two days later the registration is 31 days old.
+    skew(2 * DAY);
+    dcr.restart();
+    let (status, _, refreshed) = dcr
+        .refresh(&client, body["refresh_token"].as_str().unwrap())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{refreshed}");
+    let (status, board) = dcr
+        .read_board(refreshed["access_token"].as_str().unwrap())
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(board["result"].is_object(), "{board}");
+    assert_eq!(
+        dcr.authorize_status(&client, CLAUDE).await.0,
+        StatusCode::SEE_OTHER
+    );
+    dcr.grant(&client, CLAUDE).await;
+
+    // Once every grant has passed its deadline, the marker no longer counts.
+    skew(WINDOW + 2 * DAY);
+    assert_expired(dcr.authorize_status(&client, CLAUDE).await);
+    skew(0);
+}
+
+#[tokio::test]
+async fn registrations_sealed_without_a_time_count_from_the_lifecycle_date() {
+    let dcr = Dcr::new().await;
+    let client = dcr::legacy_id_for_test(dcr.broker(), &[MUSE]);
+    let real = (dcr::now() as i64) - dcr::TEST_CLOCK_SKEW.with(std::cell::Cell::get);
+    let at = |offset: i64| dcr::LEGACY_ISSUED as i64 + offset - real;
+    skew(at(WINDOW - DAY));
+    assert_eq!(
+        dcr.authorize_status(&client, MUSE).await.0,
+        StatusCode::SEE_OTHER
+    );
+    skew(at(WINDOW + 1));
+    assert_expired(dcr.authorize_status(&client, MUSE).await);
+    skew(0);
+}
+
+#[tokio::test]
+async fn the_rate_limit_keys_only_on_cf_connecting_ip() {
+    let dcr = Dcr::new().await;
+    for n in 0..10 {
+        let (status, _, _) = dcr
+            .send(
+                Dcr::register_request("203.0.113.7")
+                    .header("x-forwarded-for", format!("198.51.100.{n}"))
+                    .header("true-client-ip", format!("198.51.100.{n}")),
+                json!({"redirect_uris":[MUSE]}).to_string(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED);
+    }
+    let (status, _, _) = dcr
+        .send(
+            Dcr::register_request("203.0.113.7").header("x-forwarded-for", "192.0.2.99"),
+            json!({"redirect_uris":[MUSE]}).to_string(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    // Without CF-Connecting-IP every request shares one bucket, whatever
+    // X-Forwarded-For says.
+    for n in 0..11 {
+        let (status, _, _) = dcr
+            .send(
+                axum::extract::Request::post("/oauth/register")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-forwarded-for", format!("198.51.100.{n}")),
+                json!({"redirect_uris":[MUSE]}).to_string(),
+            )
+            .await;
+        let expected = if n < 10 {
+            StatusCode::CREATED
+        } else {
+            StatusCode::TOO_MANY_REQUESTS
+        };
+        assert_eq!(status, expected, "{n}");
+    }
 }

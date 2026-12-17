@@ -655,6 +655,20 @@ async fn authorize(State(broker): State<Arc<Broker>>, RawQuery(raw): RawQuery) -
     if let Some(problem) = authorize_problem(&broker, &request) {
         return invalid_authorize(&problem);
     }
+    match dcr::stale(&broker, &request.client_id).await {
+        None => {}
+        Some(dcr::Stale::Expired) => {
+            let mut response = json_response(json!({
+                "error": "invalid_client",
+                "error_description": "This client registration expired unused. Register again at /oauth/register.",
+            }));
+            *response.status_mut() = StatusCode::BAD_REQUEST;
+            return no_store(response);
+        }
+        Some(dcr::Stale::Unavailable) => {
+            return error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable");
+        }
+    }
     if broker.upstream.selects_account() && request.account.is_none() {
         return if broker.scope == projects::SCOPE {
             projects::agent_account_page(&request)
@@ -1555,6 +1569,10 @@ async fn exchange(State(broker): State<Arc<Broker>>, headers: HeaderMap, body: B
             .create_connector(seed, &subject, &refresh.secret)
             .await
             .map_err(|_| failed(Stage::ConnectorStore))?;
+        // Best effort: a refresh writes the marker again.
+        if dcr::mark_active(&broker, &client, deadline).await.is_err() {
+            eprintln!("projects: could not record a registered client's grant");
+        }
         let restored = match refresh.invitation.clone() {
             Some(invitation) => {
                 broker
@@ -1738,6 +1756,9 @@ async fn renew_connector(broker: &Broker, client: String, token: Option<String>)
         else {
             return Err(invalid());
         };
+        if dcr::mark_active(broker, &client, deadline).await.is_err() {
+            eprintln!("projects: could not record a registered client's grant");
+        }
         store.grants.retain(|_, grant| !same_family(grant));
         let login = VerifiedLogin {
             did: did.as_str().into(),
