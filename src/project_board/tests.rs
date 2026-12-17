@@ -1247,6 +1247,7 @@ async fn agent_guide_crafts_are_pinned_human_edited_and_served_by_role() {
     assert!(capped.contains("Call get_agent_guide for the full text."));
     assert!(!capped.contains("## Your role"));
 }
+
 #[test]
 fn store_lets_only_the_owner_edit_guide_crafts() {
     let mut crew = crew();
