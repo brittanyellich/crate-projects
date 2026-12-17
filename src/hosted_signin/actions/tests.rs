@@ -634,6 +634,9 @@ async fn service_auth_is_checked_before_anything_else() {
         "iat over 30 s ahead",
         token(&signer.k256, "ES256K", future_iat),
     ));
+    let mut min_iat = claims(AGENT, "read_board", now, "b11");
+    min_iat["iat"] = json!(i64::MIN);
+    cases.push(("iat at i64::MIN", token(&signer.k256, "ES256K", min_iat)));
     let mut long_from_iat = claims(AGENT, "read_board", now - 100, "b5");
     long_from_iat["exp"] = json!(now + 250);
     cases.push((
