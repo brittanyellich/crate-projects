@@ -8,9 +8,18 @@
   "containers": [{
     "class_name": "ProjectsContainer",
     "scheduling_policy": "durable_object",
-    "images": {"base": {"dockerfile": "./Dockerfile"}}
+    "images": {"base": {"dockerfile": "./Dockerfile"}},
+    "observability": {"logs": {"enabled": false}}
   }],
   "durable_objects": {"bindings": [{"name": "PROJECTS", "class_name": "ProjectsContainer"}]},
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1,
+    "redact_query_string": true,
+    "logs": {"enabled": true, "head_sampling_rate": 1, "invocation_logs": false, "persist": true},
+    "traces": {"enabled": false},
+    "issues": {"enabled": false}
+  },
   "migrations": [{"tag": "v1", "new_sqlite_classes": ["ProjectsContainer"]}],
   "vars": {
     "PROJECTS_PDS": "https://pds.crate.social",
