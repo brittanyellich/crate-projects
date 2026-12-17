@@ -40,6 +40,10 @@ struct Consent {
     wrong_subject: bool,
     scope_override: Option<String>,
     authorization_server: Option<&'static str>,
+    /// The PDS the personal account's DID document names, if not `PDS`.
+    personal_pds: Option<&'static str>,
+    /// Origins of every XRPC call, in order.
+    xrpc_hosts: Vec<String>,
     normalize_space_scope: bool,
     pending_apps: HashMap<String, (String, String, String)>,
     approved_apps: HashMap<String, String>,
@@ -60,11 +64,23 @@ impl HttpClient for SyntheticPds {
         request: PdsRequest<Vec<u8>>,
     ) -> Result<PdsResponse<Vec<u8>>, Box<dyn std::error::Error + Send + Sync>> {
         let url = Url::parse(&request.uri().to_string())?;
+        if url.path().starts_with("/xrpc/") {
+            self.0.lock().unwrap().xrpc_hosts.push(format!(
+                "{}{}",
+                url.origin().ascii_serialization(),
+                url.path()
+            ));
+        }
         let value = match url.path() {
             path if url.host_str() == Some("plc.directory") => {
                 let did = path.trim_start_matches('/');
                 assert!(did == DID || did == OTHER_DID || did == projects_browser::PERSONAL_DID);
-                json!({"id":did, "alsoKnownAs":self.0.lock().unwrap().handle_aliases, "service":[{"id":"#atproto_pds","type":"AtprotoPersonalDataServer","serviceEndpoint":PDS}]})
+                let consent = self.0.lock().unwrap();
+                let pds = consent
+                    .personal_pds
+                    .filter(|_| did == projects_browser::PERSONAL_DID)
+                    .unwrap_or(PDS);
+                json!({"id":did, "alsoKnownAs":consent.handle_aliases, "service":[{"id":"#atproto_pds","type":"AtprotoPersonalDataServer","serviceEndpoint":pds}]})
             }
             "/xrpc/com.atproto.identity.resolveHandle" => {
                 assert_eq!(url.host_str(), Some("fixture-pds.example"));
@@ -79,7 +95,7 @@ impl HttpClient for SyntheticPds {
             }
             "/.well-known/oauth-protected-resource" => {
                 let server = self.0.lock().unwrap().authorization_server.unwrap_or(PDS);
-                json!({"resource":PDS,"authorization_servers":[server],"scopes_supported":["atproto"]})
+                json!({"resource":url.origin().ascii_serialization(),"authorization_servers":[server],"scopes_supported":["atproto"]})
             }
             "/.well-known/oauth-authorization-server" => {
                 let server = self.0.lock().unwrap().authorization_server.unwrap_or(PDS);
@@ -983,6 +999,7 @@ fn start_budget_recovers_after_window_and_expired_pending_entries() {
             index.to_string(),
             Pending {
                 draft: None,
+                workspace: None,
                 expires: now,
                 request: Authorize {
                     response_type: "code".into(),

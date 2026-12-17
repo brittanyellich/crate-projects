@@ -2454,3 +2454,268 @@ async fn create_space_keeps_the_durable_browser_session_across_restart() {
     drop(child);
     issuer_server.abort();
 }
+
+/// First load right after sign-in, before any session restore: an owner on
+/// another PDS gets a Space runtime pinned to the PDS its DID document names,
+/// with tokens from a separate entryway; a Crate owner keeps the Crate pin.
+#[tokio::test]
+async fn first_load_after_sign_in_uses_the_actors_bound_pds() {
+    const ACTOR_PDS: &str = "https://actor-pds.example";
+    const ENTRYWAY: &str = "https://entryway.example";
+    for external in [false, true] {
+        let fixture = Fixture::new();
+        {
+            let mut consent = fixture.pds.0.lock().unwrap();
+            consent.returning_projects = true;
+            if external {
+                consent.personal_pds = Some(ACTOR_PDS);
+                consent.authorization_server = Some(ENTRYWAY);
+            }
+        }
+        let space = ProjectsSpace::new(
+            DID,
+            "projects",
+            PDS,
+            std::collections::BTreeMap::from([(
+                DID.into(),
+                Profile {
+                    role: Role::Human,
+                    label: "Owner".into(),
+                },
+            )]),
+        )
+        .unwrap();
+        let browsers = BrowserSessions::open_worker_browser(
+            fixture.encryption.path().into(),
+            Url::parse(PDS).unwrap(),
+            &format!("{HOST}{}", projects::BROWSER_METADATA),
+            vec!["atproto".into(), space.scope()],
+            vec!["atproto".into(), projects::spaces_scope(false)],
+        )
+        .unwrap();
+        let projects = ProjectsUpstream {
+            upstream: pds::PdsLogin::new(HOST, DID, PDS, fixture.signing.path().to_str().unwrap())
+                .unwrap()
+                .with_transport(fixture.pds.clone())
+                .open_members_for_test(),
+            space,
+            browsers: Some(browsers),
+            policy_slot: None,
+        };
+        let meta = projects.projects_spaces_metadata(false).unwrap();
+        fixture.pds.0.lock().unwrap().approved_apps.insert(
+            meta["client_id"].as_str().unwrap().into(),
+            meta["scope"].as_str().unwrap().into(),
+        );
+        let flow = projects
+            .start_browser_for("personal.fixture.example".into(), false)
+            .await
+            .unwrap();
+        assert_eq!(flow.issuer, if external { ENTRYWAY } else { PDS });
+        let login = (flow.finish)(atrium_oauth::CallbackParams {
+            code: "synthetic-pds-code".into(),
+            state: Some(flow.state),
+            iss: Some(flow.issuer.clone()),
+        })
+        .await
+        .unwrap();
+        let grant = login.project.unwrap();
+        let expected = if external { ACTOR_PDS } else { PDS };
+        assert_eq!(grant.space_pds().trim_end_matches('/'), expected);
+        assert_eq!(
+            grant
+                .actor_pds
+                .as_ref()
+                .map(|url| url.as_str().trim_end_matches('/')),
+            Some(expected)
+        );
+        // The Crate PDS answers handle resolution only; it carries none of
+        // this owner's Space or repo traffic.
+        let calls = fixture.pds.0.lock().unwrap().xrpc_hosts.clone();
+        if external {
+            assert!(
+                calls.iter().all(|call| !call.starts_with(PDS)
+                    || call.ends_with("/com.atproto.identity.resolveHandle")),
+                "{calls:?}"
+            );
+        }
+    }
+}
+
+/// The agent-policy step is optional. Declined or refused by the server, it
+/// returns to the boards with the session intact,
+/// including across a restart.
+#[tokio::test]
+async fn optional_policy_step_failure_keeps_the_board_and_session() {
+    let fixture = Fixture::new();
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()
+        .unwrap();
+    let (base, server) = fixture.start().await;
+    let owner = sign_in(&http, &base, &fixture.pds).await;
+    for outcome in ["access_denied", "invalid_scope"] {
+        let start = http
+            .post(format!("{base}/auth/policy"))
+            .header(header::ORIGIN, HOST)
+            .header(header::COOKIE, &owner)
+            .send()
+            .await
+            .unwrap();
+        let binding = start.headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        let state = fixture.pds.0.lock().unwrap().state.clone();
+        let callback = upstream_error(&http, &base, &binding, &state, outcome).await;
+        assert_eq!(callback.status(), StatusCode::SEE_OTHER, "{outcome}");
+        assert_eq!(
+            callback.headers()[header::LOCATION],
+            format!("{HOST}/?agent_access=skipped"),
+            "{outcome}"
+        );
+        assert!(
+            !set_cookies(&callback)
+                .iter()
+                .any(|value| value.starts_with("__Host-projects-browser=")),
+            "{outcome}"
+        );
+        check_board(&http, &base, &owner).await;
+    }
+    server.abort();
+    let _ = server.await;
+    let (issuer, issuer_server) = serve_child_pds(fixture.pds.clone()).await;
+    let (base, child) = start_returning_child(&fixture, &issuer).await;
+    check_board(&http, &base, &owner).await;
+    drop(child);
+    issuer_server.abort();
+}
+
+#[test]
+fn skipped_policy_redirect_keeps_only_a_valid_workspace_key_on_this_origin() {
+    let fixture = Fixture::new();
+    let broker = fixture_broker(
+        fixture.directory.path(),
+        fixture.encryption.path(),
+        fixture.signing.path(),
+        fixture.pds.clone(),
+        &[DID],
+        true,
+    );
+    let location = |workspace: Option<&str>| {
+        let response = projects::policy_skipped(&broker, workspace);
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        response.headers()[header::LOCATION]
+            .to_str()
+            .unwrap()
+            .to_owned()
+    };
+    let key = "workspace-0123456789abcdef0123456789abcdef";
+    assert_eq!(
+        location(Some(key)),
+        format!("{HOST}/?space={key}&agent_access=skipped")
+    );
+    assert_eq!(location(None), format!("{HOST}/?agent_access=skipped"));
+    for hostile in [
+        "//evil.example",
+        "https://evil.example",
+        "workspace-0123456789ABCDEF0123456789abcdef",
+        "workspace-0123456789abcdef0123456789abcde",
+        "workspace-0123456789abcdef0123456789abcdef&x=1",
+        "projects",
+        "",
+    ] {
+        let target = location(Some(hostile));
+        assert_eq!(target, format!("{HOST}/?agent_access=skipped"), "{hostile}");
+        assert_eq!(
+            Url::parse(&target).unwrap().origin(),
+            Url::parse(HOST).unwrap().origin()
+        );
+    }
+}
+
+/// Declining the policy consent returns to the workspace the verified grant
+/// is for; a main-Space or non-workspace grant gets no key.
+#[tokio::test]
+async fn declined_workspace_policy_consent_returns_to_that_workspace() {
+    let fixture = Fixture::new();
+    let broker = fixture_broker(
+        fixture.directory.path(),
+        fixture.encryption.path(),
+        fixture.signing.path(),
+        fixture.pds.clone(),
+        &[DID],
+        true,
+    );
+    let key = "workspace-0123456789abcdef0123456789abcdef";
+    let configured = ProjectsSpace::new(
+        DID,
+        "projects",
+        PDS,
+        std::collections::BTreeMap::from([(
+            DID.into(),
+            Profile {
+                role: Role::Human,
+                label: "Owner".into(),
+            },
+        )]),
+    )
+    .unwrap();
+    let sessions = tempfile::tempdir().unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(sessions.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let slot = BrowserSessions::open(
+        sessions.path().into(),
+        fixture.encryption.path().into(),
+        Url::parse(PDS).unwrap(),
+        &format!("{HOST}{}", projects::BROWSER_METADATA),
+        vec!["atproto".into(), configured.scope()],
+    )
+    .unwrap()
+    .slot(&nonce())
+    .unwrap();
+    let decline = |space: Arc<ProjectsSpace>, slot: Option<_>| {
+        let mut grant = projects_space::ProjectGrant::offline_owner(space);
+        grant.selected_policy_slot = slot;
+        let login = VerifiedLogin {
+            did: DID.into(),
+            goals: None,
+            weekly: None,
+            weekly_setup: None,
+            project: Some(grant),
+            rhythms: None,
+            weekly_session: None,
+            rhythm_agent: None,
+        };
+        let broker = &broker;
+        async move {
+            let response = projects::complete_policy(broker, login, false).await;
+            assert_eq!(response.status(), StatusCode::SEE_OTHER);
+            assert!(!response.headers().contains_key(header::SET_COOKIE));
+            response.headers()[header::LOCATION]
+                .to_str()
+                .unwrap()
+                .to_owned()
+        }
+    };
+    let workspace = configured.sibling(DID, key, PDS, "Owner".into()).unwrap();
+    assert_eq!(
+        decline(workspace.clone(), Some(slot.clone())).await,
+        format!("{HOST}/?space={key}&agent_access=skipped")
+    );
+    // No workspace policy slot: the main Space's policy, no key.
+    assert_eq!(
+        decline(workspace, None).await,
+        format!("{HOST}/?agent_access=skipped")
+    );
+    assert_eq!(
+        decline(configured, Some(slot)).await,
+        format!("{HOST}/?agent_access=skipped")
+    );
+}

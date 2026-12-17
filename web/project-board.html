@@ -1032,6 +1032,16 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
     }
   }
 
+  // The optional agent-access step was skipped after sign-in or Space
+  // creation: say so once, then drop only that parameter from the URL.
+  function takeAgentAccessNotice() {
+    const url = new URL(location.href);
+    if (url.searchParams.get('agent_access') !== 'skipped') return;
+    url.searchParams.delete('agent_access');
+    history.replaceState(history.state, '', url.pathname + url.search + url.hash);
+    showStatus('Your board is ready. Optional agent access wasn’t turned on; you can enable it later.', true);
+  }
+
   const params = new URLSearchParams(location.search);
   if (params.get('agents') === 'on') {
     element('agents-notice').hidden = false;
@@ -2559,6 +2569,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
         active.board = listing.boards.find(board => board.id === requested)?.id ?? listing.boards[0].id;
         const loaded = await refresh();
         if (oauth && loaded) element('oauth').hidden = true;
+        if (loaded) takeAgentAccessNotice();
       } else {
         if (oauth && active.canCreateSpace) {
           element('oauth').hidden = true;

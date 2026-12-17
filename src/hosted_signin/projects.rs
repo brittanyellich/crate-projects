@@ -632,18 +632,20 @@ impl<T: atrium_xrpc::HttpClient + Clone + Send + Sync + 'static> ProjectsUpstrea
             if (manage_members || policy) && actor != space.space.space_did {
                 return Err(());
             }
+            let parent = space.clone();
+            let label = if account.starts_with("did:") || account.len() > 120 {
+                actor
+            } else {
+                account.trim_start_matches('@')
+            }
+            .to_owned();
             let space = if use_personal {
-                let label = if account.starts_with("did:") || account.len() > 120 {
-                    actor
-                } else {
-                    account.trim_start_matches('@')
-                };
                 space
                     .sibling(
                         actor,
                         space.space.space_key.as_str(),
                         browser_pds.as_deref().ok_or(())?,
-                        label.into(),
+                        label.clone(),
                     )
                     .map_err(|_| ())?
             } else {
@@ -724,6 +726,24 @@ impl<T: atrium_xrpc::HttpClient + Clone + Send + Sync + 'static> ProjectsUpstrea
                 finish: Box::new(move |params| {
                     Box::pin(async move {
                         let (did, session) = (txn.finish)(params).await?;
+                        // An actor on another PDS reads its own Space there,
+                        // pinned to the PDS its DID document names (verified
+                        // by the transaction), as the restore path does.
+                        let space = if use_personal
+                            && browser_pds.as_deref().is_none_or(|configured| {
+                                super::endpoint(configured).ok() != Some(txn.pds.clone())
+                            }) {
+                            parent
+                                .sibling(
+                                    did.as_str(),
+                                    space.space.space_key.as_str(),
+                                    txn.pds.as_str(),
+                                    label,
+                                )
+                                .map_err(|_| ())?
+                        } else {
+                            space
+                        };
                         let mut grant = space.bind(did.clone(), setup, !browser, session).await?;
                         grant.actor_pds = Some(txn.pds.clone());
                         grant.manage_members = manage_members;
@@ -1727,7 +1747,13 @@ pub(super) async fn complete_policy(
     allow: bool,
 ) -> Response {
     if !allow {
-        return cancel(broker);
+        // Only a workspace policy grant names its own (verified) Space.
+        let workspace = login
+            .project
+            .as_ref()
+            .filter(|grant| grant.is_owner() && grant.selected_policy_slot.is_some())
+            .and_then(|grant| grant.workspace_key());
+        return policy_skipped(broker, workspace);
     }
     let Some(project) = login.project.filter(|grant| {
         grant.is_owner() && (grant.actor == broker.operator || grant.selected_policy_slot.is_some())
@@ -1986,6 +2012,32 @@ fn same_origin(broker: &Broker, headers: &HeaderMap) -> bool {
 
 fn browser_cookie(token: &str, age: u64) -> String {
     format!("{COOKIE}={token}; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age={age}")
+}
+
+/// Back to the boards without touching the session cookie, noting that the
+/// optional agent access was not granted.
+pub(super) fn policy_skipped(broker: &Broker, workspace: Option<&str>) -> Response {
+    let mut location = format!("{}/?", broker.issuer);
+    if let Some(key) = workspace.filter(|key| owned_workspace_key(key)) {
+        location.push_str(&format!("space={key}&"));
+    }
+    location.push_str("agent_access=skipped");
+    let mut response = StatusCode::SEE_OTHER.into_response();
+    response.headers_mut().insert(
+        header::LOCATION,
+        header::HeaderValue::from_str(&location).expect("issuer is a valid header value"),
+    );
+    response
+}
+
+/// A generated owned-workspace key (`workspace-` and 32 lowercase hex).
+fn owned_workspace_key(key: &str) -> bool {
+    key.strip_prefix("workspace-").is_some_and(|hex| {
+        hex.len() == 32
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
 }
 
 pub(super) fn cancel(broker: &Broker) -> Response {

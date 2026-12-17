@@ -96,3 +96,24 @@ test('the status filter still updates lanes and pills', async () => {
   assert.deepEqual(pills.map(pill => pill.attrs['aria-pressed']), ['false', 'false', 'true']);
   assert.match(mainScript, /statusFilter = button\.dataset\.status;\n\s+showFilterStatus\(\);/);
 });
+
+test('a skipped agent-access step shows one notice and strips only its parameter', async () => {
+  const {runInNewContext} = await import('node:vm');
+  const status = {textContent: '', dataset: {}};
+  const replaced = [];
+  const context = {
+    status, setTimeout: () => 0, clearTimeout, URL,
+    location: {href: 'https://project.crate.social/?space=workspace-abc&agent_access=skipped&view=list#card-7'},
+    history: {state: null, replaceState: (_, __, url) => replaced.push(url)},
+  };
+  runInNewContext(`let statusTimer;\n${topLevelFunction('showStatus')}\n${topLevelFunction('takeAgentAccessNotice')}`, context);
+  context.takeAgentAccessNotice();
+  assert.equal(status.textContent, 'Your board is ready. Optional agent access wasn’t turned on; you can enable it later.');
+  assert.deepEqual(replaced, ['/?space=workspace-abc&view=list#card-7']);
+  context.location.href = 'https://project.crate.social/?space=workspace-abc';
+  status.textContent = '';
+  context.takeAgentAccessNotice();
+  assert.equal(status.textContent, '');
+  assert.equal(replaced.length, 1);
+  assert.match(mainScript, /if \(loaded\) takeAgentAccessNotice\(\);/);
+});
