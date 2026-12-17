@@ -300,9 +300,14 @@ impl ProjectsSpace {
         pds: &str,
         label: String,
     ) -> Result<Arc<Self>, String> {
-        if super::endpoint(pds)? != super::endpoint(&self.pds)? {
-            return Err("Projects Space must use the configured PDS".into());
-        }
+        // The configured PDS keeps its exact pin. Another PDS is only ever
+        // the actor's bound PDS, verified at sign-in against its DID document.
+        let sync = if super::endpoint(pds)? == super::endpoint(&self.pds)? {
+            self.sync.clone()
+        } else {
+            self.sync
+                .for_bound_authority(super::endpoint(pds)?.as_str())?
+        };
         Self::new_with_transport(
             authority,
             key,
@@ -315,7 +320,7 @@ impl ProjectsSpace {
                 },
             )]),
             self.plc.clone(),
-            self.sync.clone().without_projects_snapshot_ingress(),
+            sync.without_projects_snapshot_ingress(),
             self.saved_policy.clone(),
             self.index.clone(),
         )
@@ -2128,6 +2133,43 @@ mod tests {
         })
     }
 
+    #[test]
+    fn sibling_on_the_bound_actor_pds_is_pinned_to_that_pds() {
+        let configured = ProjectsSpace::new(
+            authority(),
+            "projects",
+            "https://pds.example",
+            profile(Role::Human),
+        )
+        .unwrap();
+        let key = "workspace-0123456789abcdef0123456789abcdef";
+        let same = configured
+            .sibling(authority(), key, "https://pds.example", "Owner".into())
+            .unwrap();
+        assert_eq!(same.pds, "https://pds.example");
+        let actor = configured
+            .sibling(
+                authority(),
+                key,
+                "https://actor-pds.example",
+                "Owner".into(),
+            )
+            .unwrap();
+        assert_eq!(actor.pds, "https://actor-pds.example");
+        for refused in [
+            "http://actor-pds.example",
+            "https://127.0.0.1",
+            "https://pds.internal",
+        ] {
+            assert!(
+                configured
+                    .sibling(authority(), key, refused, "Owner".into())
+                    .is_err(),
+                "{refused}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn saved_owner_policy_survives_a_simulated_restart() {
         let key = "workspace-0123456789abcdef0123456789abcdef";
@@ -3167,7 +3209,9 @@ mod tests {
         )
         .unwrap();
         let key = "workspace-0123456789abcdef0123456789abcdef";
-        assert!(
+        // A bound actor PDS gets its own pinned runtime (see
+        // sibling_on_the_bound_actor_pds_is_pinned_to_that_pds).
+        assert_eq!(
             space
                 .sibling(
                     authority(),
@@ -3175,7 +3219,9 @@ mod tests {
                     "https://other-pds.example",
                     "Owner".into()
                 )
-                .is_err()
+                .unwrap()
+                .pds,
+            "https://other-pds.example"
         );
         let uri = format!("at:space/{}/{SPACE_TYPE}/{key}", authority());
         let repository = Arc::new(std::sync::Mutex::new((false, None::<Value>)));

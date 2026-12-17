@@ -104,6 +104,25 @@ impl SharedSync {
         Ok(self)
     }
 
+    /// A copy pinned to another Space owner's verified PDS (the actor's
+    /// bound PDS from sign-in). The configured authority keeps its pin; any
+    /// other origin must be a bare public HTTPS origin, is reached only
+    /// through the public-only client, and every exchange still checks that
+    /// the owner's DID document resolves to exactly this origin.
+    pub fn for_bound_authority(&self, origin: &str) -> Result<Self, String> {
+        let origin = https_origin(origin)?;
+        if origin == self.authority_origin {
+            return Ok(self.clone());
+        }
+        crate::net_guard::public_origin(origin.as_str())?;
+        let mut sync = self.clone();
+        sync.http = crate::net_guard::public_space_client(Duration::from_secs(20))?;
+        sync.projects_snapshot_http = None;
+        sync.origins = BTreeSet::from([origin.clone()]);
+        sync.authority_origin = origin;
+        Ok(sync)
+    }
+
     pub fn without_projects_snapshot_ingress(mut self) -> Self {
         self.projects_snapshot_http = None;
         self

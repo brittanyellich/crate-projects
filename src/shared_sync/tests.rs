@@ -942,3 +942,181 @@ async fn failed_space_credential_exchange_records_only_allowlisted_diagnostics()
     );
     server.abort();
 }
+
+#[test]
+fn bound_authority_keeps_the_configured_pin_and_guards_other_owners() {
+    let crate_pds = "https://crate-pds.example";
+    let sync = SharedSync::new(crate_pds, crate_pds, &[]).unwrap();
+    let same = sync.for_bound_authority(&format!("{crate_pds}/")).unwrap();
+    assert_eq!(same.authority_origin, sync.authority_origin);
+    assert_eq!(same.origins, sync.origins);
+
+    let actor = sync
+        .for_bound_authority("https://actor-pds.example/")
+        .unwrap();
+    assert_eq!(
+        actor.authority_origin.as_str(),
+        "https://actor-pds.example/"
+    );
+    // Only the bound owner PDS is approved; the Crate PDS is not its authority.
+    assert_eq!(
+        actor.origins,
+        BTreeSet::from([Url::parse("https://actor-pds.example/").unwrap()])
+    );
+    assert!(actor.projects_snapshot_http.is_none());
+    for refused in [
+        "http://actor-pds.example/",
+        "https://127.0.0.1/",
+        "https://10.0.0.8/",
+        "https://[::1]/",
+        "https://pds.localhost/",
+        "https://pds.internal/",
+        "https://actor-pds.example/path",
+    ] {
+        assert!(sync.for_bound_authority(refused).is_err(), "{refused}");
+    }
+}
+
+#[tokio::test]
+async fn bound_authority_rejects_an_owner_whose_did_resolves_elsewhere() {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let directory = Url::parse(&format!("http://{}/plc/", listener.local_addr().unwrap())).unwrap();
+    let router = Router::new().route(
+        "/plc/{did}",
+        get(|Path(did): Path<String>| async move {
+            Json(json!({
+                "id": did,
+                "service": [{"id": "#atproto_pds", "type": "AtprotoPersonalDataServer",
+                    "serviceEndpoint": "https://other-pds.example"}],
+            }))
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let mut sync = SharedSync::new(
+        "https://crate-pds.example",
+        "https://crate-pds.example",
+        &[],
+    )
+    .unwrap()
+    .for_bound_authority("https://actor-pds.example/")
+    .unwrap();
+    sync.http = reqwest::Client::builder().no_proxy().build().unwrap();
+    sync.plc_directory = directory;
+    let space = SpaceUri::parse(&space_uri()).unwrap();
+    let refused = sync
+        .projects_credential(&space, "delegation")
+        .await
+        .unwrap_err();
+    assert!(
+        refused.contains("outside the approved origins") || refused.contains("differs"),
+        "{refused}"
+    );
+    server.abort();
+}
+
+/// A cross-PDS owner's Space credential is exchanged with the owner's own
+/// PDS, never with the Crate PDS. Three distinct servers: the actor PDS, the
+/// Crate PDS and the directory that resolves the owner's DID.
+#[tokio::test]
+async fn bound_authority_exchanges_the_credential_with_the_actor_pds_only() {
+    #[derive(Clone)]
+    struct Pds {
+        exchanges: Arc<Mutex<usize>>,
+        signing_key: Arc<atproto_identity::key::KeyData>,
+    }
+    async fn authorize(State(pds): State<Pds>, Json(body): Json<Value>) -> Json<Value> {
+        *pds.exchanges.lock().unwrap() += 1;
+        assert_eq!(body["delegationToken"], "delegation");
+        let minted = create_space_credential(
+            OWNER,
+            &SpaceUri::parse(&space_uri()).unwrap(),
+            body["credentialKey"].as_str().unwrap(),
+            None,
+            &pds.signing_key,
+            60,
+        )
+        .unwrap();
+        Json(json!({"credential": minted.token}))
+    }
+    async fn serve(router: Router) -> (Url, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let origin = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        (
+            origin,
+            tokio::spawn(async move { axum::serve(listener, router).await.unwrap() }),
+        )
+    }
+    let pds = || Pds {
+        exchanges: Arc::default(),
+        signing_key: Arc::new(generate_key(KeyType::P256Private).unwrap()),
+    };
+    let (actor, crate_pds) = (pds(), pds());
+    let route = |state: Pds| {
+        Router::new()
+            .route(
+                "/xrpc/com.atproto.space.authorizeSpaceSync",
+                post(authorize),
+            )
+            .with_state(state)
+    };
+    let (actor_origin, actor_server) = serve(route(actor.clone())).await;
+    let (crate_origin, crate_server) = serve(route(crate_pds.clone())).await;
+    let endpoint = actor_origin.to_string();
+    let (directory, directory_server) = serve(Router::new().route(
+        "/plc/{did}",
+        get(move |Path(did): Path<String>| {
+            let endpoint = endpoint.clone();
+            async move {
+                Json(json!({"id": did, "service": [{"id": "#atproto_pds",
+                    "type": "AtprotoPersonalDataServer", "serviceEndpoint": endpoint}]}))
+            }
+        }),
+    ))
+    .await;
+    assert!(actor_origin != crate_origin && crate_origin != directory);
+
+    // Production construction: the Crate pin plus the actor's bound PDS.
+    let bound = SharedSync::new(
+        "https://crate-pds.example",
+        "https://crate-pds.example",
+        &[],
+    )
+    .unwrap()
+    .for_bound_authority("https://actor-pds.example/")
+    .unwrap();
+    assert_eq!(bound.origins.len(), 1);
+    // Loopback test servers cannot be HTTPS public origins, so only the
+    // transport is redirected to them; the pin shape stays the same.
+    let mut sync = bound.clone();
+    sync.http = reqwest::Client::builder().no_proxy().build().unwrap();
+    sync.origins = BTreeSet::from([actor_origin.clone()]);
+    sync.authority_origin = actor_origin;
+    sync.plc_directory = directory.join("./plc/").unwrap();
+
+    let space = SpaceUri::parse(&space_uri()).unwrap();
+    sync.projects_credential(&space, "delegation")
+        .await
+        .unwrap();
+    assert_eq!(*actor.exchanges.lock().unwrap(), 1);
+    assert_eq!(*crate_pds.exchanges.lock().unwrap(), 0);
+
+    // The same owner through a Crate-pinned runtime is refused before any
+    // exchange: its DID resolves to the actor PDS, not the pinned authority.
+    let mut pinned = sync.clone();
+    pinned.origins = BTreeSet::from([crate_origin.clone()]);
+    pinned.authority_origin = crate_origin;
+    assert!(
+        pinned
+            .projects_credential(&space, "delegation")
+            .await
+            .is_err()
+    );
+    assert_eq!(*crate_pds.exchanges.lock().unwrap(), 0);
+    for server in [actor_server, crate_server, directory_server] {
+        server.abort();
+    }
+}

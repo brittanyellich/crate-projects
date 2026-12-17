@@ -441,7 +441,7 @@ impl<T: atrium_xrpc::HttpClient + Clone + Send + Sync + 'static> Upstream for Pr
         let owned_upstream = self.spaces_client(false);
         let space = self.space.clone();
         Box::pin(async move {
-            let (did, owned_spaces) = {
+            let (did, owned_spaces, bound_pds) = {
                 let _lock = slot.lock().await;
                 if slot.has_outdated_scopes().await {
                     eprintln!(
@@ -450,10 +450,16 @@ impl<T: atrium_xrpc::HttpClient + Clone + Send + Sync + 'static> Upstream for Pr
                     let _ = slot.remove().await;
                     return Err(BoardError::Reauthorize);
                 }
-                slot.browser_identity()
+                let (did, owned) = slot
+                    .browser_identity()
                     .await
                     .map_err(crate::stage_error!(BrowserSessionDecode))?
-                    .ok_or(BoardError::Unauthorized)?
+                    .ok_or(BoardError::Unauthorized)?;
+                let bound = slot
+                    .bound_pds()
+                    .await
+                    .map_err(crate::stage_error!(BrowserSessionDecode))?;
+                (did, owned, bound)
             };
             let actor = did.as_str().to_owned();
             let upstream = if owned_spaces {
@@ -470,7 +476,10 @@ impl<T: atrium_xrpc::HttpClient + Clone + Send + Sync + 'static> Upstream for Pr
                     space
                 }
                 None if owned_spaces => {
-                    let pds = upstream.browser_pds_origin().ok_or(BoardError::Storage)?;
+                    let pds = match bound_pds {
+                        Some(pds) => pds.to_string(),
+                        None => upstream.browser_pds_origin().ok_or(BoardError::Storage)?,
+                    };
                     space
                         .sibling(&actor, space.space.space_key.as_str(), &pds, actor.clone())
                         .map_err(|_| BoardError::Unauthorized)?
