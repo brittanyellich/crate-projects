@@ -2063,6 +2063,37 @@ async fn cross_pds_browser_session_is_bound_to_the_actors_resolved_pds() {
         );
     }
 
+    // A session bound to the actor's PDS accepts only that audience: a token
+    // for the configured PDS is refused on save and on refresh.
+    let mut crate_audience = seed.clone();
+    crate_audience.token_set.aud = PDS.into();
+    let bound = || {
+        store
+            .slot(&cookie)
+            .unwrap()
+            .with_actor_pds(Url::parse(ALT_PDS).unwrap())
+    };
+    let error = store
+        .slot(&nonce())
+        .unwrap()
+        .with_actor_pds(Url::parse(ALT_PDS).unwrap())
+        .create(crate_audience.clone(), &subject)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+    use atrium_common::store::Store as _;
+    // Refreshing through the saved record keeps its binding even when the
+    // slot was reopened without one.
+    for slot in [bound(), store.slot(&cookie).unwrap()] {
+        let error = slot
+            .set(subject.clone(), crate_audience.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(slot.subject().await.unwrap(), Some(subject.clone()));
+    }
+    bound().set(subject.clone(), seed.clone()).await.unwrap();
+
     // A Crate PDS session saved without a bound PDS still loads.
     let mut crate_seed = seed.clone();
     crate_seed.token_set.aud = PDS.into();

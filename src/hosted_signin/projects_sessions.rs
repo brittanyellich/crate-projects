@@ -364,8 +364,7 @@ impl Slot {
                     || (issuer.path() == "/"
                         && crate_projects::net_guard::public_origin(issuer.as_str()).is_ok())
             })
-            && (audience.as_ref() == Some(&self.storage.pds)
-                || (audience.is_some() && audience.as_ref() == pds))
+            && audience.as_ref() == Some(pds.unwrap_or(&self.storage.pds))
             && (self.is_owned_browser_session(session)
                 || crate::oauth_scopes::same_scopes(
                     self.storage.scopes.iter().map(String::as_str),
