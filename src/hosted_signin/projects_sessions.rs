@@ -93,8 +93,22 @@ enum Backend {
 
 const POLICY_ENDPOINT: &str = "http://projects-policy-store.internal/grant";
 
+/// A registered (DCR) client's sealed "has a live grant" marker, committed by
+/// the Worker in the same storage transaction as the client's connector grant.
+pub(super) struct ActiveMarker {
+    /// base64url(sha256(client_id)), the `/dcr-client/<id>` slot.
+    pub(super) id: String,
+    pub(super) key: LessSafeKey,
+    pub(super) aad: Vec<u8>,
+}
+
+const STORE_ORIGIN: &str = "http://projects-policy-store.internal";
+
 #[derive(Clone)]
 pub(super) struct Slot {
+    /// Set for DCR clients: connector grants are then only written together
+    /// with the marker, through `/connector-commit`, never one without the other.
+    active_marker: Option<Arc<ActiveMarker>>,
     storage: Arc<Storage>,
     id: String,
     worker_endpoint: Option<String>,
@@ -304,6 +318,7 @@ impl BrowserSessions {
         .map_err(io::Error::other)?;
         let id = URL_SAFE_NO_PAD.encode(fingerprint(binding.family));
         Ok(Slot {
+            active_marker: None,
             storage: store.0,
             worker_endpoint: Some(format!(
                 "http://projects-policy-store.internal/connector-session/{id}"
@@ -329,6 +344,7 @@ impl BrowserSessions {
     pub(super) fn owner_policy_slot(&self, space: &str, scoped: bool) -> Slot {
         let id = format!("policy-{}", URL_SAFE_NO_PAD.encode(fingerprint(space)));
         Slot {
+            active_marker: None,
             storage: self.0.clone(),
             worker_endpoint: scoped.then(|| format!("{POLICY_ENDPOINT}/{id}")),
             worker_version: Default::default(),
@@ -343,6 +359,7 @@ impl BrowserSessions {
             let worker_endpoint = matches!(self.0.backend, Backend::Worker { .. })
                 .then(|| format!("http://projects-policy-store.internal/browser-session/{id}"));
             Slot {
+                active_marker: None,
                 storage: self.0.clone(),
                 id,
                 worker_endpoint,
@@ -450,6 +467,94 @@ impl Slot {
             return locks[usize::from(digest[0]) % STRIPES].lock().await;
         }
         self.storage.operations.lock().await
+    }
+
+    pub(super) fn with_active_marker(mut self, marker: Option<ActiveMarker>) -> Self {
+        self.active_marker = marker.map(Arc::new);
+        self
+    }
+
+    /// Writes a connector record: on its own, or for a DCR client together
+    /// with the client's active marker in one Worker storage transaction.
+    async fn write_connector(&self, record: Record, replace: bool) -> io::Result<()> {
+        match self.active_marker.clone() {
+            Some(marker) => self.commit_with_marker(record, &marker).await,
+            None => self.write(record, replace).await,
+        }
+    }
+
+    /// Mirrors crate-planner #13: the grant (CAS on its If-Match) and the
+    /// marker (CAS on its own If-Match, moved forward only) commit in one
+    /// transaction, or neither does. The grant version is the one read just
+    /// before under the slot lock. A lost marker race is retried; anything
+    /// else, including a Worker without the route (404), is an error the
+    /// caller reports as 503, and nothing was written.
+    async fn commit_with_marker(&self, record: Record, marker: &ActiveMarker) -> io::Result<()> {
+        let Backend::Worker { client } = &self.storage.backend else {
+            return Err(io::Error::other("DCR markers need the Worker store"));
+        };
+        let bytes = serde_json::to_vec(&record).map_err(io::Error::other)?;
+        let ciphertext = seal(&self.storage.key, &self.aad(), bytes)?;
+        if ciphertext.len() > MAX_BYTES {
+            return Err(io::Error::other("Projects connector session is too large"));
+        }
+        let grant_version = self.require_worker_version()?;
+        let marker_url = format!("{STORE_ORIGIN}/dcr-client/{}", marker.id);
+        for _ in 0..3 {
+            let current = client
+                .get(&marker_url)
+                .send()
+                .await
+                .map_err(io::Error::other)?;
+            if !matches!(current.status().as_u16(), 200 | 404) {
+                return Err(io::Error::other("DCR marker read failed"));
+            }
+            let marker_version = current
+                .headers()
+                .get(reqwest::header::ETAG)
+                .cloned()
+                .ok_or_else(|| io::Error::other("missing DCR marker version"))?;
+            let found = current.status().as_u16() == 200;
+            let mut sealed = current.bytes().await.map_err(io::Error::other)?.to_vec();
+            let previous = if found && sealed.len() <= 1024 {
+                unseal(&marker.key, &marker.aad, &mut sealed)
+                    .ok()
+                    .and_then(|plain| serde_json::from_slice::<serde_json::Value>(plain).ok())
+                    .and_then(|value| value["until"].as_u64())
+            } else {
+                None
+            };
+            let until = previous.unwrap_or(0).max(record.expires);
+            let sealed = seal(
+                &marker.key,
+                &marker.aad,
+                serde_json::to_vec(&serde_json::json!({ "until": until }))
+                    .map_err(io::Error::other)?,
+            )?;
+            let response = client
+                .put(format!("{STORE_ORIGIN}/connector-commit/{}", self.id))
+                .header(reqwest::header::IF_MATCH, grant_version.clone())
+                .header("content-type", "application/octet-stream")
+                .header("x-dcr-marker-id", &marker.id)
+                .header("x-dcr-marker-if-match", marker_version)
+                .header("x-dcr-marker-until", until)
+                .header("x-dcr-marker", URL_SAFE_NO_PAD.encode(sealed))
+                .body(ciphertext.clone())
+                .send()
+                .await
+                .map_err(io::Error::other)?;
+            match response.status().as_u16() {
+                204 => return Ok(()),
+                412 if response
+                    .headers()
+                    .get("x-conflict")
+                    .is_some_and(|value| value == "marker") => {}
+                _ => return Err(io::Error::other("Projects connector commit failed")),
+            }
+        }
+        Err(io::Error::other(
+            "Projects connector commit kept conflicting",
+        ))
     }
 
     /// Binds sessions this slot saves to the PDS the actor's DID document
@@ -656,7 +761,7 @@ impl Slot {
         }
         let now = now();
         let expires = connector_deadline(now, now, None);
-        self.write(
+        self.write_connector(
             Record {
                 expires,
                 session,
@@ -717,7 +822,7 @@ impl Slot {
         record.connector_secret = Some(fingerprint(replacement));
         record.expires = connector_deadline(now, record.issued(), None);
         let expires = record.expires;
-        self.write(record, true).await?;
+        self.write_connector(record, true).await?;
         Ok(Some(expires))
     }
 

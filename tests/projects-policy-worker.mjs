@@ -748,3 +748,131 @@ test('saved observability is off, with redaction kept', async () => {
   assert.equal(source.match(/console\.(log|info|warn|error|debug)\(/g).length, 3);
   assert(!/console\.(info|warn|error|debug)\(/.test(source));
 });
+
+// Storage whose transactions buffer writes and apply them only if `run`
+// resolves, like Durable Object storage; `failOn` makes a put to that key throw.
+function transactional(records = new Map(), failOn = { key: null }) {
+  const storage = {
+    get: key => records.get(key),
+    put: (key, value) => records.set(key, value),
+    delete: key => records.delete(key),
+    // Serialized, as a Durable Object's transactions are.
+    queue: Promise.resolve(),
+    transaction(run) {
+      const next = this.queue.then(() => this.apply(run));
+      this.queue = next.catch(() => {});
+      return next;
+    },
+    async apply(run) {
+      const writes = new Map();
+      const tx = {
+        get: async key => writes.has(key) ? writes.get(key) : records.get(key),
+        put: async (key, value) => {
+          if (key === failOn.key) throw new Error('injected storage failure');
+          writes.set(key, value);
+        },
+      };
+      const result = await run(tx);
+      for (const [key, value] of writes) records.set(key, value);
+      return result;
+    },
+  };
+  return { storage };
+}
+
+function commitHarness(failOn) {
+  const ctx = transactional(new Map(), failOn);
+  const object = new ProjectsContainer(ctx, {});
+  const env = { PROJECTS: { getByName: () => object }, PROJECTS_MCP_KEY_B64: 'synthetic-connector-key' };
+  const internal = new ProjectsPolicyStore(env);
+  const slot = 'c'.repeat(43);
+  const markerId = 'd'.repeat(43);
+  const grantPath = new URL('/connector-session/' + slot, grantUrl);
+  const markerPath = new URL('/dcr-client/' + markerId, grantUrl);
+  const get = async url => {
+    const response = await internal.fetch(new Request(url));
+    return { status: response.status, etag: response.headers.get('etag'), text: await response.text() };
+  };
+  const commit = (grantVersion, markerVersion, grant, marker, until, extra = {}) => internal.fetch(
+    new Request(new URL('/connector-commit/' + slot, grantUrl), {
+      method: 'PUT',
+      body: grant,
+      headers: {
+        'content-type': 'application/octet-stream',
+        'if-match': grantVersion,
+        'x-dcr-marker-if-match': markerVersion,
+        'x-dcr-marker-id': markerId,
+        'x-dcr-marker-until': String(until),
+        'x-dcr-marker': Buffer.from(marker).toString('base64url'),
+        ...extra,
+      },
+    }));
+  return { ctx, env, internal, slot, markerId, grantPath, markerPath, get, commit };
+}
+
+test('a connector commit writes the grant and the DCR marker together, each CAS on its own version', async () => {
+  const h = commitHarness();
+  const [grant0, marker0] = [await h.get(h.grantPath), await h.get(h.markerPath)];
+  assert.equal(grant0.status, 404);
+  const sealedMarker = 'sealed active marker, '.repeat(3);
+  assert.equal((await h.commit(grant0.etag, marker0.etag, 'sealed grant one', sealedMarker, 1000)).status, 204);
+  const [grant1, marker1] = [await h.get(h.grantPath), await h.get(h.markerPath)];
+  assert.equal(grant1.text, 'sealed grant one');
+  assert.equal(marker1.text, sealedMarker);
+  // Stale grant version: nothing changes, and the conflict names the grant.
+  const staleGrant = await h.commit(grant0.etag, marker1.etag, 'stale', sealedMarker, 2000);
+  assert.equal(staleGrant.status, 412);
+  assert.equal(staleGrant.headers.get('x-conflict'), 'grant');
+  // Stale marker version: nothing changes either, not even the grant.
+  const staleMarker = await h.commit(grant1.etag, marker0.etag, 'stale', sealedMarker, 2000);
+  assert.equal(staleMarker.status, 412);
+  assert.equal(staleMarker.headers.get('x-conflict'), 'marker');
+  assert.deepEqual([await h.get(h.grantPath), await h.get(h.markerPath)], [grant1, marker1]);
+  // The marker only moves forward; an older deadline still commits the grant.
+  assert.equal((await h.commit(grant1.etag, marker1.etag, 'sealed grant two', 'older marker, '.repeat(4), 500)).status, 204);
+  assert.equal((await h.get(h.grantPath)).text, 'sealed grant two');
+  assert.deepEqual(await h.get(h.markerPath), marker1);
+  // Old marker records (written by #82's PUT, without `until`) still read and commit.
+  assert.equal(h.ctx.storage.get('projects-dcr-client-v1:' + h.markerId).until, 1000);
+});
+
+test('two racing connector commits: exactly one wins, the other gets 412 and wins on retry', async () => {
+  const h = commitHarness();
+  const [grant, marker] = [await h.get(h.grantPath), await h.get(h.markerPath)];
+  const results = await Promise.all([
+    h.commit(grant.etag, marker.etag, 'first', 'first marker, '.repeat(4), 1000),
+    h.commit(grant.etag, marker.etag, 'second', 'second marker, '.repeat(4), 1000),
+  ]);
+  assert.deepEqual(results.map(r => r.status).sort(), [204, 412]);
+  const winner = (await h.get(h.grantPath)).text;
+  assert(['first', 'second'].includes(winner));
+  const [grantNow, markerNow] = [await h.get(h.grantPath), await h.get(h.markerPath)];
+  assert.equal((await h.commit(grantNow.etag, markerNow.etag, 'retry', 'retry marker, '.repeat(4), 2000)).status, 204);
+  assert.equal((await h.get(h.grantPath)).text, 'retry');
+  assert.equal((await h.get(h.markerPath)).text, 'retry marker, '.repeat(4));
+});
+
+test('a failed connector commit transaction writes neither key and is retryable', async () => {
+  const failOn = { key: 'projects-dcr-client-v1:' + 'd'.repeat(43) };
+  const h = commitHarness(failOn);
+  const [grant, marker] = [await h.get(h.grantPath), await h.get(h.markerPath)];
+  assert.equal((await h.commit(grant.etag, marker.etag, 'grant', 'marker, '.repeat(6), 1000)).status, 503);
+  assert.equal((await h.get(h.grantPath)).status, 404);
+  assert.equal((await h.get(h.markerPath)).status, 404);
+  failOn.key = null;
+  assert.equal((await h.commit(grant.etag, marker.etag, 'grant', 'marker, '.repeat(6), 1000)).status, 204);
+  assert.equal((await h.get(h.grantPath)).text, 'grant');
+});
+
+test('the connector commit route is internal, needs the connector key and validates its input', async () => {
+  const h = commitHarness();
+  const [grant, marker] = [await h.get(h.grantPath), await h.get(h.markerPath)];
+  const path = '/connector-commit/' + h.slot;
+  assert.equal((await worker.fetch(new Request(`https://${name}${path}`, { method: 'PUT', body: 'x' }), h.env)).status, 404);
+  assert.equal((await h.commit(grant.etag, marker.etag, 'g', 'm'.repeat(48), 1, { 'x-dcr-marker-id': 'short' })).status, 400);
+  assert.equal((await h.commit(grant.etag, marker.etag, 'g', 'm'.repeat(48), 'soon')).status, 400);
+  assert.equal((await h.commit(grant.etag, '', 'g', 'm'.repeat(48), 1)).status, 428);
+  delete h.env.PROJECTS_MCP_KEY_B64;
+  assert.equal((await h.commit(grant.etag, marker.etag, 'g', 'm'.repeat(48), 1)).status, 404);
+  assert.equal((await h.get(h.grantPath)).status, 404);
+});

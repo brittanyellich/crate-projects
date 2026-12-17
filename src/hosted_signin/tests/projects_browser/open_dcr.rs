@@ -2,7 +2,7 @@
 //! /oauth/authorize, the PDS sign-in, consent, /oauth/token, /mcp, a restart
 //! and a refresh through the durable connector path.
 
-use super::connector_http::{Slots, policy_store};
+use super::connector_http::{NO_COMMIT_ROUTE, Slots, failing_policy_store};
 use super::*;
 use projects_connector::TEST_KEY_PATH;
 use projects_sessions::TEST_POLICY_STORE;
@@ -19,6 +19,8 @@ type Reply = (StatusCode, HeaderMap, String);
 struct Dcr {
     fixture: Fixture,
     slots: Slots,
+    /// Makes every store write (including `/connector-commit`) fail.
+    failing: Arc<std::sync::atomic::AtomicBool>,
     broker: Option<Arc<Broker>>,
     app: Router,
 }
@@ -30,7 +32,7 @@ impl Dcr {
 
     async fn with_key(key: bool) -> Self {
         let fixture = Fixture::new();
-        let (store, slots) = policy_store().await;
+        let (store, slots, failing) = failing_policy_store().await;
         TEST_POLICY_STORE.with(|proxy| *proxy.borrow_mut() = Some(store));
         TEST_KEY_PATH.with(|path| {
             *path.borrow_mut() = key.then(|| fixture.encryption.path().into());
@@ -56,6 +58,7 @@ impl Dcr {
             broker: Some(broker),
             fixture,
             slots,
+            failing,
         }
     }
 
@@ -1122,4 +1125,162 @@ async fn the_rate_limit_keys_only_on_cf_connecting_ip() {
         };
         assert_eq!(status, expected, "{n}");
     }
+}
+
+impl Dcr {
+    fn keys(&self, prefix: &str) -> Vec<(String, Vec<u8>)> {
+        let mut keys: Vec<_> = self
+            .slots
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(key, _)| key.starts_with(prefix))
+            .map(|(key, (value, _))| (key.clone(), value.clone()))
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    fn fail(&self, on: bool) {
+        self.failing.store(on, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Approve and exchange; the token reply, whatever it is.
+    async fn try_grant(&self, client: &str, redirect: &str) -> (StatusCode, Value) {
+        let verifier = nonce();
+        let (_, _, target) = self.approve(client, redirect, &verifier).await;
+        let Some(code) = target.query_pairs().find(|(key, _)| key == "code") else {
+            let error = target
+                .query_pairs()
+                .find(|(key, _)| key == "error")
+                .map(|(_, value)| value.into_owned());
+            return (StatusCode::SERVICE_UNAVAILABLE, json!({ "error": error }));
+        };
+        let code = code.1.into_owned();
+        let (status, _, body) = self.exchange(client, redirect, &code, &verifier).await;
+        (status, body)
+    }
+}
+
+#[tokio::test]
+async fn a_failed_commit_writes_neither_the_grant_nor_the_marker_and_a_retry_writes_both() {
+    let dcr = Dcr::new().await;
+    let client = dcr.register("Claude", &[CLAUDE]).await;
+    dcr.fail(true);
+    let (status, body) = dcr.try_grant(&client, CLAUDE).await;
+    assert_ne!(status, StatusCode::OK, "{body}");
+    assert!(body.get("refresh_token").is_none(), "{body}");
+    assert!(dcr.keys("/connector-session/").is_empty());
+    assert!(dcr.keys("/dcr-client/").is_empty());
+
+    dcr.fail(false);
+    dcr.grant(&client, CLAUDE).await;
+    assert_eq!(dcr.keys("/connector-session/").len(), 1);
+    assert_eq!(dcr.keys("/dcr-client/").len(), 1);
+}
+
+#[tokio::test]
+async fn a_failed_refresh_commit_keeps_the_old_refresh_token_and_both_records() {
+    let dcr = Dcr::new().await;
+    let client = dcr.register("Claude", &[CLAUDE]).await;
+    let body = dcr.grant(&client, CLAUDE).await;
+    let token = body["refresh_token"].as_str().unwrap();
+    let before = (dcr.keys("/connector-session/"), dcr.keys("/dcr-client/"));
+
+    dcr.fail(true);
+    let (status, _, failed) = dcr.refresh(&client, token).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{failed}");
+    assert_eq!(failed["error"], "temporarily_unavailable");
+    assert_eq!(
+        (dcr.keys("/connector-session/"), dcr.keys("/dcr-client/")),
+        before
+    );
+
+    dcr.fail(false);
+    let (status, _, refreshed) = dcr.refresh(&client, token).await;
+    assert_eq!(status, StatusCode::OK, "{refreshed}");
+    assert_ne!(dcr.keys("/connector-session/"), before.0);
+    assert_ne!(dcr.keys("/dcr-client/"), before.1);
+}
+
+#[tokio::test]
+async fn a_worker_without_the_commit_route_is_retryable_and_rotates_nothing() {
+    let dcr = Dcr::new().await;
+    let client = dcr.register("Claude", &[CLAUDE]).await;
+    let body = dcr.grant(&client, CLAUDE).await;
+    let token = body["refresh_token"].as_str().unwrap();
+    let before = (dcr.keys("/connector-session/"), dcr.keys("/dcr-client/"));
+
+    // An old Worker: /connector-commit is absent (404).
+    dcr.slots
+        .lock()
+        .unwrap()
+        .insert(NO_COMMIT_ROUTE.into(), (Vec::new(), "\"x\"".into()));
+    let (status, _, failed) = dcr.refresh(&client, token).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{failed}");
+    assert_eq!(failed["error"], "temporarily_unavailable");
+    assert_eq!(
+        (dcr.keys("/connector-session/"), dcr.keys("/dcr-client/")),
+        before
+    );
+    // A new grant is refused too, and nothing is written without the marker.
+    let other = dcr.register("Muse", &[MUSE]).await;
+    let (status, _) = dcr.try_grant(&other, MUSE).await;
+    assert_ne!(status, StatusCode::OK);
+    assert_eq!(dcr.keys("/connector-session/"), before.0);
+    assert_eq!(dcr.keys("/dcr-client/"), before.1);
+
+    // Once the Worker has the route, the same refresh token still works.
+    dcr.slots.lock().unwrap().remove(NO_COMMIT_ROUTE);
+    let (status, _, refreshed) = dcr.refresh(&client, token).await;
+    assert_eq!(status, StatusCode::OK, "{refreshed}");
+}
+
+#[tokio::test]
+async fn a_live_grant_whose_marker_was_missed_gets_it_on_the_next_refresh() {
+    let dcr = Dcr::new().await;
+    skew(-(WINDOW - DAY));
+    let client = dcr.register("Claude", &[CLAUDE]).await;
+    skew(0);
+    let body = dcr.grant(&client, CLAUDE).await;
+    // As if #82's best-effort marker write had failed.
+    let (marker, _) = dcr.keys("/dcr-client/").remove(0);
+    dcr.slots.lock().unwrap().remove(&marker);
+    skew(2 * DAY);
+    assert_expired(dcr.authorize_status(&client, CLAUDE).await);
+
+    let (status, _, refreshed) = dcr
+        .refresh(&client, body["refresh_token"].as_str().unwrap())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{refreshed}");
+    assert_eq!(dcr.keys("/dcr-client/").len(), 1);
+    assert_eq!(
+        dcr.authorize_status(&client, CLAUDE).await.0,
+        StatusCode::SEE_OTHER
+    );
+    skew(0);
+}
+
+#[tokio::test]
+async fn revoking_a_registered_clients_grant_is_unchanged() {
+    let dcr = Dcr::new().await;
+    let client = dcr.register("Claude", &[CLAUDE]).await;
+    let body = dcr.grant(&client, CLAUDE).await;
+    let token = body["refresh_token"].as_str().unwrap();
+    let access = body["access_token"].as_str().unwrap();
+    assert_eq!(dcr.read_board(access).await.0, StatusCode::OK);
+    let form = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs([("client_id", client.as_str()), ("token", token)])
+        .finish();
+    let (status, _, _) = dcr
+        .send(
+            axum::extract::Request::post("/oauth/revoke")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded"),
+            form,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(dcr.read_board(access).await.0, StatusCode::UNAUTHORIZED);
+    let (status, _, _) = dcr.refresh(&client, token).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 }

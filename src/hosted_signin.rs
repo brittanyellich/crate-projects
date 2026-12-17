@@ -1569,10 +1569,6 @@ async fn exchange(State(broker): State<Arc<Broker>>, headers: HeaderMap, body: B
             .create_connector(seed, &subject, &refresh.secret)
             .await
             .map_err(|_| failed(Stage::ConnectorStore))?;
-        // Best effort: a refresh writes the marker again.
-        if dcr::mark_active(&broker, &client, deadline).await.is_err() {
-            eprintln!("projects: could not record a registered client's grant");
-        }
         let restored = match refresh.invitation.clone() {
             Some(invitation) => {
                 broker
@@ -1756,9 +1752,6 @@ async fn renew_connector(broker: &Broker, client: String, token: Option<String>)
         else {
             return Err(invalid());
         };
-        if dcr::mark_active(broker, &client, deadline).await.is_err() {
-            eprintln!("projects: could not record a registered client's grant");
-        }
         store.grants.retain(|_, grant| !same_family(grant));
         let login = VerifiedLogin {
             did: did.as_str().into(),

@@ -105,6 +105,7 @@ impl Refresh {
                 invitation: self.invitation.as_deref(),
             },
         )
+        .map(|slot| slot.with_active_marker(super::dcr::active_marker(broker, client)))
         .map_err(|_| ())
     }
 }

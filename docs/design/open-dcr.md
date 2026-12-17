@@ -220,6 +220,18 @@ validated redirect.
   sealed with the connector key (AAD: label, resource, client ID) and holds
   only `until`, the latest connector deadline issued to that client (30 days
   idle, 90 days absolute). It only moves forward.
+- **Atomic with the grant** (as crate-planner #13 does): a DCR client's
+  connector grant is never written alone. The container sends the sealed
+  grant and the sealed marker to the internal `PUT /connector-commit/<slot>`;
+  the Worker checks the grant's `If-Match` and the marker's
+  `x-dcr-marker-if-match` and writes both inside one
+  `ctx.storage.transaction`, or neither. A grant conflict is 412
+  `x-conflict: grant` (the caller fails, as any stale connector write does);
+  a marker conflict is 412 `x-conflict: marker` and the container re-reads
+  the marker and retries (three tries). Any other result, including 404 from
+  a Worker that predates the route, is 503 `temporarily_unavailable` and
+  nothing was written; on refresh the old refresh token is untouched and
+  works on retry. There is no prewrite and no marker-only write.
 - **Past the window**, `/oauth/authorize` reads the marker. If `until` is in
   the future, the client has a live grant and may start new authorizations.
   Otherwise the response is 400 `invalid_client` with "This client
@@ -232,8 +244,13 @@ validated redirect.
 - **Revocation and expiry:** once every grant's deadline has passed, the
   marker no longer extends the window. Revoking one grant doesn't shorten the
   marker, because another grant of the same client may still be live; the
-  marker then lapses at that grant's deadline at the latest. Marker writes are
-  best effort: if one fails at issue, the next refresh writes it again.
+  marker then lapses at that grant's deadline at the latest. A client whose
+  marker #82 missed (its best-effort write failed) gets it with its next
+  successful refresh, which commits the marker again.
+- **Deploy order:** the Worker must have `/connector-commit` before the
+  container uses it. The production workflow ships both in one
+  `wrangler deploy`; if a new container ever meets an old Worker, grant
+  issue and refresh fail with a retryable 503 and nothing is rotated.
 - **Restarts:** the marker is in Durable Object storage, so it survives
   container restarts and deploys. Markers are a few hundred bytes, one per
   client that ever got a grant, and stop mattering once `until` passes.
