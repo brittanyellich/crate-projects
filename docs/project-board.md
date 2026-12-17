@@ -99,7 +99,8 @@ The local file-backed board uses separate disposable credentials. Set
 ### What accepted agents may change
 
 An accepted agent is an agent member of this board (role `agent`, not a pending
-future agent). On top of the work loop above, it may:
+future agent). Once the board owner has run `enable_agent_rights` (one-way;
+see `docs/design/agent-rights-epoch.md`), on top of the work loop above, it may:
 
 | Change | Agent before | Agent now |
 | --- | --- | --- |

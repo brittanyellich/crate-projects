@@ -17,7 +17,7 @@ use serde::Serialize;
 
 use super::*;
 use crate::project_board::store::{
-    Board, Change, Error as BoardError, Member, Role, State as BoardState,
+    AgentRights, Board, Change, Error as BoardError, Member, Role, State as BoardState,
 };
 
 pub(super) const SPACE_TYPE: &str = "social.crate.projects.boardSpace";
@@ -1639,6 +1639,7 @@ impl ProjectGrant {
         let members = self.space.members(&rows)?;
         let mut catalog: Option<BTreeMap<String, Board>> = None;
         let mut events = Vec::new();
+        let mut rights = BTreeMap::new();
         let mut ignored = 0;
         let mut ignore = |repo: &str, rkey: &str, reason: &str| {
             eprintln!("projects ignored event {repo}/{rkey}: {reason}");
@@ -1659,11 +1660,41 @@ impl ProjectGrant {
                 ignore(&row.repo, &row.rkey, "unexpected record type");
                 continue;
             }
-            let Ok(event) = serde_json::from_value::<Event>(row.value["event"].clone()) else {
+            // Only the owner's repo can opt a board in to agent rights.
+            if let Some(board) = row
+                .rkey
+                .strip_prefix(AGENT_RIGHTS_PREFIX)
+                .filter(|_| row.value.get("agent_rights").is_some())
+            {
+                match serde_json::from_value::<AgentRights>(row.value["agent_rights"].clone()) {
+                    Ok(marker) if row.repo == space.space_did && marker.valid() => {
+                        rights.insert(board.to_owned(), marker);
+                    }
+                    _ => ignore(
+                        &row.repo,
+                        &row.rkey,
+                        "agent rights outside the owner's repo",
+                    ),
+                }
+                continue;
+            }
+            let Ok(mut event) = serde_json::from_value::<Event>(row.value["event"].clone()) else {
                 ignore(&row.repo, &row.rkey, "unreadable event");
                 continue;
             };
-            if row.rkey != format!("{}-{}", event.board, event.change.revision) {
+            // A record keeps its key when overwritten, so a record written
+            // before opt-in stays in the old namespace and under the legacy
+            // rules, whatever epoch it now claims.
+            if row.rkey == format!("{}-{}", event.board, event.change.revision) {
+                event.change.agent_rights_epoch = None;
+            } else if event
+                .change
+                .agent_rights_epoch
+                .as_ref()
+                .is_none_or(|epoch| {
+                    row.rkey != epoch_key(&event.board, epoch, event.change.revision)
+                })
+            {
                 ignore(&row.repo, &row.rkey, "record key does not match the event");
                 continue;
             }
@@ -1682,6 +1713,10 @@ impl ProjectGrant {
             })
         {
             return Err(BoardError::Storage);
+        }
+        let mut boards = boards;
+        for (key, board) in &mut boards {
+            board.agent_rights = rights.remove(key);
         }
         let mut state = BoardState {
             members,
@@ -1748,6 +1783,13 @@ impl ProjectGrant {
         }
         let (mut state, ignored) = self.replay_records(rows)?;
         let at = chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now()).to_rfc3339();
+        let mut change = change;
+        if change.as_ref().is_some_and(Change::enables_agent_rights) {
+            return self.enable_agent_rights(state, board, &uri, at).await;
+        }
+        if let Some(change) = change.as_mut() {
+            state.stamp_agent_rights(&self.actor, board, change)?;
+        }
         let before = state.access(&self.actor, board, None, at.clone())?["revision"].as_u64();
         let mut view = state.access_with_owner(
             &self.actor,
@@ -1760,7 +1802,10 @@ impl ProjectGrant {
             if let Some(did) = change.agent_to_add().filter(|_| self.manage_members) {
                 self.add_space_member(did).await?;
             }
-            let key = format!("{board}-{}", change.revision);
+            let key = match &change.agent_rights_epoch {
+                Some(epoch) => epoch_key(board, epoch, change.revision),
+                None => format!("{board}-{}", change.revision),
+            };
             self.create_event(&uri, &key, event_value(board, change, at))
                 .await?;
         }
@@ -1791,6 +1836,34 @@ impl ProjectGrant {
         }
         Ok(view)
     }
+    /// The owner's one-way opt-in: a create-only record in the owner's repo,
+    /// so a second opt-in conflicts and the epoch never changes.
+    async fn enable_agent_rights(
+        &self,
+        mut state: BoardState,
+        board: &str,
+        uri: &str,
+        at: String,
+    ) -> Result<Value, BoardError> {
+        if !self.is_owner() || self.role != Role::Human || self.proposal.is_some() {
+            return Err(BoardError::Forbidden);
+        }
+        let entry = state.boards.get_mut(board).ok_or(BoardError::Missing)?;
+        if entry.agent_rights.is_some() {
+            return Err(BoardError::Conflict);
+        }
+        let marker = AgentRights::generate();
+        self.create_record(
+            uri,
+            COLLECTION,
+            &format!("{AGENT_RIGHTS_PREFIX}{board}"),
+            json!({"$type": COLLECTION, "agent_rights": marker}),
+        )
+        .await?;
+        entry.agent_rights = Some(marker);
+        Ok(state.access(&self.actor, board, None, at)?)
+    }
+
     async fn add_space_member(&self, did: &str) -> Result<(), BoardError> {
         if self.setup
             || !self.manage_members
@@ -2266,6 +2339,14 @@ fn interleave_by_time(mut events: Vec<(Event, String)>) -> Vec<(Event, String)> 
         }
     }
     ordered
+}
+
+const AGENT_RIGHTS_PREFIX: &str = "agent-rights-";
+
+/// The record key of an event under the agent rights epoch. It can't name a
+/// record written before opt-in, because the epoch didn't exist yet.
+fn epoch_key(board: &str, epoch: &str, revision: u64) -> String {
+    format!("{board}-e{epoch}-{revision}")
 }
 
 fn catalog_record(owner: &str, title: &str, icon: Option<&str>) -> Value {
@@ -3873,6 +3954,14 @@ mod tests {
             value: json!({"$type": COLLECTION, "event": {"board": "crate", "at": at,
                 "change": {"revision": revision, "operation": operation}}}),
         };
+        let erow = |repo: &str, revision: u64, operation: Value, at: &str| SharedRecord {
+            repo: repo.into(),
+            collection: COLLECTION.into(),
+            rkey: epoch_key("crate", EPOCH, revision),
+            verified_cid: None,
+            value: json!({"$type": COLLECTION, "event": {"board": "crate", "at": at,
+                "change": {"revision": revision, "agent_rights_epoch": EPOCH, "operation": operation}}}),
+        };
         let archive =
             json!({"action": "edit_card", "kind": "idea", "id": "idea", "archived": true});
         let mut catalog = catalog_record(authority(), "Test board", None);
@@ -3885,6 +3974,7 @@ mod tests {
                 verified_cid: None,
                 value: catalog,
             },
+            marker(authority()),
             row(
                 authority(),
                 1,
@@ -3911,14 +4001,14 @@ mod tests {
                     "owner": stranger, "note": "x"}}),
                 "2026-12-16T10:04:00Z",
             ),
-            row(agent, 2, archive, "2026-12-16T10:05:00Z"),
-            row(
+            erow(agent, 2, archive, "2026-12-16T10:05:00Z"),
+            erow(
                 agent,
                 3,
                 json!({"action": "move_item", "item": "idea", "status": "blocked"}),
                 "2026-12-16T10:06:00Z",
             ),
-            row(
+            erow(
                 agent,
                 4,
                 json!({"action": "future", "change": {"kind": "assign", "item": "idea",
@@ -3943,6 +4033,304 @@ mod tests {
         assert!(updates[1..].iter().all(|update| update["author"] == agent));
         let (again, _) = owner.replay_records(rows).unwrap();
         assert_eq!(serde_json::to_value(&again).unwrap(), stored);
+    }
+
+    const EPOCH: &str = "0123456789abcdef0123456789abcdef";
+
+    fn marker(repo: &str) -> crate_projects::shared::SharedRecord {
+        crate_projects::shared::SharedRecord {
+            repo: repo.into(),
+            collection: COLLECTION.into(),
+            rkey: format!("{AGENT_RIGHTS_PREFIX}crate"),
+            verified_cid: None,
+            value: json!({"$type": COLLECTION, "agent_rights": {"epoch": EPOCH}}),
+        }
+    }
+
+    /// Records written before opt-in stay under the legacy rules, whatever
+    /// their revision, time or later overwrite; see
+    /// docs/design/agent-rights-epoch.md.
+    #[test]
+    fn pre_opt_in_records_stay_refused_after_opt_in_and_replay() {
+        use crate_projects::shared::SharedRecord;
+        let human = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb";
+        let agent = "did:plc:dddddddddddddddddddddddd";
+        let mut roster = profile(Role::Human);
+        for (did, label, role) in [(human, "Sam", Role::Human), (agent, "Agent", Role::Agent)] {
+            roster.insert(
+                did.into(),
+                Profile {
+                    label: label.into(),
+                    role,
+                },
+            );
+        }
+        let space =
+            ProjectsSpace::new(authority(), "projects", "https://pds.example", roster).unwrap();
+        let event = |repo: &str,
+                     rkey: String,
+                     revision: u64,
+                     epoch: Option<&str>,
+                     operation: Value,
+                     at: &str| {
+            let mut change = json!({"revision": revision, "operation": operation});
+            if let Some(epoch) = epoch {
+                change["agent_rights_epoch"] = json!(epoch);
+            }
+            SharedRecord {
+                repo: repo.into(),
+                collection: COLLECTION.into(),
+                rkey,
+                verified_cid: None,
+                value: json!({"$type": COLLECTION, "event": {"board": "crate", "at": at, "change": change}}),
+            }
+        };
+        let archive =
+            json!({"action": "edit_card", "kind": "idea", "id": "idea", "archived": true});
+        let block = json!({"action": "move_item", "item": "idea", "status": "blocked"});
+        let mut catalog = catalog_record(authority(), "Test board", None);
+        catalog["catalog"]["crate"]["members"] = json!([authority(), human, agent]);
+        let base = vec![
+            SharedRecord {
+                repo: authority().into(),
+                collection: COLLECTION.into(),
+                rkey: "catalog".into(),
+                verified_cid: None,
+                value: catalog,
+            },
+            event(
+                authority(),
+                "crate-1".into(),
+                1,
+                None,
+                json!({"action": "future", "change": {"kind": "add", "item": "idea", "title": "Idea", "note": "Queued."}}),
+                "2026-12-16T10:00:00Z",
+            ),
+            // Refused before opt-in: at the slot it competed for (2), and one
+            // never applied that names a later slot (3).
+            event(
+                agent,
+                "crate-2".into(),
+                2,
+                None,
+                archive.clone(),
+                "2026-12-16T10:01:00Z",
+            ),
+            event(
+                agent,
+                "crate-3".into(),
+                3,
+                None,
+                block.clone(),
+                "2026-12-16T10:02:00Z",
+            ),
+        ];
+        let call: Call = Arc::new(|_, _, _| Box::pin(async { Ok(Value::Null) }));
+        let owner = space.bind_call(authority().into(), false, call).unwrap();
+        let before = serde_json::to_value(owner.replay_records(base.clone()).unwrap().0).unwrap();
+        assert_eq!(before["boards"]["crate"]["revision"], 2);
+
+        // Opt-in, plus the attacks: the agent overwrites its old records with
+        // the now-public epoch, claims an old key with the epoch, and plants a
+        // marker of its own.
+        let mut after = base.clone();
+        after[2] = event(
+            agent,
+            "crate-2".into(),
+            2,
+            Some(EPOCH),
+            archive.clone(),
+            "2026-12-16T09:00:00Z",
+        );
+        after[3] = event(
+            agent,
+            "crate-3".into(),
+            3,
+            Some(EPOCH),
+            block.clone(),
+            "2026-12-16T10:02:00Z",
+        );
+        after.push(marker(authority()));
+        let mut forged = marker(agent);
+        forged.value["agent_rights"]["epoch"] = json!("f".repeat(32));
+        after.push(forged);
+        after.push(event(
+            agent,
+            epoch_key("crate", &"f".repeat(32), 2),
+            2,
+            Some(&"f".repeat(32)),
+            archive.clone(),
+            "2026-12-16T10:03:00Z",
+        ));
+        after.push(event(
+            agent,
+            epoch_key("crate", &"0".repeat(32), 2),
+            2,
+            Some(&"0".repeat(32)),
+            archive.clone(),
+            "2026-12-16T10:03:00Z",
+        ));
+        let (state, _) = owner.replay_records(after.clone()).unwrap();
+        let replayed = serde_json::to_value(&state).unwrap();
+        assert_eq!(replayed["boards"]["crate"]["revision"], 2);
+        assert_eq!(
+            replayed["boards"]["crate"]["future"],
+            before["boards"]["crate"]["future"]
+        );
+        assert_eq!(replayed["boards"]["crate"]["agent_rights"]["epoch"], EPOCH);
+
+        // A new epoch event after opt-in applies, credited to the agent, and
+        // survives another full replay (a restart rebuilds the same way).
+        after.push(event(
+            agent,
+            epoch_key("crate", EPOCH, 2),
+            2,
+            Some(EPOCH),
+            archive,
+            "2026-12-16T11:00:00Z",
+        ));
+        let (state, _) = owner.replay_records(after.clone()).unwrap();
+        let applied = serde_json::to_value(&state).unwrap();
+        let item = &applied["boards"]["crate"]["future"]["idea"];
+        assert_eq!(item["archived"], true);
+        assert_eq!(
+            item["updates"].as_array().unwrap().last().unwrap()["author"],
+            agent
+        );
+        assert_eq!(applied["boards"]["crate"]["revision"], 3);
+        let (again, _) = owner.replay_records(after).unwrap();
+        assert_eq!(serde_json::to_value(&again).unwrap(), applied);
+        // The old crate-3 block still doesn't apply now that revision 3 is open.
+        assert_ne!(item["status"], "blocked");
+    }
+
+    #[tokio::test]
+    async fn only_the_owner_opts_in_once_and_the_host_stamps_the_epoch() {
+        use crate_projects::shared::SharedRecord;
+        let human = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb";
+        let agent = "did:plc:dddddddddddddddddddddddd";
+        let mut roster = profile(Role::Human);
+        for (did, label, role) in [(human, "Sam", Role::Human), (agent, "Agent", Role::Agent)] {
+            roster.insert(
+                did.into(),
+                Profile {
+                    label: label.into(),
+                    role,
+                },
+            );
+        }
+        let space =
+            ProjectsSpace::new(authority(), "projects", "https://pds.example", roster).unwrap();
+        let mut catalog = catalog_record(authority(), "Test board", None);
+        catalog["catalog"]["crate"]["members"] = json!([authority(), human, agent]);
+        *space.fixture_records.lock().unwrap() = Some(vec![
+            SharedRecord {
+                repo: authority().into(),
+                collection: COLLECTION.into(),
+                rkey: "catalog".into(),
+                verified_cid: None,
+                value: catalog,
+            },
+            SharedRecord {
+                repo: authority().into(),
+                collection: COLLECTION.into(),
+                rkey: "crate-1".into(),
+                verified_cid: None,
+                value: json!({"$type": COLLECTION, "event": {"board": "crate", "at": "2026-12-16T10:00:00Z",
+                    "change": {"revision": 1, "operation": {"action": "future", "change":
+                        {"kind": "add", "item": "idea", "title": "Idea", "note": "Queued."}}}}}),
+            },
+        ]);
+        let uri = space.space.to_string();
+        let call: Call = Arc::new(move |nsid, _, _| {
+            let value = match nsid {
+                "com.atproto.space.listSpaces" => {
+                    return Box::pin(async { Err(BoardError::Missing) });
+                }
+                "com.atproto.space.getSpace" => json!({
+                    "space": uri, "policy": {"$type": "com.atproto.memberspace.policy",
+                    "publicRead": false, "publicWrite": false, "publishPolicy": false, "publishMembers": false},
+                }),
+                "com.atproto.space.getDelegationToken" => json!({"token": "fixture"}),
+                _ => Value::Null,
+            };
+            Box::pin(async move { Ok(value) })
+        });
+        space
+            .bind_call(authority().into(), false, call.clone())
+            .unwrap()
+            .activate_owner()
+            .await
+            .unwrap();
+        let bind = |did: &str| space.bind_call(did.into(), false, call.clone()).unwrap();
+        let change = |revision: u64, operation: Value| {
+            serde_json::from_value::<Change>(json!({"revision": revision, "operation": operation}))
+                .unwrap()
+        };
+        let enable = json!({"action": "enable_agent_rights"});
+        let archive =
+            json!({"action": "edit_card", "kind": "idea", "id": "idea", "archived": true});
+        assert_eq!(
+            bind(agent)
+                .access("crate", Some(change(2, archive.clone())))
+                .await
+                .err(),
+            Some(BoardError::Forbidden)
+        );
+        for did in [agent, human] {
+            assert_eq!(
+                bind(did)
+                    .access("crate", Some(change(2, enable.clone())))
+                    .await
+                    .err(),
+                Some(BoardError::Forbidden)
+            );
+        }
+        bind(authority())
+            .access("crate", Some(change(2, enable.clone())))
+            .await
+            .unwrap();
+        let epoch = |rows: &[SharedRecord]| {
+            rows.iter()
+                .find(|row| row.rkey == format!("{AGENT_RIGHTS_PREFIX}crate"))
+                .map(|row| (row.repo.clone(), row.value["agent_rights"]["epoch"].clone()))
+        };
+        let first = epoch(space.fixture_records.lock().unwrap().as_ref().unwrap()).unwrap();
+        assert_eq!(first.0, authority());
+        // One-way: the create-only record conflicts, and the epoch is kept.
+        assert_eq!(
+            bind(authority())
+                .access("crate", Some(change(2, enable)))
+                .await
+                .err(),
+            Some(BoardError::Conflict)
+        );
+        assert_eq!(
+            epoch(space.fixture_records.lock().unwrap().as_ref().unwrap()).unwrap(),
+            first
+        );
+        // A client epoch is refused, even the right one.
+        let mut claimed = change(2, archive.clone());
+        claimed.agent_rights_epoch = first.1.as_str().map(str::to_owned);
+        assert_eq!(
+            bind(agent).access("crate", Some(claimed)).await.err(),
+            Some(BoardError::Invalid)
+        );
+        // The host stamps it and writes under the epoch key.
+        bind(agent)
+            .access("crate", Some(change(2, archive)))
+            .await
+            .unwrap();
+        let rows = space.fixture_records.lock().unwrap().clone().unwrap();
+        let written = rows.iter().find(|row| row.repo == agent).unwrap();
+        assert_eq!(
+            written.rkey,
+            epoch_key("crate", first.1.as_str().unwrap(), 2)
+        );
+        assert_eq!(
+            written.value["event"]["change"]["agent_rights_epoch"],
+            first.1
+        );
     }
 
     #[tokio::test]

@@ -67,6 +67,34 @@ pub(crate) struct Board {
     future: BTreeMap<String, FutureItem>,
     #[serde(default)]
     requests: BTreeMap<String, String>,
+    /// Set once by the owner's opt-in; see docs/design/agent-rights-epoch.md.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) agent_rights: Option<AgentRights>,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AgentRights {
+    pub(crate) epoch: String,
+}
+
+impl AgentRights {
+    pub(crate) fn generate() -> Self {
+        Self {
+            epoch: rand::random::<[u8; 16]>()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+        }
+    }
+
+    pub(crate) fn valid(&self) -> bool {
+        self.epoch.len() == 32
+            && self
+                .epoch
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    }
 }
 
 /// Lasting team know-how (runbooks, procedures, agent skills) in the CRAFT.md
@@ -678,6 +706,10 @@ pub(crate) struct Change {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub workstream: String,
     operation: Action,
+    /// The rules version: the board's agent rights epoch, stamped by the
+    /// server, never taken from a client.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) agent_rights_epoch: Option<String>,
 }
 
 impl Change {
@@ -689,7 +721,12 @@ impl Change {
                 | Action::SetChat { .. }
                 | Action::MoveItem { .. }
                 | Action::EditCard { .. }
+                | Action::EnableAgentRights {}
         )
+    }
+
+    pub(crate) fn enables_agent_rights(&self) -> bool {
+        matches!(self.operation, Action::EnableAgentRights {})
     }
 
     /// The owner-only changes an accepted agent may still make: archiving or
@@ -737,6 +774,7 @@ impl Change {
             request_id: Some(request_id),
             workstream: String::new(),
             operation: Action::AddAgent { did },
+            agent_rights_epoch: None,
         }
     }
 
@@ -775,6 +813,8 @@ pub(super) enum Action {
     SetChat {
         chat: Option<ChatLink>,
     },
+    /// The owner's one-way opt-in to the agent rights epoch.
+    EnableAgentRights {},
     AddAgent {
         did: String,
     },
@@ -989,6 +1029,10 @@ impl Store {
         let mut state: State =
             serde_json::from_reader(file).map_err(crate::stage_error!(LocalStore))?;
         let changed = change.is_some();
+        let mut change = change;
+        if let Some(change) = change.as_mut() {
+            state.stamp_agent_rights(token, board_id, change)?;
+        }
         let snapshot = state.access(
             token,
             board_id,
@@ -1003,6 +1047,34 @@ impl Store {
 }
 
 impl State {
+    /// Refuses a client-chosen epoch, then stamps the board's own epoch on an
+    /// accepted agent's change. Only write entry points call this; replay
+    /// takes the epoch from the stored event.
+    pub(crate) fn stamp_agent_rights(
+        &self,
+        token: &str,
+        board_id: &str,
+        change: &mut Change,
+    ) -> Result<(), Error> {
+        if change.agent_rights_epoch.is_some() {
+            return Err(Error::Invalid);
+        }
+        let member = self
+            .members
+            .iter()
+            .find(|member| bool::from(member.token.as_bytes().ct_eq(token.as_bytes())));
+        if let (Some(member), Some(board)) = (member, self.boards.get(board_id))
+            && member.role == Role::Agent
+            && board.members.contains(&member.did)
+        {
+            change.agent_rights_epoch = board
+                .agent_rights
+                .as_ref()
+                .map(|rights| rights.epoch.clone());
+        }
+        Ok(())
+    }
+
     pub fn access(
         &mut self,
         token: &str,
@@ -1087,8 +1159,16 @@ impl State {
 
         let can_edit_profile =
             member.role == Role::Human && owner.is_none_or(|did| did == member.did);
-        let agent_allowed = member.role == Role::Agent
-            && change.as_ref().is_some_and(Change::agent_may_without_owner);
+        // New agent rights need an accepted agent and a change carrying this
+        // board's epoch; everything else keeps the legacy rules.
+        let rights = member.role == Role::Agent
+            && board.agent_rights.as_ref().is_some_and(|rights| {
+                change
+                    .as_ref()
+                    .and_then(|change| change.agent_rights_epoch.as_ref())
+                    == Some(&rights.epoch)
+            });
+        let agent_allowed = rights && change.as_ref().is_some_and(Change::agent_may_without_owner);
         if change.as_ref().is_some_and(Change::requires_owner)
             && !agent_allowed
             && (!can_edit_profile
@@ -1192,7 +1272,7 @@ impl State {
                         *hidden = archived;
                     }
                     // Owner edits never left a trail; an agent's archive does.
-                    if member.role == Role::Agent {
+                    if rights {
                         let note = if archived == Some(true) {
                             "Archived."
                         } else {
@@ -1278,6 +1358,19 @@ impl State {
                         attribution,
                     });
                 }
+                Action::EnableAgentRights {} => {
+                    // Hosted boards keep the epoch in an owner record instead.
+                    if owner.is_some() {
+                        return Err(Error::Forbidden);
+                    }
+                    if !change.workstream.is_empty() {
+                        return Err(Error::Invalid);
+                    }
+                    if board.agent_rights.is_some() {
+                        return Err(Error::Conflict);
+                    }
+                    board.agent_rights = Some(AgentRights::generate());
+                }
                 Action::AddAgent { did } => {
                     if change.request_id.is_none() || !change.workstream.is_empty() {
                         return Err(Error::Invalid);
@@ -1302,7 +1395,7 @@ impl State {
                                 && match &change {
                                     // Accepted agents may hand work to any current
                                     // person or accepted agent on this board.
-                                    _ if member.role == Role::Agent => {
+                                    _ if rights => {
                                         matches!(candidate.role, Role::Human | Role::Agent)
                                     }
                                     FutureChange::Assign { .. } if member.role != Role::Human => {
@@ -1324,6 +1417,7 @@ impl State {
                         &mut board.future,
                         &future_members,
                         member,
+                        rights,
                         principal,
                         change,
                         attribution,
@@ -1562,6 +1656,7 @@ impl State {
                         | Action::SetChat { .. }
                         | Action::MoveItem { .. }
                         | Action::AddAgent { .. }
+                        | Action::EnableAgentRights {}
                         | Action::Future { .. }
                         | Action::SaveCraft { .. }
                         | Action::ArchiveCraft { .. }
@@ -1768,6 +1863,7 @@ fn apply_future(
     items: &mut BTreeMap<String, FutureItem>,
     owners: &[&str],
     actor: &Member,
+    rights: bool,
     principal: Option<&str>,
     change: FutureChange,
     attribution: Attribution,
@@ -1783,8 +1879,7 @@ fn apply_future(
                 None => matches!(actor.role, Role::Human | Role::Agent),
                 Some(owner) => {
                     owner == actor.did
-                        || (matches!(actor.role, Role::Human | Role::Agent)
-                            && owners.contains(&owner))
+                        || ((actor.role == Role::Human || rights) && owners.contains(&owner))
                 }
             };
             if !allowed {
@@ -1821,7 +1916,7 @@ fn apply_future(
                 return Err(Error::Invalid);
             }
             let record = items.get_mut(&item).ok_or(Error::Missing)?;
-            if actor.role != Role::Agent
+            if !rights
                 && record.owner.as_deref() != Some(&actor.did)
                 && (record.owner.is_some() || actor.role != Role::Human)
             {
@@ -1868,7 +1963,7 @@ fn apply_future(
         }
         FutureChange::Update { item, status, note } => {
             let record = items.get_mut(&item).ok_or(Error::Missing)?;
-            let agent_may = actor.role == Role::Agent
+            let agent_may = rights
                 && (record.created_by(&actor.did) || matches!(status, FutureStatus::Blocked));
             if !agent_may
                 && (!matches!(actor.role, Role::Human | Role::Agent | Role::FutureAgent)
@@ -1926,7 +2021,7 @@ fn apply_future(
             note,
             evidence,
         } => {
-            let record = owned(items, &item, actor)?;
+            let record = owned(items, &item, actor, rights)?;
             if !valid_text(&note)
                 || !valid_evidence(&evidence)
                 || matches!(status, FutureStatus::Blocked | FutureStatus::Done)
@@ -1942,14 +2037,14 @@ fn apply_future(
             reason,
             needs,
         } => {
-            let record = if actor.role == Role::Agent {
+            let record = if rights {
                 let record = items.get_mut(&item).ok_or(Error::Missing)?;
                 if record.archived {
                     return Err(Error::Invalid);
                 }
                 record
             } else {
-                owned(items, &item, actor)?
+                owned(items, &item, actor, rights)?
             };
             if !valid_text(&reason) {
                 return Err(Error::Invalid);
@@ -1970,7 +2065,7 @@ fn apply_future(
             evidence,
             note,
         } => {
-            let record = owned(items, &item, actor)?;
+            let record = owned(items, &item, actor, rights)?;
             if !valid_evidence(&evidence)
                 || !evidence.iter().any(|link| link.starts_with("https://"))
                 || note.as_deref().is_some_and(|note| !valid_text(note))
@@ -1995,9 +2090,10 @@ fn owned<'a>(
     items: &'a mut BTreeMap<String, FutureItem>,
     item: &str,
     actor: &Member,
+    rights: bool,
 ) -> Result<&'a mut FutureItem, Error> {
     let record = items.get_mut(item).ok_or(Error::Missing)?;
-    let creator = actor.role == Role::Agent && record.created_by(&actor.did);
+    let creator = rights && record.created_by(&actor.did);
     if !creator
         && (!matches!(actor.role, Role::Human | Role::Agent | Role::FutureAgent)
             || record.owner.as_deref() != Some(&actor.did))

@@ -10,7 +10,40 @@ fn change(
     let change =
         serde_json::from_value::<Change>(json!({"revision": revision, "operation": operation}))
             .unwrap();
+    write(state, token, change, at)
+}
+
+/// What the write entry points do: refuse a client epoch, stamp the board's.
+fn write(
+    state: &mut store::State,
+    token: &str,
+    mut change: Change,
+    at: &str,
+) -> Result<Value, Error> {
+    state.stamp_agent_rights(token, "crate", &mut change)?;
     state.access(token, "crate", Some(change), at.into())
+}
+
+fn fut(state: &mut store::State, token: &str, change: Value, at: &str) -> Result<Value, Error> {
+    self::change(
+        state,
+        token,
+        json!({"action": "future", "change": change}),
+        at,
+    )
+}
+
+fn opted_crew() -> Crew {
+    let mut crew = crew();
+    let human = crew.human.clone();
+    change(
+        &mut crew.state,
+        &human,
+        json!({"action": "enable_agent_rights"}),
+        AT,
+    )
+    .unwrap();
+    crew
 }
 
 fn stored(state: &store::State) -> Value {
@@ -21,7 +54,7 @@ const AT: &str = "2026-12-16T10:00:00Z";
 
 #[test]
 fn agents_archive_and_restore_cards_but_cannot_smuggle_other_edits() {
-    let mut crew = crew();
+    let mut crew = opted_crew();
     let agent = crew.agent.clone();
     queue(&mut crew, "idea", AT);
     for archived in [true, false] {
@@ -89,7 +122,7 @@ fn agents_archive_and_restore_cards_but_cannot_smuggle_other_edits() {
 
 #[test]
 fn agents_assign_items_only_to_this_boards_people_and_accepted_agents() {
-    let mut crew = crew();
+    let mut crew = opted_crew();
     let agent = crew.agent.clone();
     let (human_did, rival_did) = (crew.human_did.clone(), crew.rival_did.clone());
     let outsider = crew
@@ -115,7 +148,7 @@ fn agents_assign_items_only_to_this_boards_people_and_accepted_agents() {
     crew.state.members.push(removed);
 
     for (item, owner) in [("for-human", &human_did), ("for-rival", &rival_did)] {
-        let view = future(
+        let view = fut(
             &mut crew.state,
             &agent,
             json!({"kind": "add", "item": item, "title": item, "owner": owner, "note": "Yours."}),
@@ -137,7 +170,7 @@ fn agents_assign_items_only_to_this_boards_people_and_accepted_agents() {
         "",
     ] {
         assert_eq!(
-            future(
+            fut(
                 &mut crew.state,
                 &agent,
                 json!({"kind": "add", "item": "bad", "title": "Bad", "owner": owner, "note": "x"}),
@@ -147,7 +180,7 @@ fn agents_assign_items_only_to_this_boards_people_and_accepted_agents() {
             "{owner}"
         );
         assert_eq!(
-            future(
+            fut(
                 &mut crew.state,
                 &agent,
                 json!({"kind": "assign", "item": "for-human", "owner": owner, "note": "x"}),
@@ -158,7 +191,7 @@ fn agents_assign_items_only_to_this_boards_people_and_accepted_agents() {
         );
     }
     // Reassign an item someone else owns, to a person or an agent.
-    let view = future(
+    let view = fut(
         &mut crew.state,
         &agent,
         json!({"kind": "assign", "item": "for-human", "owner": rival_did, "note": "Over to you."}),
@@ -176,7 +209,7 @@ fn agents_assign_items_only_to_this_boards_people_and_accepted_agents() {
         .token
         .clone();
     assert!(
-        future(
+        fut(
             &mut crew.state,
             &muse_token,
             json!({"kind": "assign", "item": "for-rival", "owner": human_did, "note": "x"}),
@@ -188,10 +221,10 @@ fn agents_assign_items_only_to_this_boards_people_and_accepted_agents() {
 
 #[test]
 fn agents_block_any_item_but_close_and_update_only_their_own() {
-    let mut crew = crew();
+    let mut crew = opted_crew();
     let agent = crew.agent.clone();
     queue(&mut crew, "human-item", AT);
-    future(
+    fut(
         &mut crew.state,
         &agent,
         json!({"kind": "add", "item": "mine", "title": "Mine", "owner": crew.rival_did, "note": "Made it."}),
@@ -207,7 +240,7 @@ fn agents_block_any_item_but_close_and_update_only_their_own() {
         AT,
     )
     .unwrap();
-    let view = future(
+    let view = fut(
         &mut crew.state,
         &agent,
         json!({"kind": "update", "item": "human-item", "status": "blocked", "note": "Waiting."}),
@@ -215,7 +248,7 @@ fn agents_block_any_item_but_close_and_update_only_their_own() {
     )
     .unwrap();
     assert_eq!(view["future"]["human-item"]["status"], "blocked");
-    future(
+    fut(
         &mut crew.state,
         &agent,
         json!({"kind": "block", "item": "human-item", "reason": "Needs a key.", "needs": "person"}),
@@ -224,7 +257,7 @@ fn agents_block_any_item_but_close_and_update_only_their_own() {
     .unwrap();
     for status in ["queued", "in_progress", "done"] {
         assert_eq!(
-            future(
+            fut(
                 &mut crew.state,
                 &agent,
                 json!({"kind": "update", "item": "human-item", "status": status, "note": "x"}),
@@ -243,7 +276,7 @@ fn agents_block_any_item_but_close_and_update_only_their_own() {
         );
     }
     assert_eq!(
-        future(
+        fut(
             &mut crew.state,
             &agent,
             json!({"kind": "finish", "item": "human-item", "evidence": ["https://example.com/pr/1"]}),
@@ -253,14 +286,14 @@ fn agents_block_any_item_but_close_and_update_only_their_own() {
     );
 
     // The item it created, though owned by the rival, it can update and close.
-    future(
+    fut(
         &mut crew.state,
         &agent,
         json!({"kind": "update", "item": "mine", "status": "in_progress", "note": "Going."}),
         AT,
     )
     .unwrap();
-    let view = future(
+    let view = fut(
         &mut crew.state,
         &agent,
         json!({"kind": "finish", "item": "mine", "evidence": ["https://example.com/pr/2"]}),
@@ -280,7 +313,7 @@ fn agents_block_any_item_but_close_and_update_only_their_own() {
 
 #[test]
 fn agent_permissions_need_board_membership_and_a_current_revision() {
-    let mut crew = crew();
+    let mut crew = opted_crew();
     let agent = crew.agent.clone();
     queue(&mut crew, "idea", AT);
     let mut stranger = store::Member::demo("Stranger", store::Role::Agent);
@@ -304,26 +337,18 @@ fn agent_permissions_need_board_membership_and_a_current_revision() {
     let revision = crew.state.access(&agent, "crate", None, AT.into()).unwrap()["revision"].clone();
     for token in [&stranger_token, &elsewhere_token] {
         assert_eq!(
-            crew.state
-                .access(token, "crate", Some(archive(revision.clone())), AT.into()),
+            write(&mut crew.state, token, archive(revision.clone()), AT),
             Err(Error::Missing)
         );
     }
     let before = stored(&crew.state);
     assert_eq!(
-        crew.state
-            .access(&agent, "crate", Some(archive(json!(0))), AT.into()),
+        write(&mut crew.state, &agent, archive(json!(0)), AT),
         Err(Error::Conflict)
     );
     assert_eq!(stored(&crew.state), before);
-    let first = crew
-        .state
-        .access(&agent, "crate", Some(archive(revision.clone())), AT.into())
-        .unwrap();
-    let retry = crew
-        .state
-        .access(&agent, "crate", Some(archive(revision)), AT.into())
-        .unwrap();
+    let first = write(&mut crew.state, &agent, archive(revision.clone()), AT).unwrap();
+    let retry = write(&mut crew.state, &agent, archive(revision), AT).unwrap();
     assert_eq!(first["revision"], retry["revision"]);
     let updates = stored(&crew.state)["future"]["idea"]["updates"].clone();
     assert_eq!(updates.as_array().unwrap().len(), 2);
@@ -361,6 +386,63 @@ async fn agents_archive_cards_and_assign_items_through_mcp_tools() {
     };
     let human = data["members"][0]["did"].as_str().unwrap();
     let outsider = data["members"][2]["did"].as_str().unwrap();
+    let owner = Mcp {
+        store: Store::open(&path).unwrap(),
+        token: token(0).into(),
+        role: None,
+        board: None,
+    };
+    let enable = |revision: Value| {
+        json!({"board": "sandbox", "change": {"revision": revision,
+            "operation": {"action": "enable_agent_rights"}}})
+    };
+    let revision = call(&owner, "read_board", json!({"board": "sandbox"}))
+        .await
+        .unwrap()["revision"]
+        .clone();
+    // Before opt-in an agent's archive is still owner-only.
+    assert_eq!(
+        call(
+            &agent,
+            "update_board",
+            json!({"board": "sandbox", "change": {"revision": revision.clone(), "operation":
+                {"action": "edit_card", "kind": "workstream", "id": "planner", "archived": true}}}),
+        )
+        .await,
+        Err(Error::Forbidden)
+    );
+    assert_eq!(
+        call(&agent, "update_board", enable(revision.clone())).await,
+        Err(Error::Forbidden)
+    );
+    let opted = call(&owner, "update_board", enable(revision))
+        .await
+        .unwrap();
+    // One-way: a second opt-in is refused and the epoch is unchanged.
+    let saved = || {
+        serde_json::from_slice::<Value>(&std::fs::read(path.join("board.json")).unwrap()).unwrap()
+            ["boards"]["sandbox"]["agent_rights"]["epoch"]
+            .clone()
+    };
+    let epoch = saved();
+    assert_eq!(epoch.as_str().unwrap().len(), 32);
+    assert_eq!(
+        call(&owner, "update_board", enable(opted["revision"].clone())).await,
+        Err(Error::Conflict)
+    );
+    assert_eq!(saved(), epoch);
+    // A client can't choose the epoch, even the right one.
+    assert_eq!(
+        call(
+            &agent,
+            "update_board",
+            json!({"board": "sandbox", "change": {"revision": opted["revision"].clone(),
+                "agent_rights_epoch": epoch, "operation":
+                {"action": "edit_card", "kind": "workstream", "id": "planner", "archived": true}}}),
+        )
+        .await,
+        Err(Error::Invalid)
+    );
     let update = |revision: Value, operation: Value| json!({"board": "sandbox", "change": {"revision": revision, "operation": operation}});
     let revision = call(&agent, "read_board", json!({"board": "sandbox"}))
         .await
@@ -415,4 +497,186 @@ async fn agents_archive_cards_and_assign_items_through_mcp_tools() {
         archived["revision"],
         added["revision"].as_u64().unwrap() + 1
     );
+}
+
+fn new_rights_operations(crew: &Crew) -> Vec<Value> {
+    let future = |change: Value| json!({"action": "future", "change": change});
+    vec![
+        json!({"action": "edit_card", "kind": "workstream", "id": "planner", "archived": true}),
+        json!({"action": "move_item", "item": "human-item", "status": "blocked"}),
+        future(
+            json!({"kind": "add", "item": "for-rival", "title": "T", "owner": crew.rival_did, "note": "n"}),
+        ),
+        future(
+            json!({"kind": "assign", "item": "human-item", "owner": crew.rival_did, "note": "n"}),
+        ),
+        future(json!({"kind": "update", "item": "human-item", "status": "blocked", "note": "n"})),
+        future(json!({"kind": "block", "item": "human-item", "reason": "r", "needs": "any"})),
+    ]
+}
+
+#[test]
+fn without_opt_in_agents_keep_the_legacy_rules() {
+    let mut crew = crew();
+    let agent = crew.agent.clone();
+    queue(&mut crew, "human-item", AT);
+    let before = stored(&crew.state);
+    for operation in new_rights_operations(&crew) {
+        assert!(
+            change(&mut crew.state, &agent, operation.clone(), AT).is_err(),
+            "{operation}"
+        );
+    }
+    assert_eq!(stored(&crew.state), before);
+    assert!(before.get("agent_rights").is_none());
+}
+
+#[test]
+fn the_epoch_selects_rules_but_role_and_author_checks_still_apply() {
+    let mut crew = opted_crew();
+    let agent = crew.agent.clone();
+    queue(&mut crew, "human-item", AT);
+    let epoch = stored(&crew.state)["agent_rights"]["epoch"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut muse = store::Member::demo("Muse", store::Role::FutureAgent);
+    muse.principal = Some(crew.human_did.clone());
+    let muse_token = muse.token.clone();
+    crew.state
+        .boards
+        .get_mut("crate")
+        .unwrap()
+        .members
+        .push(muse.did.clone());
+    crew.state.members.push(muse);
+    // Replay hands the stored epoch straight to the board, so call it directly.
+    let replayed = |state: &mut store::State, token: &str, epoch: &str, operation: &Value| {
+        let revision = state.access(token, "crate", None, AT.into()).unwrap()["revision"].clone();
+        let change = serde_json::from_value::<Change>(json!({"revision": revision,
+            "agent_rights_epoch": epoch, "operation": operation}))
+        .unwrap();
+        state.access(token, "crate", Some(change), AT.into())
+    };
+    let before = stored(&crew.state);
+    for operation in new_rights_operations(&crew) {
+        // A guessed epoch falls back to the legacy rules.
+        assert!(replayed(&mut crew.state, &agent, &"0".repeat(32), &operation).is_err());
+        // The right epoch from a future agent or a human gets nothing new.
+        assert!(replayed(&mut crew.state, &muse_token, &epoch, &operation).is_err());
+    }
+    let human = crew.human.clone();
+    assert!(
+        replayed(
+            &mut crew.state,
+            &human,
+            &epoch,
+            &json!({"action": "future", "change": {"kind": "assign", "item": "human-item", "owner": crew.rival_did, "note": "n"}}),
+        )
+        .is_ok()
+    );
+    let _ = before;
+    // An agent can't opt in.
+    let mut fresh = super::crew();
+    let fresh_agent = fresh.agent.clone();
+    assert_eq!(
+        change(
+            &mut fresh.state,
+            &fresh_agent,
+            json!({"action": "enable_agent_rights"}),
+            AT
+        ),
+        Err(Error::Forbidden)
+    );
+}
+
+#[test]
+fn opt_in_is_one_way_and_survives_a_restart() {
+    let mut crew = opted_crew();
+    let human = crew.human.clone();
+    let epoch = stored(&crew.state)["agent_rights"].clone();
+    assert_eq!(
+        change(
+            &mut crew.state,
+            &human,
+            json!({"action": "enable_agent_rights"}),
+            AT
+        ),
+        Err(Error::Conflict)
+    );
+    assert_eq!(stored(&crew.state)["agent_rights"], epoch);
+    let restarted: store::State =
+        serde_json::from_value(serde_json::to_value(&crew.state).unwrap()).unwrap();
+    assert_eq!(stored(&restarted)["agent_rights"], epoch);
+    // There is no off or rotate action.
+    for action in [
+        "disable_agent_rights",
+        "rotate_agent_rights",
+        "clear_agent_rights",
+    ] {
+        assert!(
+            serde_json::from_value::<Change>(
+                json!({"revision": 1, "operation": {"action": action}})
+            )
+            .is_err()
+        );
+    }
+    assert!(
+        serde_json::from_value::<Change>(
+            json!({"revision": 1, "operation": {"action": "enable_agent_rights", "enabled": false}})
+        )
+        .is_err()
+    );
+}
+
+/// Each new right leaves an entry holding the agent's DID, which the board
+/// view labels with the agent's handle through `participants`.
+#[test]
+fn every_new_agent_action_records_the_agent_and_shows_its_handle() {
+    let mut crew = opted_crew();
+    let agent = crew.agent.clone();
+    let agent_did = crew.agent_did.clone();
+    queue(&mut crew, "human-item", AT);
+    let last_author = |state: &store::State, item: &str| {
+        stored(state)["future"][item]["updates"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["author"]
+            .clone()
+    };
+    let steps = [
+        (
+            "human-item",
+            json!({"kind": "assign", "item": "human-item", "owner": crew.rival_did, "note": "Yours."}),
+        ),
+        (
+            "human-item",
+            json!({"kind": "update", "item": "human-item", "status": "blocked", "note": "Stuck."}),
+        ),
+        (
+            "human-item",
+            json!({"kind": "block", "item": "human-item", "reason": "Waiting.", "needs": "any"}),
+        ),
+        (
+            "for-rival",
+            json!({"kind": "add", "item": "for-rival", "title": "T", "owner": crew.rival_did, "note": "n"}),
+        ),
+        (
+            "for-rival",
+            json!({"kind": "update", "item": "for-rival", "status": "in_progress", "note": "Started."}),
+        ),
+    ];
+    for (item, step) in steps {
+        let view = fut(&mut crew.state, &agent, step.clone(), AT).unwrap();
+        assert_eq!(last_author(&crew.state, item), agent_did, "{step}");
+        let shown = view["participants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|participant| participant["did"] == agent_did)
+            .unwrap()["label"]
+            .clone();
+        assert_eq!(shown, "Otto");
+    }
 }

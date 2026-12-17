@@ -134,6 +134,7 @@ pub(in crate::project_board) fn state(human: Member, agent: Member, outsider: Me
                 revision: 1,
                 future: BTreeMap::new(),
                 requests: BTreeMap::new(),
+                agent_rights: None,
                 streams,
             },
         ),
@@ -148,6 +149,7 @@ pub(in crate::project_board) fn state(human: Member, agent: Member, outsider: Me
                 revision: 1,
                 future: BTreeMap::new(),
                 requests: BTreeMap::new(),
+                agent_rights: None,
                 streams: BTreeMap::new(),
             },
         ),
@@ -162,6 +164,7 @@ pub(in crate::project_board) fn state(human: Member, agent: Member, outsider: Me
                 revision: 1,
                 future: BTreeMap::new(),
                 requests: BTreeMap::new(),
+                agent_rights: None,
                 streams: BTreeMap::new(),
             },
         ),
@@ -306,6 +309,7 @@ pub(in crate::project_board) fn daily(
             streams,
             future,
             requests: BTreeMap::new(),
+            agent_rights: None,
         },
     )]);
     let credentials = members

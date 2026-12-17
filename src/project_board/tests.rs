@@ -226,16 +226,10 @@ async fn human_can_queue_a_self_assigned_task_once() {
             }}
         })
     };
-    // Nobody can queue it for someone outside this board.
     assert_eq!(
-        request(
-            &app,
-            "crate",
-            token(1),
-            Some(add(&data["members"][2]["did"]))
-        )
-        .await
-        .0,
+        request(&app, "crate", token(1), Some(add(&human["viewer"])))
+            .await
+            .0,
         StatusCode::FORBIDDEN
     );
     let change = add(&human["viewer"]);
@@ -324,7 +318,7 @@ async fn agents_queue_unassigned_items_and_claim_them_once() {
 }
 
 #[tokio::test]
-async fn agents_queue_items_only_for_this_boards_participants() {
+async fn agents_cannot_queue_items_for_other_participants() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("private");
     Store::init(&path).unwrap();
@@ -332,26 +326,20 @@ async fn agents_queue_items_only_for_this_boards_participants() {
         serde_json::from_slice(&std::fs::read(path.join("board.json")).unwrap()).unwrap();
     let token = |index: usize| data["members"][index]["token"].as_str().unwrap();
     let store = Store::open(&path).unwrap();
-    let change = |owner: &Value| {
-        serde_json::from_value(json!({
-            "revision": 1,
-            "operation": {"action": "future", "change": {
-                "kind": "add", "item": "for-human", "title": "Review", "owner": owner, "note": "Please."
-            }}
-        }))
-        .unwrap()
-    };
-    // Another board's member is not a valid owner here.
+    let human = data["members"][0]["did"].clone();
+    let change = json!({
+        "revision": 1,
+        "operation": {"action": "future", "change": {
+            "kind": "add", "item": "for-human", "title": "Review", "owner": human, "note": "Please."
+        }}
+    });
     assert_eq!(
-        store.access(token(1), "crate", Some(change(&data["members"][2]["did"]))),
+        store.access(
+            token(1),
+            "crate",
+            Some(serde_json::from_value(change).unwrap())
+        ),
         Err(Error::Forbidden)
-    );
-    let view = store
-        .access(token(1), "crate", Some(change(&data["members"][0]["did"])))
-        .unwrap();
-    assert_eq!(
-        view["future"]["for-human"]["owner"],
-        data["members"][0]["did"]
     );
 }
 
