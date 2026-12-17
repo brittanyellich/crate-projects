@@ -290,10 +290,20 @@ const diagRoutes = new Map([
   ["/.well-known/did.json", "did_document"],
 ]);
 
-function stripDiagnostic(response, pathname, label) {
+// OAuth routes always log one fixed line ({event, route, method, status}),
+// so a single sign-in attempt is visible in Workers Logs even without a
+// diagnostic. Nothing from the URL, headers or body is included.
+const oauthRoutes = new Set(["authorize", "callback", "consent", "token"]);
+
+function stripDiagnostic(response, pathname, label, method) {
   const route = label ?? diagRoutes.get(pathname) ?? "other";
   const value = response.headers.get(diagHeader);
-  if (value === null) return response;
+  if (value === null) {
+    if (oauthRoutes.has(route)) {
+      console.log(JSON.stringify({ event: "oauth", route, method: method === "POST" ? "POST" : "GET", status: response.status }));
+    }
+    return response;
+  }
   const match = value.length <= 160 ? diagPattern.exec(value) : null;
   if (match) {
     console.log(JSON.stringify({
@@ -328,7 +338,8 @@ export default {
       return new Response("Not found", { status: 404, headers: { "Cache-Control": "no-store" } });
     }
     const response = stripDiagnostic(await env.PROJECTS.getByName("project.crate.social").fetch(request), url.pathname,
-      actionApi ? "action_api" : guideConsent ? "guide_consent" : guideMetadata ? "guide_metadata" : undefined);
+      actionApi ? "action_api" : guideConsent ? "guide_consent" : guideMetadata ? "guide_metadata" : undefined,
+      request.method);
     // Older app images set no-referrer on native sign-in forms. This
     // compatibility header preserves same-site POST Origin validation.
     if (request.method === "GET" && browserFormPaths.has(url.pathname) && response.ok

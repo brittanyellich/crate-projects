@@ -64,6 +64,21 @@ After merging the reviewed release to `main`, run **Deploy Projects** (`.github/
 
 Runtime secrets (signing JWK, session keys, and the migration-only `PROJECTS_AUTHORITY_DID` and `PROJECTS_ROSTER`) stay in the Worker configuration; the workflow deploys with `--keep-vars` and never sets them. Projects stages its own Wrangler configuration and deploys only `crate-projects`. The workflow builds and smoke-tests the staged revision in a container first, deploys, then runs `deploy/projects/smoke.sh` against the public host (with two retries).
 
+### Workers Logs (temporary)
+
+`wrangler.jsonc` turns on persisted Workers Logs to diagnose sign-in failures:
+
+- **Worker only.** `invocation_logs: false`, `redact_query_string: true`, and traces and Issues are off. The container's stdout and stderr aren't persisted (`containers[].observability.logs.enabled: false`). This is set explicitly, because an omitted container setting keeps whatever the application had before.
+- **Two fixed-shape lines,** both in `stripDiagnostic`:
+  - `{event:"oauth", route, method, status}` for `/oauth/authorize`, `/oauth/atproto/callback`, `/oauth/consent` and `/oauth/token`;
+  - the allowlisted `x-crate-diag` line `{diag, route, status}`, or `{diag:"invalid", ...}`.
+  
+  Routes are fixed labels. Nothing from the path, query, headers, body, codes, tokens or account is logged, and the tests in `tests/projects-policy-worker.mjs` enforce that. Uncaught exceptions can still be recorded; the Worker only throws fixed messages.
+- **Volume:** full sampling (`head_sampling_rate: 1`), so a single sign-in attempt is captured. Only OAuth requests and failing diagnostics produce a line.
+- **Probe after a deploy:** `curl -s -o /dev/null -w '%{http_code}' https://project.crate.social/oauth/authorize` returns 400 and stores `{"event":"oauth","route":"authorize","method":"GET","status":400}`. It changes nothing and needs no sign-in.
+- **Retention:** Cloudflare keeps Workers Logs for 3 days on the Free plan and 7 days on Workers Paid, then deletes them. Nothing is exported.
+- **Turning it off:** set `"observability": {"enabled": false, "logs": {"enabled": false, "persist": false}}` in a reviewed PR and run **Deploy Projects**. Don't just delete the block. Logs already stored age out at the retention limit. In an emergency, turn off Workers Logs under **Workers → crate-projects → Settings → Observability**; the next deploy reapplies whatever `wrangler.jsonc` says.
+
 ### Rollback
 
 If the public smoke check fails or a release misbehaves:

@@ -649,3 +649,35 @@ test('the Worker forwards only the exact action API, DID document and guide cons
   for (const [method, path] of refused) assert.equal((await send(method, path)).status, 404, `${method} ${path}`);
   assert.deepEqual(seen, allowed.map(([m, p]) => `${m} ${p}`));
 });
+
+test('OAuth routes log one fixed line with nothing from the URL, headers or body', async () => {
+  const secret = 'code=abc123&state=s3cret&client_id=https%3A%2F%2Fclient.example%2Fmeta&did=did:plc:abcdefghijklmnopqrstuvwx';
+  for (const [path, method, route] of [
+    ['/oauth/authorize', 'GET', 'authorize'], ['/oauth/atproto/callback', 'GET', 'callback'],
+    ['/oauth/consent', 'POST', 'consent'], ['/oauth/token', 'POST', 'token'],
+  ]) {
+    const { response, logs } = await proxy(undefined, `${path}?${secret}`, method);
+    await assertUnchanged(response);
+    assert.equal(logs.length, 1);
+    assert.deepEqual(JSON.parse(logs[0]), { event: 'oauth', route, method, status: 500 });
+    for (const part of ['abc123', 's3cret', 'client.example', 'did:plc', '?']) assert(!logs[0].includes(part));
+  }
+  for (const path of ['/boards', '/mcp', '/healthz']) {
+    const { logs } = await proxy(undefined, path);
+    assert.equal(logs.length, 0);
+  }
+});
+
+test('observability persists sparse Worker logs only', async () => {
+  const text = await readFile(new URL('../deploy/projects/wrangler.jsonc', import.meta.url), 'utf8');
+  const config = JSON.parse(text);
+  assert.deepEqual(config.observability, {
+    enabled: true, head_sampling_rate: 1, redact_query_string: true,
+    logs: { enabled: true, head_sampling_rate: 1, invocation_logs: false, persist: true },
+    traces: { enabled: false }, issues: { enabled: false },
+  });
+  for (const container of config.containers) assert.deepEqual(container.observability, { logs: { enabled: false } });
+  // The Worker's only log emitters are the two fixed-shape lines in stripDiagnostic.
+  assert.equal(source.match(/console\.(log|info|warn|error|debug)\(/g).length, 3);
+  assert(!/console\.(info|warn|error|debug)\(/.test(source));
+});
