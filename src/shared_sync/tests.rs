@@ -1015,3 +1015,108 @@ async fn bound_authority_rejects_an_owner_whose_did_resolves_elsewhere() {
     );
     server.abort();
 }
+
+/// A cross-PDS owner's Space credential is exchanged with the owner's own
+/// PDS, never with the Crate PDS. Three distinct servers: the actor PDS, the
+/// Crate PDS and the directory that resolves the owner's DID.
+#[tokio::test]
+async fn bound_authority_exchanges_the_credential_with_the_actor_pds_only() {
+    #[derive(Clone)]
+    struct Pds {
+        exchanges: Arc<Mutex<usize>>,
+        signing_key: Arc<atproto_identity::key::KeyData>,
+    }
+    async fn authorize(State(pds): State<Pds>, Json(body): Json<Value>) -> Json<Value> {
+        *pds.exchanges.lock().unwrap() += 1;
+        assert_eq!(body["delegationToken"], "delegation");
+        let minted = create_space_credential(
+            OWNER,
+            &SpaceUri::parse(&space_uri()).unwrap(),
+            body["credentialKey"].as_str().unwrap(),
+            None,
+            &pds.signing_key,
+            60,
+        )
+        .unwrap();
+        Json(json!({"credential": minted.token}))
+    }
+    async fn serve(router: Router) -> (Url, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let origin = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        (
+            origin,
+            tokio::spawn(async move { axum::serve(listener, router).await.unwrap() }),
+        )
+    }
+    let pds = || Pds {
+        exchanges: Arc::default(),
+        signing_key: Arc::new(generate_key(KeyType::P256Private).unwrap()),
+    };
+    let (actor, crate_pds) = (pds(), pds());
+    let route = |state: Pds| {
+        Router::new()
+            .route(
+                "/xrpc/com.atproto.space.authorizeSpaceSync",
+                post(authorize),
+            )
+            .with_state(state)
+    };
+    let (actor_origin, actor_server) = serve(route(actor.clone())).await;
+    let (crate_origin, crate_server) = serve(route(crate_pds.clone())).await;
+    let endpoint = actor_origin.to_string();
+    let (directory, directory_server) = serve(Router::new().route(
+        "/plc/{did}",
+        get(move |Path(did): Path<String>| {
+            let endpoint = endpoint.clone();
+            async move {
+                Json(json!({"id": did, "service": [{"id": "#atproto_pds",
+                    "type": "AtprotoPersonalDataServer", "serviceEndpoint": endpoint}]}))
+            }
+        }),
+    ))
+    .await;
+    assert!(actor_origin != crate_origin && crate_origin != directory);
+
+    // Production construction: the Crate pin plus the actor's bound PDS.
+    let bound = SharedSync::new(
+        "https://crate-pds.example",
+        "https://crate-pds.example",
+        &[],
+    )
+    .unwrap()
+    .for_bound_authority("https://actor-pds.example/")
+    .unwrap();
+    assert_eq!(bound.origins.len(), 1);
+    // Loopback test servers cannot be HTTPS public origins, so only the
+    // transport is redirected to them; the pin shape stays the same.
+    let mut sync = bound.clone();
+    sync.http = reqwest::Client::builder().no_proxy().build().unwrap();
+    sync.origins = BTreeSet::from([actor_origin.clone()]);
+    sync.authority_origin = actor_origin;
+    sync.plc_directory = directory.join("./plc/").unwrap();
+
+    let space = SpaceUri::parse(&space_uri()).unwrap();
+    sync.projects_credential(&space, "delegation")
+        .await
+        .unwrap();
+    assert_eq!(*actor.exchanges.lock().unwrap(), 1);
+    assert_eq!(*crate_pds.exchanges.lock().unwrap(), 0);
+
+    // The same owner through a Crate-pinned runtime is refused before any
+    // exchange: its DID resolves to the actor PDS, not the pinned authority.
+    let mut pinned = sync.clone();
+    pinned.origins = BTreeSet::from([crate_origin.clone()]);
+    pinned.authority_origin = crate_origin;
+    assert!(
+        pinned
+            .projects_credential(&space, "delegation")
+            .await
+            .is_err()
+    );
+    assert_eq!(*crate_pds.exchanges.lock().unwrap(), 0);
+    for server in [actor_server, crate_server, directory_server] {
+        server.abort();
+    }
+}
