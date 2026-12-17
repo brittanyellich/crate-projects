@@ -20,7 +20,19 @@ pub(super) fn key_path(broker: &Broker) -> Option<PathBuf> {
     if broker.scope != projects::SCOPE || !broker.upstream.selects_account() {
         return None;
     }
+    #[cfg(test)]
+    if let Some(path) = TEST_KEY_PATH.with(|path| path.borrow().clone()) {
+        return Some(path);
+    }
     env::var_os("PROJECTS_MCP_SESSION_KEY_PATH").map(PathBuf::from)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Enables connector refresh for brokers used on this test thread without
+    /// touching the process environment other tests read.
+    pub(super) static TEST_KEY_PATH: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 fn binding(resource: &Url, client: &str) -> Vec<u8> {

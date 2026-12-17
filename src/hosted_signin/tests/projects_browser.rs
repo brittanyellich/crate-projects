@@ -14,6 +14,8 @@ use projects_space::{COLLECTION, Profile, ProjectsSpace};
 
 use crate::project_board::store::{Error as BoardError, Role};
 
+mod connector_http;
+
 const HOST: &str = "https://project.crate.social";
 const RESOURCE: &str = "https://project.crate.social/mcp";
 
@@ -1810,7 +1812,13 @@ async fn connector_lifetimes(
         ConnectorSecret::Current(owner.clone())
     );
     let next = super::super::nonce();
-    assert!(restarted.rotate_connector(&secret, &next).await.unwrap());
+    assert!(
+        restarted
+            .rotate_connector(&secret, &next)
+            .await
+            .unwrap()
+            .is_some()
+    );
     let expiry = restarted.connector_expiry_for_test().await.unwrap();
     assert!(expiry.abs_diff(clock() + CONNECTOR_IDLE) <= 5);
     assert_eq!(restarted.connector_issued_for_test().await, Some(issued));
@@ -1822,10 +1830,11 @@ async fn connector_lifetimes(
         ConnectorSecret::JustReplaced
     );
     assert!(
-        !restarted
+        restarted
             .rotate_connector(&secret, &super::super::nonce())
             .await
             .unwrap()
+            .is_none()
     );
     assert_eq!(
         policy
@@ -1862,9 +1871,11 @@ async fn connector_lifetimes(
             let slot = policy.slot(&family).unwrap();
             let _lock = slot.lock().await;
             match slot.connector_secret(&secret).await.unwrap() {
-                ConnectorSecret::Current(_) => {
-                    slot.rotate_connector(&secret, &replacement).await.unwrap()
-                }
+                ConnectorSecret::Current(_) => slot
+                    .rotate_connector(&secret, &replacement)
+                    .await
+                    .unwrap()
+                    .is_some(),
                 ConnectorSecret::JustReplaced => false,
                 other => panic!("unexpected {other:?}"),
             }
@@ -1898,7 +1909,12 @@ async fn connector_lifetimes(
     for _ in 0..3 {
         slot.age_connector_for_test(25 * DAY, false).await;
         let next = super::super::nonce();
-        assert!(slot.rotate_connector(&secret, &next).await.unwrap());
+        assert!(
+            slot.rotate_connector(&secret, &next)
+                .await
+                .unwrap()
+                .is_some()
+        );
         secret = next;
     }
     let issued = slot.connector_issued_for_test().await.unwrap();
@@ -2066,6 +2082,7 @@ async fn workspace_policy_slots_reopen_and_remove_independently() {
                     .rotate_connector(&secret, &replacement)
                     .await
                     .unwrap()
+                    .is_some()
             );
             assert_eq!(
                 reconstructed.connector_expiry_for_test().await,
@@ -2076,6 +2093,7 @@ async fn workspace_policy_slots_reopen_and_remove_independently() {
                     .rotate_connector(&secret, &replacement)
                     .await
                     .unwrap()
+                    .is_some()
             );
         }
         assert!(!connector.revoke_connector(&secret).await.unwrap());
@@ -2101,6 +2119,7 @@ async fn workspace_policy_slots_reopen_and_remove_independently() {
                 .rotate_connector(&secret, &replacement)
                 .await
                 .unwrap()
+                .is_some()
         );
         connector_lifetimes(&policy, &seed, &owner).await;
         let slot = policy.owner_policy_slot(&space.to_string(), true);

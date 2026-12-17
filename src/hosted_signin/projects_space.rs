@@ -545,6 +545,11 @@ impl ProjectsSpace {
         Ok(self.grant(actor, role, setup, call))
     }
 
+    #[cfg(test)]
+    pub(super) fn grant_for_test(self: &Arc<Self>, actor: String, call: Call) -> ProjectGrant {
+        self.grant(actor, Role::Agent, false, call)
+    }
+
     fn grant(self: &Arc<Self>, actor: String, role: Role, setup: bool, call: Call) -> ProjectGrant {
         ProjectGrant {
             space: self.clone(),

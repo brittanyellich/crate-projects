@@ -35,9 +35,11 @@ pub(super) const CONNECTOR_ABSOLUTE: u64 = 90 * 24 * 60 * 60;
 /// Releases before the absolute cap stored `created + 30 days` as the only
 /// deadline, so an old record's creation time is `expires - LEGACY_MAX_AGE`.
 const LEGACY_CONNECTOR_MAX_AGE: u64 = 30 * 24 * 60 * 60;
-/// A refresh presented with the secret it replaced this recently is a benign
-/// concurrent refresh, refused without ending the session. Later replay of a
-/// replaced secret ends the whole connector session.
+/// Only the immediately previous refresh secret is remembered. Presented
+/// within this many seconds of its replacement it is a benign concurrent
+/// refresh: refused as temporarily unavailable, the session kept. Presented
+/// later, it revokes the session. Any older secret is simply unknown: refused
+/// with invalid_grant, without revoking anything.
 pub(super) const CONNECTOR_REUSE_GRACE: u64 = 60;
 
 /// The connector's next deadline: the inactivity window from `now`, never past
@@ -52,10 +54,13 @@ pub(super) fn connector_deadline(now: u64, issued: u64, upstream: Option<u64>) -
 #[derive(Debug, PartialEq)]
 pub(super) enum ConnectorSecret {
     Current(Did),
-    /// Replaced within [`CONNECTOR_REUSE_GRACE`]: a lost race, not theft.
+    /// The immediately previous secret, replaced within
+    /// [`CONNECTOR_REUSE_GRACE`]: a lost race, not theft.
     JustReplaced,
-    /// Replaced earlier: a replay. The caller ends the session.
+    /// The immediately previous secret, replaced earlier: a replay. The
+    /// caller ends the session.
     Replayed,
+    /// Anything else, including secrets older than the previous one.
     Unknown,
 }
 const HOSTED_BROWSER_MAX_AGE: u64 = 7 * 24 * 60 * 60;
@@ -150,6 +155,14 @@ impl Record {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Routes Worker policy-store requests opened on this test thread through
+    /// an in-process fake of `projects-policy-store.internal`.
+    pub(super) static TEST_POLICY_STORE: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -241,13 +254,17 @@ impl BrowserSessions {
         purpose: &str,
         max_age: u64,
     ) -> io::Result<Self> {
+        let builder = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(5));
+        #[cfg(test)]
+        let builder = match TEST_POLICY_STORE.with(|proxy| proxy.borrow().clone()) {
+            Some(proxy) => builder.proxy(reqwest::Proxy::http(proxy).map_err(io::Error::other)?),
+            None => builder,
+        };
         let backend = Backend::Worker {
-            client: reqwest::Client::builder()
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(std::time::Duration::from_secs(5))
-                .build()
-                .map_err(io::Error::other)?,
+            client: builder.build().map_err(io::Error::other)?,
         };
         let binding = serde_json::to_vec(&(purpose, pds.as_str(), client, &scopes))
             .map_err(io::Error::other)?;
@@ -620,12 +637,13 @@ impl Slot {
         }
     }
 
+    /// Saves a new connector session and returns its deadline (Unix seconds).
     pub(super) async fn create_connector(
         &self,
         session: Session,
         subject: &Did,
         secret: &str,
-    ) -> io::Result<()> {
+    ) -> io::Result<u64> {
         if !opaque(secret) {
             return Err(io::Error::other("invalid Projects connector secret"));
         }
@@ -634,19 +652,22 @@ impl Slot {
         if worker && self.read().await?.is_some() {
             return Err(io::Error::other("Projects connector family already exists"));
         }
+        let now = now();
+        let expires = connector_deadline(now, now, None);
         self.write(
             Record {
-                expires: connector_deadline(now(), now(), None),
+                expires,
                 session,
                 connector_secret: Some(fingerprint(secret)),
                 pds: self.actor_pds.as_ref().map(Url::to_string),
-                issued: Some(now()),
+                issued: Some(now),
                 previous_connector_secret: None,
                 rotated: None,
             },
             worker,
         )
-        .await
+        .await?;
+        Ok(expires)
     }
 
     // Hold the slot lock across proof validation, upstream restoration, and rotation.
@@ -668,11 +689,13 @@ impl Slot {
             }))
     }
 
+    /// Replaces the refresh secret, returning the session's new deadline
+    /// (Unix seconds), or `None` when `secret` is not the current one.
     pub(super) async fn rotate_connector(
         &self,
         secret: &str,
         replacement: &str,
-    ) -> io::Result<bool> {
+    ) -> io::Result<Option<u64>> {
         if !opaque(replacement) || secret == replacement {
             return Err(io::Error::other(
                 "invalid Projects connector replacement secret",
@@ -683,7 +706,7 @@ impl Slot {
             .await?
             .filter(|record| record.matches_connector_secret(secret))
         else {
-            return Ok(false);
+            return Ok(None);
         };
         let now = now();
         record.issued = Some(record.issued());
@@ -691,8 +714,9 @@ impl Slot {
         record.rotated = Some(now);
         record.connector_secret = Some(fingerprint(replacement));
         record.expires = connector_deadline(now, record.issued(), None);
+        let expires = record.expires;
         self.write(record, true).await?;
-        Ok(true)
+        Ok(Some(expires))
     }
 
     pub(super) async fn revoke_connector(&self, secret: &str) -> io::Result<bool> {
