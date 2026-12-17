@@ -80,6 +80,8 @@ pub(super) struct ProjectGrant {
     pub(super) selected_policy_slot: Option<super::projects_sessions::Slot>,
     pub(super) connector_seed: Option<atrium_oauth::store::session::Session>,
     pub(super) browser_seed: Option<atrium_oauth::store::session::Session>,
+    /// The PDS the actor's DID document named at sign-in.
+    pub(super) actor_pds: Option<url::Url>,
 }
 
 impl ProjectsSpace {
@@ -472,6 +474,7 @@ impl ProjectsSpace {
             call,
             selected_policy_slot: None,
             connector_seed: None,
+            actor_pds: None,
             browser_seed: None,
             manage_members: false,
             owned_spaces: false,
@@ -3561,6 +3564,7 @@ mod tests {
             call: Arc::new(|_, _, _| panic!("no network call is allowed before owner sign-in")),
             selected_policy_slot: None,
             connector_seed: None,
+            actor_pds: None,
             browser_seed: None,
             manage_members: false,
             owned_spaces: false,
@@ -3618,6 +3622,7 @@ mod tests {
             call,
             selected_policy_slot: None,
             connector_seed: None,
+            actor_pds: None,
             browser_seed: None,
             manage_members: false,
             owned_spaces: false,

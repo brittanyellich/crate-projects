@@ -62,6 +62,9 @@ pub(super) struct Slot {
     id: String,
     worker_endpoint: Option<String>,
     worker_version: Arc<std::sync::Mutex<Option<reqwest::header::HeaderValue>>>,
+    /// The PDS the actor's DID document named at sign-in, when it isn't the
+    /// configured PDS (for example a bsky.network host).
+    actor_pds: Option<Url>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -70,6 +73,15 @@ struct Record {
     session: Session,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     connector_secret: Option<[u8; 32]>,
+    /// The actor's resolved PDS. Records without one belong to the configured PDS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pds: Option<String>,
+}
+
+impl Record {
+    fn pds(&self) -> Option<Url> {
+        self.pds.as_deref().and_then(|pds| Url::parse(pds).ok())
+    }
 }
 
 impl Record {
@@ -219,6 +231,7 @@ impl BrowserSessions {
                 "http://projects-policy-store.internal/connector-session/{id}"
             )),
             worker_version: Default::default(),
+            actor_pds: None,
             id,
         })
     }
@@ -241,6 +254,7 @@ impl BrowserSessions {
             storage: self.0.clone(),
             worker_endpoint: scoped.then(|| format!("{POLICY_ENDPOINT}/{id}")),
             worker_version: Default::default(),
+            actor_pds: None,
             id,
         }
     }
@@ -255,6 +269,7 @@ impl BrowserSessions {
                 id,
                 worker_endpoint,
                 worker_version: Default::default(),
+                actor_pds: None,
             }
         })
     }
@@ -331,8 +346,16 @@ impl Slot {
         self.storage.operations.lock().await
     }
 
-    fn validate(&self, session: &Session, subject: &Did) -> io::Result<()> {
+    /// Binds sessions this slot saves to the PDS the actor's DID document
+    /// named at sign-in. Restoring a session checks that PDS again.
+    pub(super) fn with_actor_pds(mut self, pds: Url) -> Self {
+        self.actor_pds = (pds != self.storage.pds).then_some(pds);
+        self
+    }
+
+    fn validate(&self, session: &Session, subject: &Did, pds: Option<&Url>) -> io::Result<()> {
         let token = &session.token_set;
+        let audience = Url::parse(&token.aud).ok();
         if &token.sub == subject
             // Sign-in pinned the issuer the PDS names; bsky.network PDSes name
             // the bsky.social entryway, so only the audience must be the PDS.
@@ -341,7 +364,7 @@ impl Slot {
                     || (issuer.path() == "/"
                         && crate_projects::net_guard::public_origin(issuer.as_str()).is_ok())
             })
-            && Url::parse(&token.aud).ok().as_ref() == Some(&self.storage.pds)
+            && audience.as_ref() == Some(pds.unwrap_or(&self.storage.pds))
             && (self.is_owned_browser_session(session)
                 || crate::oauth_scopes::same_scopes(
                     self.storage.scopes.iter().map(String::as_str),
@@ -357,7 +380,17 @@ impl Slot {
         {
             Ok(())
         } else {
-            Err(io::Error::other("invalid Projects browser grant"))
+            eprintln!(
+                "projects: refused a session for {}: issuer {:?}, audience {:?}, expected PDS {:?}",
+                subject.as_str(),
+                token.iss,
+                token.aud,
+                pds.unwrap_or(&self.storage.pds).as_str()
+            );
+            Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "invalid Projects browser grant",
+            ))
         }
     }
 
@@ -428,8 +461,12 @@ impl Slot {
             unseal(&self.storage.key, &self.aad(), &mut ciphertext).map_err(unusable)?;
         let record: Record =
             serde_json::from_slice(plaintext).map_err(|error| unusable(io::Error::other(error)))?;
-        self.validate(&record.session, &record.session.token_set.sub)
-            .map_err(unusable)?;
+        self.validate(
+            &record.session,
+            &record.session.token_set.sub,
+            record.pds().as_ref(),
+        )
+        .map_err(unusable)?;
         if record.expires <= now() {
             self.remove().await?;
             return Ok(None);
@@ -479,7 +516,7 @@ impl Slot {
         if !opaque(secret) {
             return Err(io::Error::other("invalid Projects connector secret"));
         }
-        self.validate(&session, subject)?;
+        self.validate(&session, subject, self.actor_pds.as_ref())?;
         let worker = matches!(self.storage.backend, Backend::Worker { .. });
         if worker && self.read().await?.is_some() {
             return Err(io::Error::other("Projects connector family already exists"));
@@ -489,6 +526,7 @@ impl Slot {
                 expires: now() + CONNECTOR_MAX_AGE,
                 session,
                 connector_secret: Some(fingerprint(secret)),
+                pds: self.actor_pds.as_ref().map(Url::to_string),
             },
             worker,
         )
@@ -536,12 +574,13 @@ impl Slot {
     }
 
     pub(super) async fn create(&self, session: Session, subject: &Did) -> io::Result<()> {
-        self.validate(&session, subject)?;
+        self.validate(&session, subject, self.actor_pds.as_ref())?;
         self.write(
             Record {
                 expires: now() + self.max_age(),
                 session,
                 connector_secret: None,
+                pds: self.actor_pds.as_ref().map(Url::to_string),
             },
             false,
         )
@@ -549,12 +588,13 @@ impl Slot {
     }
 
     pub(super) async fn replace(&self, session: Session, subject: &Did) -> io::Result<()> {
-        self.validate(&session, subject)?;
+        self.validate(&session, subject, self.actor_pds.as_ref())?;
         self.write(
             Record {
                 expires: now() + self.max_age(),
                 session,
                 connector_secret: None,
+                pds: self.actor_pds.as_ref().map(Url::to_string),
             },
             true,
         )
@@ -612,7 +652,6 @@ impl Store<Did, Session> for Slot {
     }
 
     async fn set(&self, key: Did, session: Session) -> io::Result<()> {
-        self.validate(&session, &key)?;
         let expected_version = self.worker_version();
         let Some(record) = self.read().await?.filter(|record| {
             record.session.token_set.sub == key
@@ -623,6 +662,7 @@ impl Store<Did, Session> for Slot {
                 "Projects browser session expired or signed out",
             ));
         };
+        self.validate(&session, &key, record.pds().as_ref())?;
         if self.worker_version() != expected_version {
             return Err(io::Error::other(
                 "Projects policy grant changed during refresh",

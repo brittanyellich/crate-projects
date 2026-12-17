@@ -228,6 +228,7 @@ impl<T: atrium_xrpc::HttpClient + Clone + Send + Sync + 'static> Upstream for Pr
                     Box::pin(async move {
                         let (did, session) = (txn.finish)(params).await?;
                         let mut grant = space.bind(did.clone(), false, true, session).await?;
+                        grant.actor_pds = Some(txn.pds.clone());
                         grant
                             .verify_selected_invitation(&locator)
                             .await
@@ -271,11 +272,18 @@ impl<T: atrium_xrpc::HttpClient + Clone + Send + Sync + 'static> Upstream for Pr
             if did.as_str() == space.space.space_did.as_str() {
                 return Err(BoardError::Unauthorized);
             }
-            let session = client
+            let session = match client
                 .clone()
                 .restore_projects(slot.clone(), did.clone())
                 .await
-                .map_err(|_| BoardError::Unauthorized)?;
+            {
+                Ok(session) => session,
+                // A store that can't be read is an outage, not a lost grant.
+                Err(()) => {
+                    slot.subject().await.map_err(crate::storage_error!())?;
+                    return Err(BoardError::Unauthorized);
+                }
+            };
             let mut grant = space
                 .bind(did.as_str().to_owned(), false, true, session)
                 .await
@@ -699,6 +707,7 @@ impl<T: atrium_xrpc::HttpClient + Clone + Send + Sync + 'static> ProjectsUpstrea
                     Box::pin(async move {
                         let (did, session) = (txn.finish)(params).await?;
                         let mut grant = space.bind(did.clone(), setup, !browser, session).await?;
+                        grant.actor_pds = Some(txn.pds.clone());
                         grant.manage_members = manage_members;
                         grant.selected_policy_slot = selected_policy_slot;
                         grant.owned_spaces = owned_spaces;
@@ -1136,6 +1145,33 @@ pub(super) fn failure_message(reason: Option<SignInFailure>) -> &'static str {
 
 /// The PDS approved the sign-in but Projects couldn't finish it. This page
 /// is what the person's browser shows at the end of the OAuth redirect.
+/// A browser navigation such as the OAuth callback never gets a raw JSON
+/// error. The page names a short reference that the log pairs with the cause.
+pub(super) fn navigation_error(error: BoardError, cause: &dyn std::fmt::Debug) -> Response {
+    let reference: String = nonce()
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .take(8)
+        .collect();
+    eprintln!("projects: browser request failed [ref {reference}] {error:?}: {cause:?}");
+    let message = match &error {
+        BoardError::Unauthorized | BoardError::Reauthorize => {
+            "Projects couldn’t confirm this sign-in with your account’s server. Sign in again."
+        }
+        _ => {
+            "Projects couldn’t finish signing you in. Your account’s server didn’t respond the way Projects expects. Try again, or contact the board owner."
+        }
+    };
+    let mut response = html(
+        "Projects couldn’t finish signing you in",
+        format!(
+            "<p>{message}</p><p>Reference: <code>{reference}</code></p><p><a href=\"/\">Back to Projects</a></p>"
+        ),
+    );
+    *response.status_mut() = web_result(Err(error)).into_response().status();
+    response
+}
+
 pub(super) fn sign_in_failed(did: &str) -> Response {
     let reason = take_failure(did);
     eprintln!("projects: sign-in for {did} failed after the PDS redirect: {reason:?}");
@@ -1587,6 +1623,10 @@ pub(super) async fn complete_policy(
     else {
         return error(StatusCode::FORBIDDEN, "access_denied");
     };
+    let slot = match project.actor_pds.clone() {
+        Some(pds) => slot.with_actor_pds(pds),
+        None => slot,
+    };
     let Ok(subject) = project.actor.parse() else {
         return error(StatusCode::FORBIDDEN, "access_denied");
     };
@@ -1595,13 +1635,13 @@ pub(super) async fn complete_policy(
     };
     let _lock = slot.lock().await;
     if slot.prepare_policy_mutation().await.is_err() {
-        return web_result(Err(BoardError::Storage)).into_response();
+        return navigation_error(BoardError::Storage, &"Projects policy store");
     }
     if let Err(error) = project.verify_owner_policy().await {
-        return web_result(Err(error)).into_response();
+        return navigation_error(error, &"Projects sign-in");
     }
     if slot.replace(seed, &subject).await.is_err() {
-        return web_result(Err(BoardError::Storage)).into_response();
+        return navigation_error(BoardError::Storage, &"Projects policy store");
     }
     let location = if project.selected_policy_slot.is_some() {
         format!(
@@ -1855,7 +1895,7 @@ pub(super) async fn complete(
         };
         match project.bootstrap_catalog(name).await {
             Ok(()) | Err(BoardError::Conflict | BoardError::SpaceAbsent) => {}
-            Err(error) => return web_result(Err(error)).into_response(),
+            Err(error) => return navigation_error(error, &"Projects first board"),
         }
     }
     if let Some(browsers) = broker
@@ -1864,7 +1904,10 @@ pub(super) async fn complete(
         .filter(|_| project.browser_seed.is_some())
     {
         let token = nonce();
-        let slot = browsers.slot(&token).expect("generated browser token");
+        let mut slot = browsers.slot(&token).expect("generated browser token");
+        if let Some(pds) = project.actor_pds.clone() {
+            slot = slot.with_actor_pds(pds);
+        }
         let Ok(did) = project.actor.parse() else {
             return error(StatusCode::FORBIDDEN, "access_denied");
         };
@@ -1873,8 +1916,12 @@ pub(super) async fn complete(
         };
         {
             let _lock = slot.lock().await;
-            if slot.create(seed, &did).await.is_err() {
-                return web_result(Err(BoardError::Storage)).into_response();
+            if let Err(error) = slot.create(seed, &did).await {
+                return if error.kind() == std::io::ErrorKind::PermissionDenied {
+                    navigation_error(BoardError::Reauthorize, &error)
+                } else {
+                    navigation_error(BoardError::Storage, &error)
+                };
             }
         }
         let restored = broker.upstream.restore_projects_browser(slot.clone()).await;
@@ -1887,7 +1934,7 @@ pub(super) async fn complete(
         {
             let _lock = slot.lock().await;
             let _ = slot.remove().await;
-            return web_result(Err(error)).into_response();
+            return navigation_error(error, &"Projects sign-in");
         }
         return browser_redirect(broker, &token, slot.max_age());
     }
@@ -1897,7 +1944,7 @@ pub(super) async fn complete(
         if error == BoardError::SpaceAbsent {
             return html("Set up your private Space", "<p>Projects needs a private Space for this account.</p><p><a class=\"button\" href=\"/auth/setup\">Set up your private Space</a></p>".into());
         }
-        return web_result(Err(error)).into_response();
+        return navigation_error(error, &"Projects sign-in");
     }
     let workspace_location = project
         .managed_workspace_key()
