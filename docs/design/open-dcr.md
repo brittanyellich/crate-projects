@@ -1,8 +1,11 @@
 # Open dynamic client registration for the Projects MCP connector
 
 Status: approved by Brittany for implementation (2026-12-16). Implemented in
-`src/hosted_signin/dcr.rs`. It replaces the separate Muse exact-URI exception
-for the Projects scope.
+`src/hosted_signin/dcr.rs` on top of durable connector consents (#78). It
+replaces the separate Muse exact-URI exception for the Projects scope. The
+rules follow Collective's merged open registration (collective-social #124,
+"Open MCP dynamic client registration with safeguards"); section 8 lists the
+differences. Section 1 describes `main` before #78; line numbers are from then.
 
 ## 1. Current state
 
@@ -85,123 +88,197 @@ acceptable, and it removes the per-client exception treadmill.
 
 ## 3. Rules (as implemented)
 
-1. **Exact binding.** Registration stores `redirect_uris` verbatim. `/authorize`
-   requires string equality with one of them, except for the loopback port
-   (rule 2). `/oauth/token` requires string equality with the `/authorize`
-   value (existing code).
-2. **Loopback port.** Per RFC 8252 §7.3, an HTTP loopback redirect may use any
-   port at request time. Scheme, host, path and query must still match
-   exactly. A client may register with or without a port. Trade-off: a fixed
-   port would break CLIs that pick an ephemeral port, and any local process
-   could bind another port anyway. PKCE is the real defence.
-3. **`localhost` is accepted, with exact host matching.** RFC 8252 §8.3
-   discourages `localhost` because it can resolve to a non-loopback interface.
-   Claude Code, mcp-remote and the pinned Codex and OpenCode documents use it,
-   though, and refusing it would block them. A `localhost` registration only
-   matches `localhost`, never `127.0.0.1` or `[::1]`, and vice versa. Only
-   `127.0.0.1` exactly is accepted, not the rest of 127/8.
-4. **Canonical parsing.** A URI must already equal its own WHATWG (`url` crate)
-   serialization. That rejects uppercase hosts, an explicit default port
-   (`:443`, `:80`), backslashes, dot segments, percent-encoded hosts and raw
-   Unicode. IDNs must be sent as punycode, and the consent page shows the
-   punycode form. Also rejected: any `#` (fragment), `*`, whitespace or control
-   characters, userinfo, port 0, trailing-dot or empty DNS labels, single-label
-   hosts, `localhost` or `*.localhost` over HTTPS, IP literals over HTTPS, HTTP
-   to anything except loopback, and every other scheme. Non-default HTTPS
-   ports are allowed; exact matching makes them harmless. Percent-encoded path
-   bytes are kept as written and compared as strings, so `%63allback` is a
-   different URI from `callback`.
-5. **PKCE: S256 only** (existing check, unchanged).
-6. **Consent.** Before the account card, a notice shows the `client_name` as
-   escaped plain text labelled "Unverified app", and the redirect host (with
-   the port, for loopback) in bold. No logos, and no client URL is rendered as
-   a link.
-7. **Limits.** At most 4 redirect URIs of 256 bytes each. `client_name` is at
-   most 64 characters, with control characters removed. The body is at most
-   4096 bytes. The sealed client_id is at most 1400 characters (it has to fit
-   in the 4096-byte authorize query). `grant_types` must be a subset of
-   `authorization_code` and `refresh_token`, and `response_types` must be
-   `code`. Registration is limited to 5 per minute per `CF-Connecting-IP`,
-   30 per minute globally, with at most 1024 tracked addresses.
-8. **Storage.** None. The client_id is `dcr1.` followed by AES-256-GCM over
-   `{client_name, redirect_uris, issued}`, using the connector key
-   (`PROJECTS_MCP_KEY_B64`) with AAD `("projects-mcp-dcr-v1", resource)`. A
-   forged, tampered or other-deployment ID is unknown. DCR is enabled exactly
-   when connector refresh is (the key is configured on the Projects scope with
-   account selection), so no new setting is needed.
-9. **Public clients only.** Every registration gets
-   `token_endpoint_auth_method: none` and no secret, whatever the client asked
-   for (RFC 7591 §3.2.1). Clients that send `client_secret_*` are told `none`
-   in the response.
-10. **Cleanup: deferred.** With no storage, there is nothing to sweep. Grants
-    keep their 30-day idle and 90-day caps.
+1. **Exact binding.** Registration keeps `redirect_uris` verbatim (they must
+   already be canonical, rule 4). `/oauth/authorize` requires string equality
+   with one of them, except for the loopback port (rule 2). The code is bound
+   to the exact `redirect_uri` string sent to `/oauth/authorize`, and
+   `/oauth/token` requires that same string again. A mismatch is
+   `invalid_grant` and doesn't spend the code.
+2. **Loopback port (RFC 8252 §7.3).** For a registered `http` loopback
+   redirect, `/oauth/authorize` accepts the same URI with any port from 1 to
+   65535, or with no port. Scheme, host, path and query must match exactly.
+   A registration with a port (`http://127.0.0.1:1234/cb`) and one without
+   (`http://127.0.0.1/cb`) behave the same way. The port is not free at the
+   token endpoint: `/oauth/token` must repeat the exact URI, port included,
+   that `/oauth/authorize` received. Port 0 and the explicit default `:80`
+   are refused (`:80` is not canonical). HTTPS redirects never vary in port.
+3. **Loopback hosts.** `127.0.0.1`, `[::1]` and `localhost`, as #124 allows.
+   RFC 8252 §8.3 discourages `localhost`, but existing CLIs use it. Hosts
+   match exactly: a `localhost` registration only matches `localhost`, never
+   `127.0.0.1` or `[::1]`, and vice versa. Only `127.0.0.1` itself is
+   accepted, not the rest of 127/8.
+4. **Canonical syntax.** A URI must already equal its own WHATWG (`url`
+   crate) serialization and be at most 512 bytes. That rejects uppercase
+   hosts, an explicit default port, backslashes, dot segments,
+   percent-encoded hosts and raw Unicode. Also rejected: any `#` (even an
+   empty fragment), `*`, whitespace or control characters, userinfo, and every
+   scheme except `https` and loopback `http`. An HTTPS host must be a public
+   DNS name in lowercase letter-digit-hyphen form with at least two labels,
+   no punycode (`xn--`) label, no numeric last label, no IP literal and no
+   `localhost`, using the default port only. This server's own host and its
+   subdomains are refused. Percent-encoded path bytes are compared as
+   written, so `%63allback` is not `callback`.
+5. **PKCE S256 only**, with a 43-character challenge. `plain` and missing
+   challenges are refused at `/oauth/authorize`.
+6. **`iss`** (RFC 9207) is added to every authorization response on this
+   scope, and metadata advertises `authorization_response_iss_parameter_supported`.
+7. **Errors before redirect validation never redirect.** An unknown,
+   forged or tampered `client_id`, an unregistered redirect, or a PKCE
+   problem is a 400 JSON response with no `Location`.
+8. **Consent.** Before the account card, a DCR client gets an
+   "Unverified app" heading, its self-chosen name as escaped plain text (or
+   the redirect host if it gave none), and the redirect host in bold. For
+   loopback the host includes the port and says "an app on this device". No
+   logos, no links, and no client URL is ever fetched. Pinned clients'
+   consent pages are unchanged.
+9. **Consent CSP.** See section 4.
+10. **Limits.** One to five redirect URIs of at most 512 bytes each.
+    `client_name` loses control and invisible formatting characters (Unicode
+    Cc and Cf, such as bidirectional overrides), is trimmed and cut to 80
+    characters. The route body limit is 4096 bytes. The sealed client ID must
+    be at most 1400 characters so it fits in the 4096-byte authorize query;
+    larger registrations get `invalid_client_metadata`.
+    `token_endpoint_auth_method` must be absent or `none`; `grant_types` must
+    include `authorization_code` and may add `refresh_token`;
+    `response_types` must be `code`. Everything else (logos, URIs, JWKS,
+    software statements, scopes) is dropped.
+11. **Rate limits.** Fixed one-hour windows: 10 registrations per
+    `CF-Connecting-IP` and 200 for the whole container, checked before the
+    body is parsed, so invalid requests count too. Over the limit is 429
+    `temporarily_unavailable` with `Retry-After` set to the seconds left in the
+    window. The limiter is one mutex, so concurrent requests can't overshoot.
+    It lives in memory: a restart resets the window. Cloudflare sets
+    `CF-Connecting-IP` at the edge and the container is only reachable through
+    the Worker; requests without it share the key `unknown`.
+12. **Durable or a clear error.** A DCR client always goes through the #78
+    durable connector path: the code exchange creates a sealed connector
+    session and returns a refresh token, or fails with 503
+    `temporarily_unavailable`. If the connector key (`PROJECTS_MCP_KEY_B64`)
+    is absent, `/oauth/register` returns 503 `temporarily_unavailable`
+    ("Dynamic client registration is not enabled on this server."), metadata
+    has no `registration_endpoint`, and any `dcr1.` ID is unknown. The token
+    endpoint also refuses a DCR client whose sign-in somehow didn't take the
+    connector path, so it never gets a silent access-only grant.
 
-## 4. Threats
+## 4. Consent CSP
+
+The Projects consent page sends `form-action 'self'`. The consent POST is
+answered with a 303 to the client's redirect, and Chromium and WebKit apply
+`form-action` to redirects after a form submission, so a cross-origin redirect
+is blocked. Pinned clients' redirect origins could be listed statically, but a
+DCR client's origin is arbitrary.
+
+The fix is per response: when the consent page is for a DCR client whose
+redirect passed validation, its CSP becomes `form-action 'self' <origin>`,
+where `<origin>` is the exact `scheme://host[:port]` of this request's
+validated redirect (`https://claude.ai`, `http://127.0.0.1:53682`). There is
+never a wildcard, and no other page's CSP changes. The origin comes from the
+canonical URI, so it can't carry quotes, spaces or semicolons. Pinned clients
+keep exactly `form-action 'self'` (tested). If a pinned client turns out to
+need the same treatment, it's a one-line change to apply this to every
+validated redirect.
+
+## 5. Storage, cleanup and revocation
+
+- **No storage.** The client ID is `dcr1.` followed by AES-256-GCM over
+  `{client_name, redirect_uris, issued}`, sealed with the connector key and
+  AAD `("projects-mcp-dcr-v1", resource)`. A forged, tampered or
+  other-deployment ID doesn't decrypt and is unknown. Registrations survive
+  restarts without a store.
+- **No cleanup is needed.** With nothing stored per registration, there are
+  no stale rows to sweep and nothing grows with abuse. #124 stores clients
+  without expiry and defers pruning to a follow-up, and its 5000-client cap
+  exists because it stores them; neither applies here. Connector sessions
+  for DCR grants are the same #78 sessions as every other connector, with
+  the same 30-day idle and 90-day caps, and the same storage cleanup.
+- **Stopping a grant.** `/oauth/revoke` with the refresh token ends that
+  grant (as for any connector).
+- **Stopping one abusive registration.** A stateless ID can't be deleted, but
+  it can only reach its own registered redirect, through a sign-in by a
+  Space member's agent account, with consent showing "Unverified app" and the
+  host. To cut off DCR clients without touching anything else, change the
+  AAD label (`projects-mcp-dcr-v1` to `-v2`) and deploy: every `dcr1.` ID
+  becomes unknown, their refreshes fail `invalid_client` and their access
+  tokens stop at `/mcp`, while pinned clients and their connector grants keep
+  working. Clients can register again. Rotating `PROJECTS_MCP_KEY_B64` does
+  the same but also ends every connector refresh token. A per-ID denylist is
+  a possible follow-up if this is ever needed.
+
+## 6. Threats
 
 - **Phishing via name or logo.** Logos and URLs are never stored or rendered.
-  The name is escaped and labelled unverified, and the redirect host is shown.
-  The remaining risk is a convincing name plus a convincing domain. The user
-  still has to sign in as an agent account that belongs to the Space.
+  The name is escaped, stripped of invisible characters and labelled
+  unverified, and the redirect host is shown. The remaining risk is a
+  convincing name plus a convincing domain. The user still has to sign in as
+  an agent account that belongs to the Space.
 - **URL parsing differentials.** The canonical round-trip check means the
-  stored string, the compared string and the string we redirect to are all
-  identical and already WHATWG-canonical, so browsers parse them the same way.
-  Homographs: non-ASCII is refused and punycode is shown verbatim.
-- **SSRF.** No client-supplied URL is fetched. `logo_uri`, `client_uri`,
-  `jwks_uri`, `software_statement` and URL-style client IDs are ignored. Only
-  the existing pinned metadata documents are recognized.
+  stored, compared and redirected strings are identical and already
+  WHATWG-canonical. Non-ASCII and punycode hosts are refused, so there are no
+  homographs.
+- **SSRF.** No client-supplied URL is fetched. Only the existing pinned
+  metadata documents are recognized.
 - **Loopback interception.** Another local app can listen on the chosen port.
   PKCE (S256) means a stolen code is useless without the verifier.
 - **Code exchange.** Codes are bound to the client, the exact redirect, the
-  resource and the challenge. `iss` is added to every authorization response
-  on this scope (RFC 9207) to defeat mix-up. Codes are single use and last
-  60 seconds.
+  resource and the challenge, are single use and last 60 seconds. `iss`
+  defeats mix-up.
 - **Open redirect.** Every validation failure at `/authorize` is a 400 JSON
-  response, never a redirect. Redirects only go to a URI that passed the
-  registered check.
+  response, never a redirect.
 - **Abuse and exhaustion.** Rate limits and size caps apply, and there is no
-  per-registration storage. Existing caps of 64 on pending logins, approvals,
-  codes and grants are unchanged.
+  per-registration storage. Existing caps of 64 on pending logins,
+  approvals, codes and grants are unchanged.
 
-## 5. Migration and rollback
+## 7. Compatibility, rollout and rollback
 
-- Pinned clients (Claude, ChatGPT, Codex, OpenCode), the confidential operator
-  client and existing connector grants are unchanged. DCR only adds a new
-  `dcr1.` client kind.
-- Muse registers through `/oauth/register` with its exact callback. The
-  separate Muse exact-URI PR for Projects is superseded. The weekly and rhythm
-  pinned Muse document stays as it is.
-- **Rollback:** revert this change and deploy. There is no runtime flag, so
-  production settings stay as they are. After rollback, `dcr1.` IDs are
-  unknown: `/authorize` refuses them, refresh fails with `invalid_client`, and
-  issued access tokens fail at `/mcp` (the bearer check calls `knows_client`).
-  In effect, those grants are revoked, and their sealed sessions simply expire.
-  Rotating `PROJECTS_MCP_KEY_B64` has the same effect on DCR clients, and it
-  also ends all connector refresh tokens.
+- Pinned clients (Claude, ChatGPT, Codex, OpenCode, Muse weekly/rhythm), the
+  confidential operator client, existing connector grants and ambient agents
+  are unchanged. DCR only adds the `dcr1.` client kind. No Muse client
+  metadata document is published for Projects; Muse registers through
+  `/oauth/register`.
+- The Worker forwards `POST /oauth/register` and logs it with the fixed
+  `{event:"oauth", route:"register", method, status}` line.
+- **Rollout:** the normal Deploy Projects workflow, then a public smoke test
+  and a disposable DCR exchange with an authorized test account (see the PR).
+- **Rollback:** revert and deploy. `/oauth/register` disappears (the Worker
+  returns 404), and `dcr1.` IDs become unknown: `/authorize` refuses them,
+  refresh fails `invalid_client`, and issued access tokens fail at `/mcp`
+  (the bearer check calls `knows_client`). Their sealed connector sessions
+  are left in storage and expire under the normal idle cap. Redeploying
+  this change revives grants whose sessions haven't expired.
 
-## 6. Tests and deploy
+## 8. Differences from Collective #124
 
-- Unit tests (`dcr.rs`) cover the canonical accept and reject matrix, the
-  loopback port rule and the rate limiter.
-- Router end-to-end tests (`tests/projects_browser/open_dcr.rs`) run the full
-  sequence: register, authorize, PDS sign-in, consent, code, token, then
-  `/mcp`. They cover Muse, Claude
-  (`https://claude.ai/api/mcp/auth_callback`) and ChatGPT
-  (`https://chatgpt.com/connector_platform_oauth_redirect`), plus a loopback
-  client on an ephemeral port. They also cover the Muse variant matrix,
-  missing and plain PKCE, forged client IDs, a token redirect mismatch
-  (`invalid_grant`), metadata and size caps, the per-IP and global limits, and
-  the endpoint being absent without the key.
-- The Worker allowlist gains `/oauth/register` (a Node test is included).
-- Deploy follows the normal staged path (rehearsal first). There is no
-  default-off flag: Brittany approved it as default-on, and it is gated on the
-  existing connector key.
+| | #124 | Projects | Why |
+|---|---|---|---|
+| Storage | Stored clients, no expiry, cap 5000 (503) | Sealed, stateless IDs | Nothing to cap or sweep; restarts keep registrations |
+| Policy switch | `open` or `allowlist` | Open only; rollback is a revert | Brittany approved default-on, gated on the connector key |
+| Rate limit header | Worker sets `x-collective-client-ip` | `CF-Connecting-IP` | Set by Cloudflare at the edge; the container is only reachable through the Worker |
+| Body cap | 8192 bytes | 4096 bytes | The existing route limit; 5 × 512-byte URIs fit |
+| Registration size | No overall cap | Sealed ID at most 1400 characters | It must fit the 4096-byte authorize query |
+| Consent CSP | With registration on, `form-action` adds loopback wildcards (`http://127.0.0.1:*` and so on) | Only the exact validated origin, on DCR consent pages | Narrower; also covers HTTPS redirects |
+| Refresh tokens | Optional | Always durable (#78), or 503 | No silent access-only grants |
+| Client secret methods | Refused | Refused | Same |
 
-## 7. Risks and open decisions
+Everything else matches: canonical WHATWG form, 1–5 URIs of 512 characters,
+lowercase LDH public hosts with no punycode, IP literal or own host, default
+HTTPS port, loopback on `127.0.0.1`, `[::1]` and `localhost` with any port at
+authorize, exact matching otherwise, S256 only, 80-character names without
+Cc/Cf characters, 10 per address and 200 per hour, "Unverified app" with the
+host, and no client URL fetched.
 
-- `localhost` is accepted (decided above). To tighten it, drop the one match
-  arm in `canonical`.
-- The per-IP limit trusts `CF-Connecting-IP`. The container is only reachable
-  through the Worker, and the global limit bounds abuse regardless.
-- Unused-registration cleanup is deferred; nothing is stored, so it isn't
-  needed.
-- Live acceptance needs Brittany to connect Muse, Claude and ChatGPT for real.
+## 9. Tests
+
+- Unit tests in `dcr.rs`: the canonical accept and reject matrix, the
+  loopback port rule, names and the limiter.
+- Router end-to-end tests in `tests/projects_browser/open_dcr.rs`, in
+  process with the fake PDS and policy store: register, authorize, PDS
+  sign-in, consent (notice and CSP), token exchange (wrong redirect first),
+  `/mcp` read, a restart (new broker and router over the same key and
+  stores), refresh, `/mcp` again, and refresh-token binding to the
+  registration. This runs for Muse-like, Claude-like, ChatGPT-like and
+  loopback (varying port) clients. Also: the rejection matrix, PKCE plain or
+  missing, redirect mismatch at authorize and at token, forged, tampered and
+  foreign IDs, the absent-key 503 with no grant, the per-address and global
+  limits under concurrent requests, and pinned clients' unchanged consent
+  page, CSP and durable exchange.
+- The Worker test covers forwarding and the fixed log line.

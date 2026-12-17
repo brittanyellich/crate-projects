@@ -672,7 +672,7 @@ test('OAuth routes log one fixed line with nothing from the URL, headers or body
   const secret = 'code=abc123&state=s3cret&client_id=https%3A%2F%2Fclient.example%2Fmeta&did=did:plc:abcdefghijklmnopqrstuvwx';
   for (const [path, method, route] of [
     ['/oauth/authorize', 'GET', 'authorize'], ['/oauth/atproto/callback', 'GET', 'callback'],
-    ['/oauth/consent', 'POST', 'consent'], ['/oauth/token', 'POST', 'token'],
+    ['/oauth/consent', 'POST', 'consent'], ['/oauth/token', 'POST', 'token'], ['/oauth/register', 'POST', 'register'],
   ]) {
     const { response, logs } = await proxy(undefined, `${path}?${secret}`, method);
     await assertUnchanged(response);

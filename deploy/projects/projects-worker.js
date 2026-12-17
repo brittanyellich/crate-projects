@@ -294,7 +294,7 @@ const diagRoutes = new Map([
 // OAuth routes always log one fixed line ({event, route, method, status}), then any diagnostic,
 // so a single sign-in attempt is visible in Workers Logs even without a
 // diagnostic. Nothing from the URL, headers or body is included.
-const oauthRoutes = new Set(["authorize", "callback", "consent", "token"]);
+const oauthRoutes = new Set(["authorize", "callback", "consent", "token", "register"]);
 
 function stripDiagnostic(response, pathname, label, method) {
   const route = label ?? diagRoutes.get(pathname) ?? "other";

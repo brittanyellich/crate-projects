@@ -1138,6 +1138,11 @@ async fn callback(
     if broker.scope == projects::SCOPE && projects_policy {
         return projects::complete_policy(&broker, login, true).await;
     }
+    let dcr_origin = dcr::redirect_origin(
+        &broker,
+        &pending.request.client_id,
+        &pending.request.redirect_uri,
+    );
     let projects_account = format!(
         "{}{}",
         dcr::consent_notice(
@@ -1257,7 +1262,7 @@ async fn callback(
         "Connect Claude to Planner"
     };
     if broker.scope == projects::SCOPE {
-        return projects::consent_page(
+        let mut response = projects::consent_page(
             title,
             description,
             &projects_account,
@@ -1266,6 +1271,25 @@ async fn callback(
             button,
             projects_owner,
         );
+        // The consent POST answers with a 303 to the client's redirect, and
+        // Chromium and WebKit apply form-action to that redirect. A DCR
+        // client's redirect origin is arbitrary, so this one response allows
+        // exactly the validated origin of this request, never a wildcard.
+        if let Some(origin) = dcr_origin {
+            let name = header::CONTENT_SECURITY_POLICY;
+            let policy = response.headers()[&name]
+                .to_str()
+                .expect("static policy")
+                .replace(
+                    "form-action 'self';",
+                    &format!("form-action 'self' {origin};"),
+                );
+            response.headers_mut().insert(
+                name,
+                header::HeaderValue::from_str(&policy).expect("canonical redirect origin"),
+            );
+        }
+        return response;
     }
     if matches!(broker.scope, weekly::SCOPE | rhythm_agent::SCOPE) {
         return weekly::consent_page(title, description, &account, &csrf, button);
@@ -1483,6 +1507,10 @@ async fn exchange(State(broker): State<Arc<Broker>>, headers: HeaderMap, body: B
         .expect("code is present under lock");
     let mut login = code.login;
     if !code.request.connector {
+        // A registered client only ever gets a durable connector grant.
+        if broker.registered(&client).is_some() {
+            return error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable");
+        }
         return issue_access(&broker, &mut store, client, login, None);
     }
     drop(store);

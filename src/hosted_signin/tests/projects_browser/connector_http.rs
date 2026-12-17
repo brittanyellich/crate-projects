@@ -11,11 +11,11 @@ use tower::ServiceExt;
 const DAY: u64 = 86400;
 const SPACE_KEY: &str = "workspace-0123456789abcdef0123456789abcdef";
 
-type Slots = Arc<Mutex<HashMap<String, (Vec<u8>, String)>>>;
+pub(super) type Slots = Arc<Mutex<HashMap<String, (Vec<u8>, String)>>>;
 
 /// The Worker's policy store contract: GET returns the value and an ETag
 /// (`"empty"` when absent); PUT and DELETE require a matching If-Match.
-async fn policy_store() -> (String, Slots) {
+pub(super) async fn policy_store() -> (String, Slots) {
     let (url, slots, _) = failing_policy_store().await;
     (url, slots)
 }
