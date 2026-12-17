@@ -132,3 +132,14 @@ test('phone header lets the ignored-events notice shrink instead of pushing cont
   assert.match(mobile, /#ignored-events \{ min-width: 26px; max-width: [^;]+; overflow: hidden; \}/);
   assert.match(mobile, /#ignored-events > span \{[^}]*text-overflow: ellipsis;/);
 });
+
+test('phone status strip fades its right edge only while more chips remain', () => {
+  const mobile = between('@media (max-width: 860px) {\n    main:has', '</style>');
+  assert.match(mobile, /#status-tabs\.more \{[^}]*mask-image: linear-gradient\(to left, transparent/);
+  assert.doesNotMatch(page.slice(0, page.indexOf('@media (max-width: 860px) {\n    main:has')), /#status-tabs\.more/);
+  const script = between('function showStripFade()', 'button.onclick');
+  assert.match(script, /classList\.toggle\('more', strip\.scrollLeft \+ strip\.clientWidth < strip\.scrollWidth - 1\)/);
+  assert.match(script, /addEventListener\('scroll', showStripFade/);
+  assert.match(script, /new ResizeObserver\(showStripFade\)/);
+  assert.doesNotMatch(page, /\son(scroll|resize)=/);
+});
