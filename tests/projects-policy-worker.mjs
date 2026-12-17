@@ -662,6 +662,14 @@ test('OAuth routes log one fixed line with nothing from the URL, headers or body
     assert.deepEqual(JSON.parse(logs[0]), { event: 'oauth', route, method, status: 500 });
     for (const part of ['abc123', 's3cret', 'client.example', 'did:plc', '?']) assert(!logs[0].includes(part));
   }
+  {
+    const value = 'stage=storage;status=0;error=other;class=internal;ref=0a1b2c3d';
+    const { logs } = await proxy(value, '/oauth/token?code=abc123', 'POST');
+    assert.deepEqual(logs.map((line) => JSON.parse(line)), [
+      { event: 'oauth', route: 'token', method: 'POST', status: 500 },
+      { diag: { stage: 'storage', status: 0, error: 'other', class: 'internal', ref: '0a1b2c3d' }, route: 'token', status: 500 },
+    ]);
+  }
   for (const method of ['PUT', 'DELETE', 'OPTIONS']) {
     const { logs } = await proxy(undefined, '/oauth/token?x=1', method);
     assert.deepEqual(JSON.parse(logs[0]), { event: 'oauth', route: 'token', method: 'other', status: 500 });

@@ -70,7 +70,7 @@ Runtime secrets (signing JWK, session keys, and the migration-only `PROJECTS_AUT
 
 - **Worker only.** `invocation_logs: false`, `redact_query_string: true`, and traces and Issues are off. The container's stdout and stderr aren't persisted (`containers[].observability.logs.enabled: false`). This is set explicitly, because an omitted container setting keeps whatever the application had before.
 - **Two fixed-shape lines,** both in `stripDiagnostic`:
-  - `{event:"oauth", route, method, status}` for `/oauth/authorize`, `/oauth/atproto/callback`, `/oauth/consent` and `/oauth/token`;
+  - `{event:"oauth", route, method, status}` on every request to `/oauth/authorize`, `/oauth/atproto/callback`, `/oauth/consent` and `/oauth/token` (method is `GET`, `POST` or `other`);
   - the allowlisted `x-crate-diag` line `{diag, route, status}`, or `{diag:"invalid", ...}`.
   
   Routes are fixed labels. Nothing from the path, query, headers, body, codes, tokens or account is logged, and the tests in `tests/projects-policy-worker.mjs` enforce that. Uncaught exceptions can still be recorded; the Worker only throws fixed messages.
