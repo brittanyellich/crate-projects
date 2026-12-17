@@ -657,6 +657,8 @@ pub(super) struct PdsTransaction<
     pub(super) authorize: String,
     pub(super) state: String,
     pub(super) issuer: String,
+    /// The PDS the account's DID document names.
+    pub(super) pds: Url,
     pub(super) sessions: S,
     pub(super) finish: FinishSession<T, S>,
 }
@@ -868,6 +870,7 @@ impl<T: HttpClient + Clone + Send + Sync + 'static> PdsLogin<T> {
             authorize,
             state,
             issuer,
+            pds: pds.clone(),
             sessions: sessions.clone(),
             finish: Box::new(move |params| {
                 Box::pin(async move {

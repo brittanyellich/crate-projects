@@ -1351,7 +1351,10 @@ async fn exchange(State(broker): State<Arc<Broker>>, headers: HeaderMap, body: B
     };
     let issued = async {
         let encoded = refresh.encode(&broker, &client)?;
-        let slot = refresh.slot(&broker, &client)?;
+        let mut slot = refresh.slot(&broker, &client)?;
+        if let Some(pds) = login.project.as_ref().and_then(|p| p.actor_pds.clone()) {
+            slot = slot.with_actor_pds(pds);
+        }
         let subject = login.did.parse().map_err(|_| ())?;
         let _lock = slot.lock().await;
         slot.create_connector(seed, &subject, &refresh.secret)
@@ -1415,8 +1418,26 @@ fn issue_access(
     no_store(json_response(response))
 }
 
-async fn renew_connector(broker: &Broker, client: String, token: Option<String>) -> Response {
+/// Tells a connector whose grant is really gone (sign in again) apart from a
+/// store, owner policy or Space that is briefly unavailable (retry later).
+fn connector_renewal_failure(failure: crate::project_board::store::Error) -> Response {
     use crate::project_board::store::Error as BoardError;
+    match failure {
+        BoardError::Storage
+        | BoardError::OwnerRequired
+        | BoardError::CatalogRequired
+        | BoardError::InvitationIncomplete => {
+            eprintln!("projects: connector renewal unavailable: {failure:?}");
+            error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable")
+        }
+        _ => {
+            eprintln!("projects: connector renewal refused: {failure:?}");
+            error(StatusCode::BAD_REQUEST, "invalid_grant")
+        }
+    }
+}
+
+async fn renew_connector(broker: &Broker, client: String, token: Option<String>) -> Response {
     let invalid = || error(StatusCode::BAD_REQUEST, "invalid_grant");
     let unavailable = || error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable");
     let renewed = async {
@@ -1448,10 +1469,7 @@ async fn renew_connector(broker: &Broker, client: String, token: Option<String>)
             .upstream
             .restore_projects_invited_agent(refresh.invitation.clone(), slot.clone())
             .await
-            .map_err(|error| match error {
-                BoardError::Storage => unavailable(),
-                _ => invalid(),
-            })?;
+            .map_err(connector_renewal_failure)?;
         let old = std::mem::replace(&mut refresh.secret, nonce());
         let encoded = refresh.encode(broker, &client).map_err(|_| unavailable())?;
         let mut store = broker.store.lock().await;

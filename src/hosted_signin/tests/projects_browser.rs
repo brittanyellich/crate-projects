@@ -1964,3 +1964,198 @@ fn owned_workspace_agent_client_advertises_exact_scope_and_upstream_refresh() {
         json!(["authorization_code", "refresh_token"])
     );
 }
+
+/// A bsky.social account: its PDS is a bsky.network host and the entryway
+/// issues its tokens, so the token audience is that PDS, not the Crate PDS.
+#[tokio::test]
+async fn cross_pds_browser_session_is_bound_to_the_actors_resolved_pds() {
+    const ALT_PDS: &str = "https://shimeji.us-east.host.bsky.network";
+    let fixture = Fixture::new();
+    fixture.pds.0.lock().unwrap().returning_projects = true;
+    let space = ProjectsSpace::new(
+        DID,
+        "projects",
+        PDS,
+        std::collections::BTreeMap::from([(
+            DID.into(),
+            Profile {
+                role: Role::Human,
+                label: "Owner".into(),
+            },
+        )]),
+    )
+    .unwrap();
+    let browsers = BrowserSessions::open_worker_browser(
+        fixture.encryption.path().into(),
+        Url::parse(PDS).unwrap(),
+        &format!("{HOST}{}", projects::BROWSER_METADATA),
+        vec!["atproto".into(), space.scope()],
+        vec!["atproto".into(), projects::spaces_scope(false)],
+    )
+    .unwrap();
+    let projects = ProjectsUpstream {
+        upstream: pds::PdsLogin::new(HOST, DID, PDS, fixture.signing.path().to_str().unwrap())
+            .unwrap()
+            .with_transport(fixture.pds.clone()),
+        space,
+        browsers: Some(browsers),
+        policy_slot: None,
+    };
+    let meta = projects.projects_spaces_metadata(false).unwrap();
+    let scope = meta["scope"].as_str().unwrap().to_owned();
+    fixture
+        .pds
+        .0
+        .lock()
+        .unwrap()
+        .approved_apps
+        .insert(meta["client_id"].as_str().unwrap().into(), scope);
+    let flow = projects
+        .start_browser_for("personal.fixture.example".into(), false)
+        .await
+        .unwrap();
+    let login = (flow.finish)(atrium_oauth::CallbackParams {
+        code: "synthetic-pds-code".into(),
+        state: Some(flow.state),
+        iss: Some(PDS.into()),
+    })
+    .await
+    .unwrap();
+    let mut seed = login.project.unwrap().browser_seed.unwrap();
+    seed.token_set.iss = "https://bsky.social".into();
+    seed.token_set.aud = ALT_PDS.into();
+    let subject: atrium_api::types::string::Did = PERSONAL_DID.parse().unwrap();
+    let open = || {
+        BrowserSessions::open(
+            fixture.directory.path().into(),
+            fixture.encryption.path().into(),
+            Url::parse(PDS).unwrap(),
+            &format!("{HOST}{}", projects::BROWSER_METADATA),
+            vec!["atproto".into(), projects.space.scope()],
+        )
+        .unwrap()
+        .with_test_owned_browser_scopes(vec!["atproto".into(), projects::spaces_scope(false)])
+    };
+    let store = open();
+
+    // Bound to the PDS the actor's DID document names, the session saves and
+    // loads again, including in a new process (checked below).
+    let cookie = nonce();
+    let slot = store
+        .slot(&cookie)
+        .unwrap()
+        .with_actor_pds(Url::parse(ALT_PDS).unwrap());
+    slot.create(seed.clone(), &subject).await.unwrap();
+    assert_eq!(slot.subject().await.unwrap(), Some(subject.clone()));
+
+    // An audience that isn't the actor's PDS is refused, as a sign-in problem
+    // rather than a storage failure.
+    for bound in [None, Some("https://other-pds.example.com")] {
+        let mut slot = store.slot(&nonce()).unwrap();
+        if let Some(pds) = bound {
+            slot = slot.with_actor_pds(Url::parse(pds).unwrap());
+        }
+        let error = slot.create(seed.clone(), &subject).await.unwrap_err();
+        assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "{bound:?}"
+        );
+    }
+
+    // A Crate PDS session saved without a bound PDS still loads.
+    let mut crate_seed = seed.clone();
+    crate_seed.token_set.aud = PDS.into();
+    crate_seed.token_set.iss = PDS.into();
+    let crate_cookie = nonce();
+    store
+        .slot(&crate_cookie)
+        .unwrap()
+        .create(crate_seed, &subject)
+        .await
+        .unwrap();
+    drop((slot, store));
+    let reopened = open();
+    for cookie in [cookie, crate_cookie] {
+        assert_eq!(
+            reopened.slot(&cookie).unwrap().subject().await.unwrap(),
+            Some(subject.clone())
+        );
+    }
+}
+
+#[tokio::test]
+async fn connector_renewal_keeps_the_grant_while_projects_is_unavailable() {
+    for error in [
+        BoardError::Storage,
+        BoardError::OwnerRequired,
+        BoardError::CatalogRequired,
+        BoardError::InvitationIncomplete,
+    ] {
+        let response = connector_renewal_failure(error);
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            json!({"error": "temporarily_unavailable"})
+        );
+    }
+    for error in [
+        BoardError::Unauthorized,
+        BoardError::Reauthorize,
+        BoardError::Forbidden,
+    ] {
+        let response = connector_renewal_failure(error);
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            json!({"error": "invalid_grant"})
+        );
+    }
+}
+
+#[tokio::test]
+async fn browser_navigation_errors_are_pages_and_api_errors_stay_json() {
+    use axum::response::IntoResponse;
+    let page = projects::navigation_error(BoardError::Storage, &"fixture cause did:plc:secret");
+    assert_eq!(page.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(
+        page.headers()[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .starts_with("text/html")
+    );
+    let policy = page.headers()[header::CONTENT_SECURITY_POLICY]
+        .to_str()
+        .unwrap();
+    assert!(policy.contains("default-src 'none'") || policy.contains("script-src 'nonce-"));
+    let body = axum::body::to_bytes(page.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let body = String::from_utf8(body.to_vec()).unwrap();
+    assert!(body.contains("Projects couldn’t finish signing you in"));
+    assert!(body.contains("Reference: <code>"));
+    assert!(!body.contains("did:plc:secret"));
+    assert!(!body.contains("The board store is unavailable."));
+
+    let page = projects::navigation_error(BoardError::Reauthorize, &"aud mismatch");
+    assert_eq!(page.status(), StatusCode::UNAUTHORIZED);
+    let body = axum::body::to_bytes(page.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("Sign in again."));
+
+    // API routes keep their JSON error body.
+    let api = crate::project_board::web_result(Err(BoardError::Storage)).into_response();
+    assert_eq!(api.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let body = axum::body::to_bytes(api.into_body(), 1024).await.unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap(),
+        json!({"error": "The board store is unavailable."})
+    );
+}
