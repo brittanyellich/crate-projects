@@ -486,6 +486,36 @@
   [data-theme="dark"] .guide-kind { color: #c0b1ff; }
   [data-theme="dark"] .connect-agent pre { background: #1f1c2b; border-color: #403b54; }
   [data-theme="dark"] .connect-agent .connect-preview { background: #302b44; color: #d9cffb; }
+  @media (max-width: 860px) {
+    main:has(> #board-view:not([hidden])) { padding-top: 0; }
+    main:has(> #board-view:not([hidden])) > header { position: sticky; top: 0; z-index: 4; flex-wrap: nowrap; gap: 8px; margin: 0 calc(-1 * clamp(16px, 3vw, 40px)); padding: 8px clamp(16px, 3vw, 40px); background: #f5f4fa; border-bottom: 1px solid #e6e3f0; }
+    [data-theme="dark"] main:has(> #board-view:not([hidden])) > header { background: #191724; border-color: #403b54; }
+    main > header:has(#project-picker:not([hidden])) .heading > div:has(> h1) { display: none; }
+    main > header .heading { flex: 1 1 0; min-width: 72px; flex-wrap: nowrap; }
+    #project-picker, #project-picker > summary { min-width: 0; margin: 0; }
+    #board-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    #board-actions { flex: 0 1 auto; min-width: 0; flex-wrap: nowrap; gap: 8px; }
+    #board-actions > :not(#ignored-events) { flex: none; }
+    #ignored-events { min-width: 26px; max-width: 9rem; overflow: hidden; }
+    #ignored-events > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+    #project-picker { min-width: 72px; }
+    #board-mark { flex: none; }
+    #open-chat { width: 40px; padding: 0; justify-content: center; font-size: 0; }
+    #account summary { width: 36px; height: 36px; }
+    #board-view { margin-top: 12px; }
+    .board-surface > .toolbar { gap: 8px; padding: 10px; }
+    #status-tabs { flex-wrap: nowrap; width: 100%; overflow-x: auto; scrollbar-width: none; }
+    #status-tabs.more { -webkit-mask-image: linear-gradient(to left, transparent, #000 40px); mask-image: linear-gradient(to left, transparent, #000 40px); }
+    #status-tabs button { flex: none; white-space: nowrap; }
+    .toolbar-end { width: 100%; }
+    #board-progress { flex: 1 1 100%; }
+    .lanes:not(.list):not(.single), .lanes:not(.list):not(.single):has(#archived-cards:not([hidden])) { grid-template-columns: none; grid-auto-flow: column; grid-auto-columns: 100%; overflow-x: auto; scroll-snap-type: x mandatory; overscroll-behavior-x: contain; }
+    .board-surface .lanes { align-items: start; }
+    .lanes:not(.list) > .lane { scroll-snap-align: start; }
+    .board-surface .lane { min-height: 0; }
+    .lanes.single .cards { grid-template-columns: minmax(0, 1fr); }
+    .cards article :is(.metadata, .card-footer) { flex-wrap: wrap; }
+  }
 </style>
 <script>
   // appearance:start
@@ -1339,6 +1369,14 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
       button.setAttribute('aria-pressed', String(button.dataset.status === statusFilter));
     }
   }
+  function showStripFade() {
+    const strip = element('status-tabs');
+    strip.classList.toggle('more', strip.scrollLeft + strip.clientWidth < strip.scrollWidth - 1);
+  }
+  element('status-tabs').addEventListener('scroll', showStripFade, {passive: true});
+  const stripObserver = new ResizeObserver(showStripFade);
+  stripObserver.observe(element('status-tabs'));
+  for (const button of element('status-tabs').querySelectorAll('button')) stripObserver.observe(button);
   for (const button of element('status-tabs').querySelectorAll('button')) {
     button.onclick = () => {
       statusFilter = button.dataset.status;

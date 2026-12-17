@@ -735,12 +735,12 @@ test('OAuth routes log one fixed line with nothing from the URL, headers or body
   }
 });
 
-test('observability persists sparse Worker logs only', async () => {
+test('saved observability is off, with redaction kept', async () => {
   const text = await readFile(new URL('../deploy/projects/wrangler.jsonc', import.meta.url), 'utf8');
   const config = JSON.parse(text);
   assert.deepEqual(config.observability, {
-    enabled: true, head_sampling_rate: 1, redact_query_string: true,
-    logs: { enabled: true, head_sampling_rate: 1, invocation_logs: false, persist: true },
+    enabled: false, redact_query_string: true,
+    logs: { enabled: false, invocation_logs: false, persist: false },
     traces: { enabled: false }, issues: { enabled: false },
   });
   for (const container of config.containers) assert.deepEqual(container.observability, { logs: { enabled: false } });
