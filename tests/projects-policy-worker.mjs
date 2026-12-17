@@ -573,19 +573,22 @@ async function proxy(diag, path = '/boards', method = 'GET') {
   }
 }
 
-async function assertUnchanged(response) {
+async function assertSecuredResponse(response) {
   assert.equal(response.status, 500);
   assert.equal(await response.text(), diagBody);
   assert.equal(response.headers.get('x-crate-diag'), null);
   assert.deepEqual([...response.headers].sort(), Object.entries({
-    ...headers(), 'referrer-policy': 'same-origin', 'x-content-type-options': 'nosniff',
+    ...headers(),
+    'strict-transport-security': 'max-age=31536000',
+    'x-content-type-options': 'nosniff',
+    'referrer-policy': 'no-referrer',
   }).sort());
 }
 
 test('a valid diagnostic is logged as structured fields and stripped', async () => {
   const value = 'stage=authorize_space_sync;status=502;error=UpstreamFailure;class=xrpc_other;ref=0a1b2c3d';
   const { response, logs } = await proxy(value);
-  await assertUnchanged(response);
+  await assertSecuredResponse(response);
   assert.equal(logs.length, 1);
   assert.deepEqual(JSON.parse(logs[0]), {
     diag: { stage: 'authorize_space_sync', status: 502, error: 'UpstreamFailure', class: 'xrpc_other', ref: '0a1b2c3d' },
@@ -607,7 +610,7 @@ test('invalid or injected diagnostics are stripped and never logged verbatim', a
     'garbage',
   ]) {
     const { response, logs } = await proxy(value);
-    await assertUnchanged(response);
+    await assertSecuredResponse(response);
     assert.equal(logs.length, 1);
     assert.deepEqual(JSON.parse(logs[0]), { diag: 'invalid', route: 'boards', status: 500 });
     assert(!logs[0].includes(did) && !logs[0].includes(token) && !logs[0].includes('Custom'));
@@ -617,9 +620,9 @@ test('invalid or injected diagnostics are stripped and never logged verbatim', a
   assert.throws(() => new Headers({ 'x-crate-diag': 'stage=get_space\nx: y' }));
 });
 
-test('responses without a diagnostic are untouched and not logged', async () => {
+test('responses without a diagnostic retain their content and are not logged', async () => {
   const { response, logs } = await proxy(undefined);
-  await assertUnchanged(response);
+  await assertSecuredResponse(response);
   assert.deepEqual(logs, []);
 });
 
@@ -714,7 +717,7 @@ test('OAuth routes log one fixed line with nothing from the URL, headers or body
     ['/oauth/consent', 'POST', 'consent'], ['/oauth/token', 'POST', 'token'], ['/oauth/register', 'POST', 'register'],
   ]) {
     const { response, logs } = await proxy(undefined, `${path}?${secret}`, method);
-    await assertUnchanged(response);
+    await assertSecuredResponse(response);
     assert.equal(logs.length, 1);
     assert.deepEqual(JSON.parse(logs[0]), { event: 'oauth', route, method, status: 500 });
     for (const part of ['abc123', 's3cret', 'client.example', 'did:plc', '?']) assert(!logs[0].includes(part));

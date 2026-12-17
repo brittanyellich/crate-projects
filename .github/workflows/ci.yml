@@ -6,7 +6,7 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - run: rustup toolchain install 1.100.0 --profile minimal
       - run: cargo +1.100.0 test --workspace --locked
       - run: node --test tests/projects-policy-worker.mjs
