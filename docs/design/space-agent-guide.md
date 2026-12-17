@@ -88,11 +88,12 @@ Today any board member, human or agent, can `save_craft`. Guide crafts are highe
 | Action | Owner | Admin | Human | Agent |
 |---|---|---|---|---|
 | Read the guide or role crafts | ✓ | ✓ | ✓ | ✓ |
-| Create or revise `agent-guide` / `agent-role-*` | ✓ | ✓ | — | — |
-| Archive or restore them | ✓ | ✓ | — | — |
-| Propose a change | ✓ | ✓ | ✓ | ✓ (as a Needs-you ask to the owner or admins, with the proposed diff in the note) |
+| Create or revise `agent-guide` / `agent-role-*` | ✓ | — | — | — |
+| Archive or restore them | ✓ | — | — | — |
+| Propose a change | ✓ | ✓ | ✓ | ✓ (as a Needs-you ask to the owner, with the proposed diff in the note) |
 
-- This is enforced in the store's `SaveCraft`/`ArchiveCraft` path by name prefix. It's a server rule, not just hidden UI.
+- This is enforced in the store's `SaveCraft`/`ArchiveCraft` path by name prefix, against the Space owner the server resolved, in both writes and hosted replay. A guide event a non-owner writes straight to their repo is ignored on replay. It's a server rule, not just hidden UI.
+- Admins could edit the guide before; the auth remediation narrowed this to the owner alone, the one identity every path (writes, store and replay) checks the same way.
 - Revisions already record who changed what, so the guide has an audit trail for free.
 
 ## UI

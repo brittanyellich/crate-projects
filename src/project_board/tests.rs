@@ -1783,3 +1783,53 @@ fn a_rejected_replayed_change_leaves_the_board_untouched() {
         crew.agent_did.as_str()
     );
 }
+
+#[test]
+fn store_lets_only_the_owner_edit_guide_crafts() {
+    let mut crew = crew();
+    let human = crew.human.clone();
+    let owner = crew.human_did.clone();
+    let save = |revision: Value, name: &str| -> Change {
+        serde_json::from_value(json!({"revision": revision, "operation": {
+            "action": "save_craft", "name": name, "description": "Role.",
+            "version": "1", "body": "Follow the board."}}))
+        .unwrap()
+    };
+    let at = "2026-12-17T10:00:00Z";
+    let revision = crew.state.access(&human, "crate", None, at.into()).unwrap()["revision"].clone();
+    for name in ["agent-guide", "agent-role-triage"] {
+        assert_eq!(
+            crew.state.access_with_owner(
+                &human,
+                "crate",
+                Some(save(revision.clone(), name)),
+                at.into(),
+                Some("did:plc:someoneelseentirely0000"),
+            ),
+            Err(Error::Forbidden)
+        );
+    }
+    for token in [crew.agent.clone(), crew.rival.clone()] {
+        assert_eq!(
+            crew.state.access_with_owner(
+                &token,
+                "crate",
+                Some(save(revision.clone(), "agent-guide")),
+                at.into(),
+                Some(&owner),
+            ),
+            Err(Error::Forbidden)
+        );
+    }
+    let saved = crew
+        .state
+        .access_with_owner(
+            &human,
+            "crate",
+            Some(save(revision, "agent-guide")),
+            at.into(),
+            Some(&owner),
+        )
+        .unwrap();
+    assert_eq!(saved["can_edit_agent_guide"], true);
+}

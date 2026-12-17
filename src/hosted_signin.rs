@@ -110,8 +110,36 @@ const TOKEN_TTL: Duration = Duration::from_secs(300);
 /// one hour (guides/mcp.md); revoke and replay detection purge them at once.
 const CONNECTOR_TOKEN_TTL: Duration = Duration::from_secs(3600);
 const LIMIT: usize = 64;
+/// Sign-in starts per client address (or per shared bucket) per window.
 const STARTS_PER_WINDOW: usize = 8;
+/// A backstop across every client, well above one client's budget.
+const GLOBAL_STARTS_PER_WINDOW: usize = 64;
 const START_WINDOW: Duration = Duration::from_secs(60);
+/// Client addresses tracked at once. Past this, new addresses share the
+/// bucket used when the address is missing, so memory stays bounded.
+const START_CLIENTS: usize = 4096;
+/// Client address header the Worker sets from Cloudflare's edge value.
+const CLIENT_ADDRESS: &str = "cf-connecting-ip";
+
+tokio::task_local! {
+    /// The edge client address of the request being served, if any.
+    static CLIENT_IP: Option<String>;
+}
+
+/// The trusted client address for this request: only `CF-Connecting-IP`,
+/// which the Worker overwrites from the edge value or drops.
+fn client_address(headers: &axum::http::HeaderMap) -> Option<String> {
+    headers
+        .get(CLIENT_ADDRESS)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && value.len() <= 64)
+        .map(str::to_owned)
+}
+
+fn current_client() -> Option<String> {
+    CLIENT_IP.try_with(Clone::clone).ok().flatten()
+}
 
 type LoginResult<T> = Pin<Box<dyn Future<Output = Result<T, ()>> + Send>>;
 type FinishLogin =
@@ -328,6 +356,9 @@ struct Grant {
 #[derive(Default)]
 struct FlowStore {
     sign_in_starts: VecDeque<Instant>,
+    /// Recent starts per client address; `None` is the shared bucket for
+    /// requests without an address and for addresses past `START_CLIENTS`.
+    starts_by_client: HashMap<Option<String>, VecDeque<Instant>>,
     pending: HashMap<String, Pending>,
     approvals: HashMap<String, Approval>,
     codes: HashMap<[u8; 32], Code>,
@@ -344,18 +375,36 @@ impl FlowStore {
         self.grants.retain(|_, record| record.expires > now);
     }
 
-    fn admit_start(&mut self, now: Instant) -> bool {
-        while self
-            .sign_in_starts
-            .front()
-            .is_some_and(|time| now.duration_since(*time) >= START_WINDOW)
+    fn admit_start(&mut self, client: Option<&str>, now: Instant) -> bool {
+        let fresh = |times: &mut VecDeque<Instant>| {
+            while times
+                .front()
+                .is_some_and(|time| now.duration_since(*time) >= START_WINDOW)
+            {
+                times.pop_front();
+            }
+        };
+        fresh(&mut self.sign_in_starts);
+        self.starts_by_client.retain(|_, times| {
+            fresh(times);
+            !times.is_empty()
+        });
+        let mut key = client.map(str::to_owned);
+        if key.is_some()
+            && !self.starts_by_client.contains_key(&key)
+            && self.starts_by_client.len() >= START_CLIENTS
         {
-            self.sign_in_starts.pop_front();
+            key = None;
         }
-        if self.pending.len() >= LIMIT || self.sign_in_starts.len() >= STARTS_PER_WINDOW {
+        let used = self.starts_by_client.get(&key).map_or(0, VecDeque::len);
+        if self.pending.len() >= LIMIT
+            || self.sign_in_starts.len() >= GLOBAL_STARTS_PER_WINDOW
+            || used >= STARTS_PER_WINDOW
+        {
             return false;
         }
         self.sign_in_starts.push_back(now);
+        self.starts_by_client.entry(key).or_default().push_back(now);
         true
     }
 }
@@ -807,7 +856,7 @@ async fn start_flow(
     {
         let mut store = broker.store.lock().await;
         store.prune();
-        if !store.admit_start(Instant::now()) {
+        if !store.admit_start(current_client().as_deref(), Instant::now()) {
             return sign_in_busy();
         }
     }
@@ -1936,6 +1985,28 @@ async fn bearer(State(broker): State<Arc<Broker>>, mut request: Request, next: N
 }
 
 fn router(catalog: Catalog, broker: Arc<Broker>) -> Router {
+    routes(catalog, broker).layer(middleware::from_fn(edge))
+}
+
+/// Every response: record the edge client address for the sign-in limit,
+/// and add the security headers a handler didn't set itself.
+/// `Referrer-Policy: same-origin` is the strictest value that keeps the
+/// same-origin `Origin` check on sign-in forms working: under
+/// `no-referrer` browsers send `Origin: null` on those POSTs.
+async fn edge(request: axum::extract::Request, next: Next) -> Response {
+    let client = client_address(request.headers());
+    let mut response = CLIENT_IP.scope(client, next.run(request)).await;
+    let headers = response.headers_mut();
+    headers
+        .entry(header::X_CONTENT_TYPE_OPTIONS)
+        .or_insert(header::HeaderValue::from_static("nosniff"));
+    headers
+        .entry(header::REFERRER_POLICY)
+        .or_insert(header::HeaderValue::from_static("same-origin"));
+    response
+}
+
+fn routes(catalog: Catalog, broker: Arc<Broker>) -> Router {
     let issuer = &broker.issuer;
     let scope = broker.scope;
     let mut metadata = json!({"issuer":issuer,"authorization_endpoint":format!("{issuer}/oauth/authorize"),

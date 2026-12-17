@@ -1733,12 +1733,12 @@ impl ProjectGrant {
         } else {
             Vec::new()
         };
-        // Agent guide crafts steer every agent, so only the owner and admins
-        // may change them. Replay can't tell admins from humans, so this is
-        // checked here, before the change is recorded.
-        let can_edit_agent_guide = self.role == Role::Human
-            && (self.is_owner()
-                || self
+        // Agent guide crafts steer every agent, so only the Space owner may
+        // change them. The store and replay enforce the same rule.
+        let can_edit_agent_guide = self.role == Role::Human && self.is_owner();
+        let space_admin = can_edit_agent_guide
+            || (self.role == Role::Human
+                && self
                     .space
                     .effective(&rows)
                     .get(self.actor.as_str())
@@ -1767,7 +1767,7 @@ impl ProjectGrant {
         if !board.is_empty() {
             view["can_edit_agent_guide"] = json!(can_edit_agent_guide);
             // Owners and admins can act on skipped events; others get nothing.
-            if can_edit_agent_guide && ignored > 0 {
+            if space_admin && ignored > 0 {
                 view["ignored_events"] = json!(ignored);
             }
         }
@@ -2827,7 +2827,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_owner_and_admins_edit_the_agent_guide() {
+    async fn only_the_owner_edits_the_agent_guide_on_writes_and_replay() {
         use crate_projects::shared::SharedRecord;
         let admin = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb";
         let human = "did:plc:cccccccccccccccccccccccc";
@@ -2899,19 +2899,50 @@ mod tests {
             .access("crate", Some(save(1, "runbook")))
             .await
             .unwrap();
-        let saved = grant(admin)
-            .access("crate", Some(save(2, "agent-role-triage")))
-            .await
-            .unwrap();
-        assert_eq!(saved["can_edit_agent_guide"], true);
+        // Admins can manage members but not the guide.
+        for name in ["agent-role-triage", "agent-guide"] {
+            assert_eq!(
+                grant(admin).access("crate", Some(save(2, name))).await,
+                Err(BoardError::Forbidden)
+            );
+        }
+        let viewed = grant(admin).access("crate", None).await.unwrap();
+        assert_eq!(viewed["can_edit_agent_guide"], false);
         let saved = owner
-            .access("crate", Some(save(3, "agent-guide")))
+            .access("crate", Some(save(2, "agent-guide")))
             .await
             .unwrap();
         assert_eq!(saved["can_edit_agent_guide"], true);
         assert_eq!(
             saved["crafts"]["agent-guide"]["revisions"][0]["author"],
             authority()
+        );
+
+        // Replay: guide events written straight to a member's own repo, with
+        // a valid key and the next revision, are refused and change nothing.
+        let mut rows = space.fixture_records.lock().unwrap().clone().unwrap();
+        let before = owner.access("crate", None).await.unwrap();
+        for (repo, name) in [(human, "agent-guide"), (admin, "agent-role-triage")] {
+            rows.push(SharedRecord {
+                repo: repo.into(),
+                collection: COLLECTION.into(),
+                rkey: "crate-3".into(),
+                verified_cid: None,
+                value: json!({"$type": COLLECTION, "event": {"board": "crate",
+                    "at": "2026-12-17T10:00:00Z", "change": serde_json::to_value(save(3, name)).unwrap()}}),
+            });
+        }
+        let (state, ignored) = owner.replay_records(rows).unwrap();
+        assert!(ignored >= 2);
+        let replayed = serde_json::to_value(&state).unwrap();
+        assert_eq!(replayed["boards"]["crate"]["revision"], before["revision"]);
+        assert!(replayed["crafts"]["agent-role-triage"].is_null());
+        assert_eq!(
+            replayed["crafts"]["agent-guide"]["revisions"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
         );
     }
 

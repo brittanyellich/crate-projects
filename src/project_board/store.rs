@@ -835,10 +835,12 @@ pub(crate) fn is_agent_guide_craft(name: &str) -> bool {
     name == AGENT_GUIDE_CRAFT || name.starts_with(AGENT_ROLE_PREFIX)
 }
 
-/// Guide crafts steer every agent in the Space, so only humans may change
-/// them here. Hosted Spaces narrow this further to the owner and admins.
-pub(super) fn can_edit_agent_guide(role: Role) -> bool {
-    role == Role::Human
+/// Guide crafts steer every agent in the Space, so only the owner may change
+/// them: on hosted Spaces the Space authority, on local boards a human (the
+/// same rule as profile edits). Replay passes the owner too, so a guide event
+/// written straight to a member's repo is refused.
+pub(super) fn can_edit_agent_guide(member: &Member, owner: Option<&str>) -> bool {
+    member.role == Role::Human && owner.is_none_or(|did| did == member.did)
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -1284,7 +1286,7 @@ impl State {
                     note,
                 } => {
                     if !can_edit_crafts(member.role)
-                        || (is_agent_guide_craft(&name) && !can_edit_agent_guide(member.role))
+                        || (is_agent_guide_craft(&name) && !can_edit_agent_guide(member, owner))
                     {
                         return Err(Error::Forbidden);
                     }
@@ -1330,7 +1332,7 @@ impl State {
                     note,
                 } => {
                     if !can_edit_crafts(member.role)
-                        || (is_agent_guide_craft(&name) && !can_edit_agent_guide(member.role))
+                        || (is_agent_guide_craft(&name) && !can_edit_agent_guide(member, owner))
                     {
                         return Err(Error::Forbidden);
                     }
@@ -1569,7 +1571,7 @@ impl State {
             },
             revision: board.revision,
             can_edit_crafts: can_edit_crafts(member.role),
-            can_edit_agent_guide: can_edit_agent_guide(member.role),
+            can_edit_agent_guide: can_edit_agent_guide(member, owner),
             crafts: self
                 .crafts
                 .iter()

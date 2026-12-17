@@ -389,8 +389,25 @@ function withClientAddress(request) {
   return forwarded;
 }
 
+// Security headers on every public response, including the Worker's own 404
+// and 503. Values the container already set are kept. same-origin is the
+// strictest Referrer-Policy that keeps same-origin POST Origin validation:
+// under no-referrer, browsers send Origin: null on sign-in forms.
+function withSecurityHeaders(response) {
+  const secured = new Response(response.body, response);
+  if (!secured.headers.has("X-Content-Type-Options")) secured.headers.set("X-Content-Type-Options", "nosniff");
+  if (!secured.headers.has("Referrer-Policy")) secured.headers.set("Referrer-Policy", "same-origin");
+  return secured;
+}
+
 export default {
   async fetch(request, env) {
+    return withSecurityHeaders(await route(request, env));
+  },
+};
+
+async function route(request, env) {
+  {
     const url = new URL(request.url);
     const ownedSpaceMetadata = request.method === "GET" &&
       /^\/oauth\/atproto\/projects-owned-(?:members|policy|agent)\/did:plc:[a-z2-7]{24}\/workspace-[a-z0-9-]{1,38}$/.test(url.pathname);
@@ -429,5 +446,5 @@ export default {
       return form;
     }
     return response;
-  },
-};
+  }
+}

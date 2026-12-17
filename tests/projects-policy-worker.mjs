@@ -577,7 +577,9 @@ async function assertUnchanged(response) {
   assert.equal(response.status, 500);
   assert.equal(await response.text(), diagBody);
   assert.equal(response.headers.get('x-crate-diag'), null);
-  assert.deepEqual([...response.headers].sort(), Object.entries(headers()).sort());
+  assert.deepEqual([...response.headers].sort(), Object.entries({
+    ...headers(), 'referrer-policy': 'same-origin', 'x-content-type-options': 'nosniff',
+  }).sort());
 }
 
 test('a valid diagnostic is logged as structured fields and stripped', async () => {
@@ -893,4 +895,38 @@ test('the Worker forwards the For agents discovery documents', async () => {
   for (const path of ['/llms.txt/x', '/.well-known/oauth-protected-resource/other', '/LLMS.txt']) {
     assert.equal((await worker.fetch(new Request(`https://${name}${path}`), env)).status, 404, path);
   }
+});
+
+test('every public Worker response carries nosniff and Referrer-Policy', async () => {
+  const listed = [...source.match(/const paths = new Set\(\[([\s\S]*?)\]\);/)[1].matchAll(/"([^"]+)"/g)].map(match => match[1]);
+  assert.ok(listed.includes('/') && listed.includes('/auth/human') && listed.length > 20);
+  const dynamic = [
+    ['GET', '/boards/crate'],
+    ['GET', '/boards/crate/invitations'],
+    ['POST', '/api/actions/read_board'],
+    ['GET', '/.well-known/did.json'],
+    ['POST', '/auth/guide/crate/enable'],
+    ['POST', '/auth/members/workspace-team'],
+  ];
+  const routes = [...listed.flatMap(path => [['GET', path], ['POST', path]]), ...dynamic, ['GET', '/not-a-route']];
+  const check = (response, label) => {
+    assert.equal(response.headers.get('x-content-type-options'), 'nosniff', label);
+    assert.ok(['same-origin', 'no-referrer'].includes(response.headers.get('referrer-policy')), label);
+  };
+  // Bare upstream responses with no headers of their own.
+  let env = { PROJECTS: { getByName: () => ({ fetch: async () => new Response('ok') }) } };
+  for (const [method, path] of routes) {
+    check(await worker.fetch(new Request(`https://${name}${path}`, { method }), env), `${method} ${path}`);
+  }
+  // The Worker's own 503 when the container is down.
+  const down = new ProjectsContainer(context(), {});
+  down.ready = async () => { throw new Error('down'); };
+  env = { PROJECTS: { getByName: () => down } };
+  const unavailable = await worker.fetch(new Request(`https://${name}/`), env);
+  assert.equal(unavailable.status, 503);
+  check(unavailable, '503');
+  // A value the container chose is kept.
+  env = { PROJECTS: { getByName: () => ({ fetch: async () => new Response('ok', {
+    headers: { 'Referrer-Policy': 'no-referrer' } }) }) } };
+  assert.equal((await worker.fetch(new Request(`https://${name}/mcp`, { method: 'POST' }), env)).headers.get('referrer-policy'), 'no-referrer');
 });
