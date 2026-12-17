@@ -1,0 +1,102 @@
+{
+  "did:plc:e6eikd2luyy7fl3p2lkrj6oq": {
+    "@context": [
+      "https://www.w3.org/ns/did/v1",
+      "https://w3id.org/security/multikey/v1"
+    ],
+    "id": "did:plc:e6eikd2luyy7fl3p2lkrj6oq",
+    "alsoKnownAs": [
+      "at://owner.interop.test"
+    ],
+    "verificationMethod": [
+      {
+        "id": "did:plc:e6eikd2luyy7fl3p2lkrj6oq#atproto",
+        "type": "Multikey",
+        "controller": "did:plc:e6eikd2luyy7fl3p2lkrj6oq",
+        "publicKeyMultibase": "zQ3shgvmX34b564B5wQHGDmmjXFGNER7aVz5kRYYdYEHobLCm"
+      }
+    ],
+    "service": [
+      {
+        "id": "#atproto_pds",
+        "type": "AtprotoPersonalDataServer",
+        "serviceEndpoint": "https://pds.owner.interop.test"
+      }
+    ]
+  },
+  "did:plc:tgzj3j3aeqvxpc3oh3dq5jzl": {
+    "@context": [
+      "https://www.w3.org/ns/did/v1",
+      "https://w3id.org/security/multikey/v1"
+    ],
+    "id": "did:plc:tgzj3j3aeqvxpc3oh3dq5jzl",
+    "alsoKnownAs": [
+      "at://agent.interop.test"
+    ],
+    "verificationMethod": [
+      {
+        "id": "did:plc:tgzj3j3aeqvxpc3oh3dq5jzl#atproto",
+        "type": "Multikey",
+        "controller": "did:plc:tgzj3j3aeqvxpc3oh3dq5jzl",
+        "publicKeyMultibase": "zQ3sheRQDWhqW5TsNDngeVrPmx9sPsiPKJUSi1Yca6s3za49p"
+      }
+    ],
+    "service": [
+      {
+        "id": "#atproto_pds",
+        "type": "AtprotoPersonalDataServer",
+        "serviceEndpoint": "https://pds.agent.interop.test"
+      }
+    ]
+  },
+  "did:plc:yr4wt6q43kpwwe6r44odlrda": {
+    "@context": [
+      "https://www.w3.org/ns/did/v1",
+      "https://w3id.org/security/multikey/v1"
+    ],
+    "id": "did:plc:yr4wt6q43kpwwe6r44odlrda",
+    "alsoKnownAs": [
+      "at://authority.interop.test"
+    ],
+    "verificationMethod": [
+      {
+        "id": "did:plc:yr4wt6q43kpwwe6r44odlrda#atproto",
+        "type": "Multikey",
+        "controller": "did:plc:yr4wt6q43kpwwe6r44odlrda",
+        "publicKeyMultibase": "zQ3shryRgR7G3BeMD6QbKFmqrrMnsigctZ2fopcYfaWGT8oYV"
+      }
+    ],
+    "service": [
+      {
+        "id": "#atproto_pds",
+        "type": "AtprotoPersonalDataServer",
+        "serviceEndpoint": "https://pds.authority.interop.test"
+      }
+    ]
+  },
+  "did:plc:revbltzznrqtwn2h2g5jnsed": {
+    "@context": [
+      "https://www.w3.org/ns/did/v1",
+      "https://w3id.org/security/multikey/v1"
+    ],
+    "id": "did:plc:revbltzznrqtwn2h2g5jnsed",
+    "alsoKnownAs": [
+      "at://stranger.interop.test"
+    ],
+    "verificationMethod": [
+      {
+        "id": "did:plc:revbltzznrqtwn2h2g5jnsed#atproto",
+        "type": "Multikey",
+        "controller": "did:plc:revbltzznrqtwn2h2g5jnsed",
+        "publicKeyMultibase": "zQ3shm2UUsbq74Lx1WwbDXCFW4fQ8BB68TJdxrU1BCx7F32Gt"
+      }
+    ],
+    "service": [
+      {
+        "id": "#atproto_pds",
+        "type": "AtprotoPersonalDataServer",
+        "serviceEndpoint": "https://pds.stranger.interop.test"
+      }
+    ]
+  }
+}

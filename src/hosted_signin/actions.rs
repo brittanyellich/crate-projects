@@ -478,6 +478,8 @@ pub(super) type SpaceLookup = Arc<dyn Fn(&SpaceUri) -> Option<Arc<ProjectsSpace>
 pub(super) struct ActionState {
     pub(super) verifier: Arc<Verifier>,
     pub(super) spaces: SpaceLookup,
+    /// The clock every time check reads; `chrono::Utc::now` in production.
+    pub(super) clock: fn() -> chrono::DateTime<chrono::Utc>,
 }
 
 pub(super) fn router(state: ActionState) -> Router {
@@ -571,7 +573,7 @@ async fn act(
     let Some(action) = ACTIONS.iter().find(|action| action.name == name) else {
         return fail(StatusCode::NOT_FOUND, "unknown_action", "Unknown action.");
     };
-    let now = chrono::Utc::now();
+    let now = (state.clock)();
     let Some(token) = bearer(&headers) else {
         return fail(
             StatusCode::UNAUTHORIZED,

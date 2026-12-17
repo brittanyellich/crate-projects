@@ -1822,6 +1822,7 @@ fn action_router(configured: Arc<projects_space::ProjectsSpace>) -> Result<Route
             Arc::new(actions::WorkerReplayStore::new()?),
         )),
         spaces: Arc::new(move |uri| configured.action_space(uri)),
+        clock: chrono::Utc::now,
     }))
 }
 
