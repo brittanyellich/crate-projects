@@ -447,6 +447,13 @@ struct FutureUpdate {
 }
 
 impl FutureItem {
+    /// Whoever wrote the item's first entry, which `add` always records.
+    fn created_by(&self, did: &str) -> bool {
+        self.updates
+            .first()
+            .is_some_and(|update| update.attribution.author == did)
+    }
+
     fn update(&mut self, note: String, attribution: Attribution) {
         self.report(note, Vec::new(), attribution);
     }
@@ -682,6 +689,22 @@ impl Change {
                 | Action::SetChat { .. }
                 | Action::MoveItem { .. }
                 | Action::EditCard { .. }
+        )
+    }
+
+    /// The owner-only changes an accepted agent may still make: archiving or
+    /// restoring a card (nothing else in the same call) and blocking an item.
+    fn agent_may_without_owner(&self) -> bool {
+        matches!(
+            self.operation,
+            Action::EditCard {
+                title: None,
+                archived: Some(_),
+                ..
+            } | Action::MoveItem {
+                status: FutureStatus::Blocked,
+                ..
+            }
         )
     }
 }
@@ -1064,7 +1087,10 @@ impl State {
 
         let can_edit_profile =
             member.role == Role::Human && owner.is_none_or(|did| did == member.did);
+        let agent_allowed = member.role == Role::Agent
+            && change.as_ref().is_some_and(Change::agent_may_without_owner);
         if change.as_ref().is_some_and(Change::requires_owner)
+            && !agent_allowed
             && (!can_edit_profile
                 || (owner.is_none()
                     && matches!(
@@ -1165,6 +1191,30 @@ impl State {
                     if let Some(archived) = archived {
                         *hidden = archived;
                     }
+                    // Owner edits never left a trail; an agent's archive does.
+                    if member.role == Role::Agent {
+                        let note = if archived == Some(true) {
+                            "Archived."
+                        } else {
+                            "Restored."
+                        };
+                        match kind {
+                            CardKind::Workstream => {
+                                if let Some(stream) = board.streams.get_mut(&id) {
+                                    stream.timeline.push(TimelineEntry {
+                                        text: note.into(),
+                                        evidence: Vec::new(),
+                                        attribution,
+                                    });
+                                }
+                            }
+                            CardKind::Idea => {
+                                if let Some(item) = board.future.get_mut(&id) {
+                                    item.update(note.into(), attribution);
+                                }
+                            }
+                        }
+                    }
                 }
                 Action::SetProfile {
                     title,
@@ -1250,6 +1300,11 @@ impl State {
                         .filter(|candidate| {
                             board.members.contains(&candidate.did)
                                 && match &change {
+                                    // Accepted agents may hand work to any current
+                                    // person or accepted agent on this board.
+                                    _ if member.role == Role::Agent => {
+                                        matches!(candidate.role, Role::Human | Role::Agent)
+                                    }
                                     FutureChange::Assign { .. } if member.role != Role::Human => {
                                         candidate.role == Role::Human
                                     }
@@ -1727,7 +1782,9 @@ fn apply_future(
             let allowed = match owner.as_deref() {
                 None => matches!(actor.role, Role::Human | Role::Agent),
                 Some(owner) => {
-                    owner == actor.did || (actor.role == Role::Human && owners.contains(&owner))
+                    owner == actor.did
+                        || (matches!(actor.role, Role::Human | Role::Agent)
+                            && owners.contains(&owner))
                 }
             };
             if !allowed {
@@ -1764,7 +1821,8 @@ fn apply_future(
                 return Err(Error::Invalid);
             }
             let record = items.get_mut(&item).ok_or(Error::Missing)?;
-            if record.owner.as_deref() != Some(&actor.did)
+            if actor.role != Role::Agent
+                && record.owner.as_deref() != Some(&actor.did)
                 && (record.owner.is_some() || actor.role != Role::Human)
             {
                 return Err(Error::Conflict);
@@ -1810,8 +1868,11 @@ fn apply_future(
         }
         FutureChange::Update { item, status, note } => {
             let record = items.get_mut(&item).ok_or(Error::Missing)?;
-            if !matches!(actor.role, Role::Human | Role::Agent | Role::FutureAgent)
-                || record.owner.as_deref() != Some(&actor.did)
+            let agent_may = actor.role == Role::Agent
+                && (record.created_by(&actor.did) || matches!(status, FutureStatus::Blocked));
+            if !agent_may
+                && (!matches!(actor.role, Role::Human | Role::Agent | Role::FutureAgent)
+                    || record.owner.as_deref() != Some(&actor.did))
             {
                 return Err(Error::Forbidden);
             }
@@ -1881,7 +1942,15 @@ fn apply_future(
             reason,
             needs,
         } => {
-            let record = owned(items, &item, actor)?;
+            let record = if actor.role == Role::Agent {
+                let record = items.get_mut(&item).ok_or(Error::Missing)?;
+                if record.archived {
+                    return Err(Error::Invalid);
+                }
+                record
+            } else {
+                owned(items, &item, actor)?
+            };
             if !valid_text(&reason) {
                 return Err(Error::Invalid);
             }
@@ -1928,8 +1997,10 @@ fn owned<'a>(
     actor: &Member,
 ) -> Result<&'a mut FutureItem, Error> {
     let record = items.get_mut(item).ok_or(Error::Missing)?;
-    if !matches!(actor.role, Role::Human | Role::Agent | Role::FutureAgent)
-        || record.owner.as_deref() != Some(&actor.did)
+    let creator = actor.role == Role::Agent && record.created_by(&actor.did);
+    if !creator
+        && (!matches!(actor.role, Role::Human | Role::Agent | Role::FutureAgent)
+            || record.owner.as_deref() != Some(&actor.did))
     {
         return Err(Error::Forbidden);
     }

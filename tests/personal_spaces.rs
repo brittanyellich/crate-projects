@@ -4,11 +4,11 @@ use atrium_xrpc::{
     HttpClient, XrpcClient,
     http::{Request, Response},
 };
-use serde_json::{Value, json};
 use crate_projects::{
     TemplatePackage,
     personal::{BatchWrite, PersonalSpace, RecordWrite, WriteAction},
 };
+use serde_json::{Value, json};
 
 const DID: &str = "did:plc:abcdefghijklmnopqrstuvwx";
 const COLLECTION: &str = "social.crate.planner.goal";

@@ -3,13 +3,13 @@ use std::{collections::BTreeSet, env, ffi::OsString, path::Path, time::Duration}
 use atrium_api::types::string::Did;
 use atrium_common::store::Store;
 use atrium_xrpc::HttpClient;
-use serde::Serialize;
-use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use crate_projects::{
     TemplatePackage,
     personal::{PersonalSpace, WriteAction},
 };
+use serde::Serialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use url::Host;
 
 use crate::{hosted::endpoint, hosted_signin::pds::PdsLogin, mcp_account::AccountServer};

@@ -1,6 +1,11 @@
 use std::{collections::BTreeSet, path::Path, sync::Arc};
 
 use atrium_xrpc::XrpcClient;
+use crate_projects::{
+    TemplatePackage,
+    personal::{PersonalSpace, RecordWrite, WriteAction},
+    planner::{self, Backup},
+};
 use rmcp::{
     ErrorData as McpError, RoleServer, ServerHandler, ServiceExt,
     model::{
@@ -13,11 +18,6 @@ use rmcp::{
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use crate_projects::{
-    TemplatePackage,
-    personal::{PersonalSpace, RecordWrite, WriteAction},
-    planner::{self, Backup},
-};
 
 use crate::{dev_cli, mcp::Catalog};
 

@@ -299,9 +299,9 @@ impl SharedSync {
                 Class::for_status(status),
                 "authorizeSpaceSync",
             );
-            return Err(authority_response(status).err().unwrap_or_else(|| {
-                "unexpected shared Spaces server response".into()
-            }));
+            return Err(authority_response(status)
+                .err()
+                .unwrap_or_else(|| "unexpected shared Spaces server response".into()));
         }
         let decode = |message: &'static str| {
             diag_fail(

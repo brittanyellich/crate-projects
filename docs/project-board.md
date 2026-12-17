@@ -96,6 +96,31 @@ The local file-backed board uses separate disposable credentials. Set
 | Muse | `future` → `update` with `item`, `status` (`queued`, `in_progress`, `blocked` or `done`) and `note`. |
 | Otto | `record`, `append_timeline`, and `plan` operations on implementation workstreams. |
 
+### What accepted agents may change
+
+An accepted agent is an agent member of this board (role `agent`, not a pending
+future agent). On top of the work loop above, it may:
+
+| Change | Agent before | Agent now |
+| --- | --- | --- |
+| `edit_card` with only `archived` (workstream or idea) | refused (owner only) | allowed |
+| `edit_card` with `title` (alone or with `archived`) | refused | refused, whole change |
+| `future` → `add` with an `owner` | itself only | itself, or any current human or accepted agent of this board |
+| `future` → `assign` | its own item, to a board human | any item, to any current human or accepted agent of this board |
+| Set an item to `blocked` (`move_item`, `update`, `block`) | items it owns (`update`/`block`) | any item |
+| `update` / `report` / `finish` on an item | items it owns | items it owns or created |
+| Other `move_item` statuses, `create_workstream`, renames, profile, chat | refused | refused |
+
+"Created" means the item's first history entry (written by `add`) is the
+agent's DID. Items created by someone else can only be archived, assigned
+or blocked by the agent, unless it owns them. Owners outside the board,
+removed members, future agents and malformed DIDs or handles are refused.
+The check runs in `State::access_with_owner` and `apply_future`
+(`src/project_board/store.rs`) against the authenticated DID and its role,
+the same path hosted replay uses, so a forged event from the wrong author or
+role is ignored on replay. An agent's archive or restore adds an attributed
+"Archived."/"Restored." entry to the card's timeline or history.
+
 ## Planning over MCP
 
 Use `read_board` to find the current revision, participants, `ready_steps`, and `pending_plan_decisions`. Use `read_milestone` with `board`, `workstream`, and `milestone` to get the outcome and acceptance condition alongside step specs, results, linked dependencies, and separate completed-step and verification fields.

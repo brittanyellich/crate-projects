@@ -3843,6 +3843,108 @@ mod tests {
         assert!(view.get("ignored_events").is_none());
     }
 
+    #[test]
+    fn replay_applies_agent_card_rights_only_for_the_signed_accepted_agent() {
+        use crate_projects::shared::SharedRecord;
+        let human = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb";
+        let agent = "did:plc:dddddddddddddddddddddddd";
+        let stranger = "did:plc:eeeeeeeeeeeeeeeeeeeeeeee";
+        let mut roster = profile(Role::Human);
+        for (did, label, role) in [
+            (human, "Sam", Role::Human),
+            (agent, "Agent", Role::Agent),
+            (stranger, "Stranger", Role::Agent),
+        ] {
+            roster.insert(
+                did.into(),
+                Profile {
+                    label: label.into(),
+                    role,
+                },
+            );
+        }
+        let space =
+            ProjectsSpace::new(authority(), "projects", "https://pds.example", roster).unwrap();
+        let row = |repo: &str, revision: u64, operation: Value, at: &str| SharedRecord {
+            repo: repo.into(),
+            collection: COLLECTION.into(),
+            rkey: format!("crate-{revision}"),
+            verified_cid: None,
+            value: json!({"$type": COLLECTION, "event": {"board": "crate", "at": at,
+                "change": {"revision": revision, "operation": operation}}}),
+        };
+        let archive =
+            json!({"action": "edit_card", "kind": "idea", "id": "idea", "archived": true});
+        let mut catalog = catalog_record(authority(), "Test board", None);
+        catalog["catalog"]["crate"]["members"] = json!([authority(), human, agent]);
+        let rows = vec![
+            SharedRecord {
+                repo: authority().into(),
+                collection: COLLECTION.into(),
+                rkey: "catalog".into(),
+                verified_cid: None,
+                value: catalog,
+            },
+            row(
+                authority(),
+                1,
+                json!({"action": "future", "change": {"kind": "add", "item": "idea",
+                    "title": "Idea", "note": "Queued."}}),
+                "2026-12-16T10:00:00Z",
+            ),
+            // Forged: a rename smuggled with an archive, a human who isn't
+            // the owner, and an agent outside the board.
+            row(
+                agent,
+                2,
+                json!({"action": "edit_card", "kind": "idea", "id": "idea",
+                    "title": "Renamed", "archived": true}),
+                "2026-12-16T10:01:00Z",
+            ),
+            row(human, 2, archive.clone(), "2026-12-16T10:02:00Z"),
+            row(stranger, 2, archive.clone(), "2026-12-16T10:03:00Z"),
+            // Not a board participant as owner.
+            row(
+                agent,
+                2,
+                json!({"action": "future", "change": {"kind": "assign", "item": "idea",
+                    "owner": stranger, "note": "x"}}),
+                "2026-12-16T10:04:00Z",
+            ),
+            row(agent, 2, archive, "2026-12-16T10:05:00Z"),
+            row(
+                agent,
+                3,
+                json!({"action": "move_item", "item": "idea", "status": "blocked"}),
+                "2026-12-16T10:06:00Z",
+            ),
+            row(
+                agent,
+                4,
+                json!({"action": "future", "change": {"kind": "assign", "item": "idea",
+                    "owner": human, "note": "Yours."}}),
+                "2026-12-16T10:07:00Z",
+            ),
+        ];
+        let call: Call = Arc::new(|_, _, _| Box::pin(async { Ok(Value::Null) }));
+        let owner = space.bind_call(authority().into(), false, call).unwrap();
+        let (mut state, ignored) = owner.replay_records(rows.clone()).unwrap();
+        assert_eq!(ignored, 4);
+        let at = "2026-12-16T11:00:00Z";
+        let view = state.access(authority(), "crate", None, at.into()).unwrap();
+        assert_eq!(view["revision"], 5);
+        let stored = serde_json::to_value(&state).unwrap();
+        let item = &stored["boards"]["crate"]["future"]["idea"];
+        assert_eq!(item["title"], "Idea");
+        assert_eq!(item["archived"], true);
+        assert_eq!(item["status"], "blocked");
+        assert_eq!(item["owner"], human);
+        let updates = item["updates"].as_array().unwrap();
+        assert!(updates[1..].iter().all(|update| update["author"] == agent));
+        let (again, _) = owner.replay_records(rows).unwrap();
+        assert_eq!(serde_json::to_value(&again).unwrap(), stored);
+    }
+
     #[tokio::test]
     async fn crafts_are_space_events_that_replay_for_board_members() {
         let space = ProjectsSpace::new(
