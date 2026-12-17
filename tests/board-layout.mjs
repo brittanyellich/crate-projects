@@ -50,3 +50,49 @@ test('Respond gets its own full-width row below the owner', () => {
   assert.match(page, /:is\(\.metadata, \.card-footer\):has\(\.card-reply\) \{ flex-wrap: wrap; \}/);
   assert.match(page, /\.cards article \.card-reply \{ flex: 1 0 100%; width: 100%;/);
 });
+
+const mainScript = (() => {
+  const start = page.indexOf('<script>', page.indexOf('id="guide-templates"'));
+  return page.slice(start + '<script>'.length, page.indexOf('</script>', start));
+})();
+const topLevelFunction = name => {
+  const start = mainScript.search(new RegExp(`^  (?:async )?function ${name}\\(`, 'm'));
+  assert.notEqual(start, -1, `missing ${name}`);
+  return mainScript.slice(start, mainScript.indexOf('\n  }\n', start) + 4);
+};
+
+test('the board script declares each top-level function only once', () => {
+  const names = [...mainScript.matchAll(/^  (?:async )?function ([\w$]+)/gm)].map(match => match[1]);
+  const duplicates = names.filter((name, index) => names.indexOf(name) !== index);
+  assert.deepEqual(duplicates, []);
+});
+
+test('a failed /boards load shows its error message in the status element', async () => {
+  const {runInNewContext} = await import('node:vm');
+  const status = {textContent: '', dataset: {}};
+  const context = {status, setTimeout, clearTimeout};
+  runInNewContext(`let statusTimer;\n${topLevelFunction('showStatus')}\n${topLevelFunction('showFilterStatus')}`, context);
+  const response = {status: 500, body: {error: 'The board store is unavailable.'}};
+  context.showStatus(new Error(response.body.error).message);
+  assert.equal(status.textContent, 'The board store is unavailable.');
+});
+
+test('the status filter still updates lanes and pills', async () => {
+  const {runInNewContext} = await import('node:vm');
+  const classes = () => { const set = new Set(); return {set, toggle: (name, on) => on ? set.add(name) : set.delete(name)}; };
+  const lane = id => ({classList: classes(), querySelector: () => ({id})});
+  const lanes = [lane('queue'), lane('done')];
+  const pills = ['all', 'queue', 'done'].map(status => ({dataset: {status}, attrs: {}, setAttribute(key, value) { this.attrs[key] = value; }}));
+  const lanesElement = {classList: classes()};
+  const context = {
+    statusFilter: 'done',
+    document: {querySelectorAll: () => lanes},
+    element: id => id === 'lanes' ? lanesElement : {querySelectorAll: () => pills},
+  };
+  runInNewContext(`${topLevelFunction('showFilterStatus')}\nshowFilterStatus();`, context);
+  assert.ok(lanes[0].classList.set.has('filtered-out'));
+  assert.ok(!lanes[1].classList.set.has('filtered-out'));
+  assert.ok(lanesElement.classList.set.has('single'));
+  assert.deepEqual(pills.map(pill => pill.attrs['aria-pressed']), ['false', 'false', 'true']);
+  assert.match(mainScript, /statusFilter = button\.dataset\.status;\n\s+showFilterStatus\(\);/);
+});
