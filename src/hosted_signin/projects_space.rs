@@ -591,6 +591,11 @@ fn role_name(role: MemberRole) -> &'static str {
 }
 
 impl ProjectGrant {
+    #[cfg(test)]
+    pub(super) fn space_pds(&self) -> &str {
+        &self.space.pds
+    }
+
     pub(super) fn space_owner(&self) -> String {
         self.space.space.space_did.to_string()
     }

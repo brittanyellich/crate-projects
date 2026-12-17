@@ -906,6 +906,14 @@ async fn callback(
             .remove(binding)
             .expect("verified pending flow remains under lock")
     };
+    // The agent-policy grant is optional and follows a finished sign-in or
+    // Space creation: if it is declined, refused or fails, the browser goes
+    // back to its boards with its session intact.
+    let projects_policy_step = broker.scope == projects::SCOPE
+        && pending.request.browser_goal.as_deref() == Some(projects::POLICY_TARGET);
+    if projects_policy_step && (cancelled || refused.is_some()) {
+        return projects::policy_skipped(&broker);
+    }
     if let Some(refused) = refused {
         // Connector and MCP-client callbacks keep the generic response.
         if pending.request.browser_goal.is_none() {
@@ -941,6 +949,9 @@ async fn callback(
             return weekly::setup_error(
                 "We couldn’t verify your Planner Space. Try signing in again.",
             );
+        }
+        if projects_policy_step {
+            return projects::policy_skipped(&broker);
         }
         if broker.scope == projects::SCOPE {
             return projects::sign_in_failed(&pending.upstream_did);
