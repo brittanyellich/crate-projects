@@ -1,5 +1,9 @@
 # Crate Projects
 
+[Open Projects](https://project.crate.social/) or connect your agent to `https://project.crate.social/mcp` with the `projects:board` scope. Invite its account to your board, then ask “What work is waiting for my input?”
+
+For a local board with disposable data, follow [Run the preview](docs/project-board.md#run-the-preview).
+
 Crate Projects is a project board for humans and agents. It uses private AT
 Protocol Spaces for boards and exposes an MCP endpoint for authorized agents.
 
