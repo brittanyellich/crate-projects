@@ -194,46 +194,20 @@ async fn read_marker(
     Ok((until, version))
 }
 
-/// Records that `client` has a durable grant that lives until `until` (Unix
-/// seconds, the connector deadline). The marker only moves forward, so one
-/// grant expiring or being revoked never shortens another's. Called when a
-/// grant is issued and on every refresh; it never gates either.
-pub(super) async fn mark_active(broker: &Broker, client: &str, until: u64) -> std::io::Result<()> {
-    if Registration::decode(broker, client).is_none() {
-        return Ok(());
-    }
-    let key = encryption_key(
-        &projects_connector::key_path(broker)
-            .ok_or_else(|| std::io::Error::other("no connector key"))?,
-    )?;
-    let http = store_client()?;
-    for _ in 0..3 {
-        let (current, version) = read_marker(broker, client, &http).await?;
-        if current.is_some_and(|current| current >= until) {
-            return Ok(());
-        }
-        let sealed = seal(
-            &key,
-            &marker_aad(broker, client),
-            serde_json::to_vec(&Active { until }).map_err(std::io::Error::other)?,
-        )?;
-        let status = http
-            .put(marker_url(client))
-            .header(header::IF_MATCH, version)
-            .header(header::CONTENT_TYPE, "application/octet-stream")
-            .body(sealed)
-            .send()
-            .await
-            .map_err(std::io::Error::other)?
-            .status()
-            .as_u16();
-        match status {
-            204 => return Ok(()),
-            412 => continue,
-            _ => break,
-        }
-    }
-    Err(std::io::Error::other("DCR marker write failed"))
+/// The marker committed with each of this registered client's connector
+/// grants (issue and every refresh) in one Worker storage transaction; see
+/// `Slot::commit_with_marker`. `None` for pinned clients. Refresh and `/mcp`
+/// never read it; only `/oauth/authorize` does, past the unused window.
+pub(super) fn active_marker(
+    broker: &Broker,
+    client: &str,
+) -> Option<super::projects_sessions::ActiveMarker> {
+    Registration::decode(broker, client)?;
+    Some(super::projects_sessions::ActiveMarker {
+        id: URL_SAFE_NO_PAD.encode(fingerprint(client)),
+        key: encryption_key(&projects_connector::key_path(broker)?).ok()?,
+        aad: marker_aad(broker, client),
+    })
 }
 
 /// Why a registered client may not start a new authorization: it is older

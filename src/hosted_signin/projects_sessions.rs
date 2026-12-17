@@ -93,8 +93,47 @@ enum Backend {
 
 const POLICY_ENDPOINT: &str = "http://projects-policy-store.internal/grant";
 
+/// A registered (DCR) client's sealed "has a live grant" marker, committed by
+/// the Worker in the same storage transaction as the client's connector grant.
+pub(super) struct ActiveMarker {
+    /// base64url(sha256(client_id)), the `/dcr-client/<id>` slot.
+    pub(super) id: String,
+    pub(super) key: LessSafeKey,
+    pub(super) aad: Vec<u8>,
+}
+
+const STORE_ORIGIN: &str = "http://projects-policy-store.internal";
+
+/// A connector commit whose outcome is unknown: the request may have reached
+/// the Worker and committed, but no definite answer came back (a transport
+/// error, a lost reply, or a 5xx that may have come from outside the
+/// Worker's own rollback path). Only a re-read can tell.
+#[derive(Debug)]
+struct AmbiguousCommit(String);
+
+impl std::fmt::Display for AmbiguousCommit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Projects connector commit outcome unknown: {}", self.0)
+    }
+}
+
+impl std::error::Error for AmbiguousCommit {}
+
+fn ambiguous(error: impl std::fmt::Display) -> io::Error {
+    io::Error::other(AmbiguousCommit(error.to_string()))
+}
+
+fn is_ambiguous(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<AmbiguousCommit>())
+}
+
 #[derive(Clone)]
 pub(super) struct Slot {
+    /// Set for DCR clients: connector grants are then only written together
+    /// with the marker, through `/connector-commit`, never one without the other.
+    active_marker: Option<Arc<ActiveMarker>>,
     storage: Arc<Storage>,
     id: String,
     worker_endpoint: Option<String>,
@@ -304,6 +343,7 @@ impl BrowserSessions {
         .map_err(io::Error::other)?;
         let id = URL_SAFE_NO_PAD.encode(fingerprint(binding.family));
         Ok(Slot {
+            active_marker: None,
             storage: store.0,
             worker_endpoint: Some(format!(
                 "http://projects-policy-store.internal/connector-session/{id}"
@@ -329,6 +369,7 @@ impl BrowserSessions {
     pub(super) fn owner_policy_slot(&self, space: &str, scoped: bool) -> Slot {
         let id = format!("policy-{}", URL_SAFE_NO_PAD.encode(fingerprint(space)));
         Slot {
+            active_marker: None,
             storage: self.0.clone(),
             worker_endpoint: scoped.then(|| format!("{POLICY_ENDPOINT}/{id}")),
             worker_version: Default::default(),
@@ -343,6 +384,7 @@ impl BrowserSessions {
             let worker_endpoint = matches!(self.0.backend, Backend::Worker { .. })
                 .then(|| format!("http://projects-policy-store.internal/browser-session/{id}"));
             Slot {
+                active_marker: None,
                 storage: self.0.clone(),
                 id,
                 worker_endpoint,
@@ -373,6 +415,14 @@ impl Slot {
             record.previous_connector_secret = None;
             record.rotated = None;
         }
+        self.write(record, true).await.unwrap();
+    }
+
+    /// Turns a published connector back into its staged, unpublished form.
+    #[cfg(test)]
+    pub(super) async fn unpublish_for_test(&self) {
+        let mut record = self.read().await.unwrap().expect("fixture session");
+        record.connector_secret = None;
         self.write(record, true).await.unwrap();
     }
 
@@ -450,6 +500,98 @@ impl Slot {
             return locks[usize::from(digest[0]) % STRIPES].lock().await;
         }
         self.storage.operations.lock().await
+    }
+
+    pub(super) fn with_active_marker(mut self, marker: Option<ActiveMarker>) -> Self {
+        self.active_marker = marker.map(Arc::new);
+        self
+    }
+
+    /// Writes a connector record: on its own, or for a DCR client together
+    /// with the client's active marker in one Worker storage transaction.
+    async fn write_connector(&self, record: Record, replace: bool) -> io::Result<()> {
+        match self.active_marker.clone() {
+            Some(marker) => self.commit_with_marker(record, &marker).await,
+            None => self.write(record, replace).await,
+        }
+    }
+
+    /// Mirrors crate-planner #13: the grant (CAS on its If-Match) and the
+    /// marker (CAS on its own If-Match, moved forward only) commit in one
+    /// transaction, or neither does. The grant version is the one read just
+    /// before under the slot lock. A lost marker race is retried; anything
+    /// else, including a Worker without the route (404), is an error the
+    /// caller reports as 503, and nothing was written.
+    async fn commit_with_marker(&self, record: Record, marker: &ActiveMarker) -> io::Result<()> {
+        let Backend::Worker { client } = &self.storage.backend else {
+            return Err(io::Error::other("DCR markers need the Worker store"));
+        };
+        let bytes = serde_json::to_vec(&record).map_err(io::Error::other)?;
+        let ciphertext = seal(&self.storage.key, &self.aad(), bytes)?;
+        if ciphertext.len() > MAX_BYTES {
+            return Err(io::Error::other("Projects connector session is too large"));
+        }
+        let grant_version = self.require_worker_version()?;
+        let marker_url = format!("{STORE_ORIGIN}/dcr-client/{}", marker.id);
+        for _ in 0..3 {
+            let current = client
+                .get(&marker_url)
+                .send()
+                .await
+                .map_err(io::Error::other)?;
+            if !matches!(current.status().as_u16(), 200 | 404) {
+                return Err(io::Error::other("DCR marker read failed"));
+            }
+            let marker_version = current
+                .headers()
+                .get(reqwest::header::ETAG)
+                .cloned()
+                .ok_or_else(|| io::Error::other("missing DCR marker version"))?;
+            let found = current.status().as_u16() == 200;
+            let mut sealed = current.bytes().await.map_err(io::Error::other)?.to_vec();
+            let previous = if found && sealed.len() <= 1024 {
+                unseal(&marker.key, &marker.aad, &mut sealed)
+                    .ok()
+                    .and_then(|plain| serde_json::from_slice::<serde_json::Value>(plain).ok())
+                    .and_then(|value| value["until"].as_u64())
+            } else {
+                None
+            };
+            let until = previous.unwrap_or(0).max(record.expires);
+            let sealed = seal(
+                &marker.key,
+                &marker.aad,
+                serde_json::to_vec(&serde_json::json!({ "until": until }))
+                    .map_err(io::Error::other)?,
+            )?;
+            let response = client
+                .put(format!("{STORE_ORIGIN}/connector-commit/{}", self.id))
+                .header(reqwest::header::IF_MATCH, grant_version.clone())
+                .header("content-type", "application/octet-stream")
+                .header("x-dcr-marker-id", &marker.id)
+                .header("x-dcr-marker-if-match", marker_version)
+                .header("x-dcr-marker-until", until)
+                .header("x-dcr-marker", URL_SAFE_NO_PAD.encode(sealed))
+                .body(ciphertext.clone())
+                .send()
+                .await
+                .map_err(ambiguous)?;
+            // The Worker answers 4xx only before writing anything and 503
+            // only after its transaction rolled back, but a 5xx may also come
+            // from the platform after a commit, so any 5xx is ambiguous.
+            match response.status().as_u16() {
+                204 => return Ok(()),
+                412 if response
+                    .headers()
+                    .get("x-conflict")
+                    .is_some_and(|value| value == "marker") => {}
+                status @ 500.. => return Err(ambiguous(format!("status {status}"))),
+                _ => return Err(io::Error::other("Projects connector commit failed")),
+            }
+        }
+        Err(io::Error::other(
+            "Projects connector commit kept conflicting",
+        ))
     }
 
     /// Binds sessions this slot saves to the PDS the actor's DID document
@@ -640,15 +782,12 @@ impl Slot {
     }
 
     /// Saves a new connector session and returns its deadline (Unix seconds).
-    pub(super) async fn create_connector(
-        &self,
-        session: Session,
-        subject: &Did,
-        secret: &str,
-    ) -> io::Result<u64> {
-        if !opaque(secret) {
-            return Err(io::Error::other("invalid Projects connector secret"));
-        }
+    /// Saves a new connector's upstream session unpublished: no connector
+    /// secret, so no refresh token, revocation or `/mcp` grant can use it,
+    /// and no DCR marker. Upstream restoration may update the session in
+    /// place. [`Slot::publish_connector`] makes it a live grant. Returns its
+    /// deadline.
+    pub(super) async fn stage_connector(&self, session: Session, subject: &Did) -> io::Result<u64> {
         self.validate(&session, subject, self.actor_pds.as_ref())?;
         let worker = matches!(self.storage.backend, Backend::Worker { .. });
         if worker && self.read().await?.is_some() {
@@ -660,7 +799,7 @@ impl Slot {
             Record {
                 expires,
                 session,
-                connector_secret: Some(fingerprint(secret)),
+                connector_secret: None,
                 pds: self.actor_pds.as_ref().map(Url::to_string),
                 issued: Some(now),
                 previous_connector_secret: None,
@@ -670,6 +809,81 @@ impl Slot {
         )
         .await?;
         Ok(expires)
+    }
+
+    /// Stage and publish at once (no restoration in between).
+    #[cfg(test)]
+    pub(super) async fn create_connector(
+        &self,
+        session: Session,
+        subject: &Did,
+        secret: &str,
+    ) -> io::Result<u64> {
+        if !opaque(secret) {
+            return Err(io::Error::other("invalid Projects connector secret"));
+        }
+        let expires = self.stage_connector(session, subject).await?;
+        self.publish_connector(secret).await?;
+        Ok(expires)
+    }
+
+    /// The last fallible step of issuing a connector: binds `secret` to the
+    /// staged session and, for a DCR client, commits it together with the
+    /// client's active marker. Hold the slot lock.
+    ///
+    /// `Ok` means the grant is committed, including when the commit's reply
+    /// was lost and a re-read shows it. On `Err` nothing usable was
+    /// committed; the staged record is removed only by a CAS on the exact
+    /// staged version, and left alone (unusable, expiring) if that can't be
+    /// established. A marker is never removed.
+    pub(super) async fn publish_connector(&self, secret: &str) -> io::Result<()> {
+        if !opaque(secret) {
+            return Err(io::Error::other("invalid Projects connector secret"));
+        }
+        let Some(mut record) = self
+            .read()
+            .await?
+            .filter(|record| record.connector_secret.is_none() && record.issued.is_some())
+        else {
+            return Err(io::Error::other("Projects connector is not staged"));
+        };
+        let staged = self.worker_version();
+        let published = fingerprint(secret);
+        record.connector_secret = Some(published);
+        let Err(error) = self.write_connector(record, true).await else {
+            return Ok(());
+        };
+        let unknown = is_ambiguous(&error);
+        match self.read().await {
+            Ok(Some(record)) if record.connector_secret == Some(published) => {
+                eprintln!("projects: a connector commit's reply was lost; it had committed");
+                Ok(())
+            }
+            Ok(Some(record))
+                if record.connector_secret.is_none() && self.worker_version() == staged =>
+            {
+                // `remove` is a CAS on the version just read, the staged one.
+                let _ = self.remove().await;
+                Err(error)
+            }
+            Ok(_) => Err(error),
+            Err(_) if unknown => Err(error),
+            Err(_) => {
+                // Definitely not committed: CAS on the staged version.
+                *self.worker_version.lock().unwrap() = staged;
+                let _ = self.remove().await;
+                Err(error)
+            }
+        }
+    }
+
+    /// Removes this connector's session only while it is still unpublished,
+    /// by a CAS on the version read here; a published grant is never removed.
+    pub(super) async fn discard_staged(&self) -> io::Result<()> {
+        match self.read().await? {
+            Some(record) if record.connector_secret.is_none() => self.remove().await,
+            _ => Ok(()),
+        }
     }
 
     // Hold the slot lock across proof validation, upstream restoration, and rotation.
@@ -714,11 +928,23 @@ impl Slot {
         record.issued = Some(record.issued());
         record.previous_connector_secret = record.connector_secret;
         record.rotated = Some(now);
-        record.connector_secret = Some(fingerprint(replacement));
+        let rotated = fingerprint(replacement);
+        record.connector_secret = Some(rotated);
         record.expires = connector_deadline(now, record.issued(), None);
         let expires = record.expires;
-        self.write(record, true).await?;
-        Ok(Some(expires))
+        let Err(error) = self.write_connector(record, true).await else {
+            return Ok(Some(expires));
+        };
+        // The reply may be lost after the rotation committed. Then the old
+        // secret is spent, so report success and let the caller hand out
+        // the new tokens it already holds; otherwise nothing changed.
+        match self.read().await {
+            Ok(Some(record)) if record.connector_secret == Some(rotated) => {
+                eprintln!("projects: a connector rotation's reply was lost; it had committed");
+                Ok(Some(record.expires))
+            }
+            _ => Err(error),
+        }
     }
 
     pub(super) async fn revoke_connector(&self, secret: &str) -> io::Result<bool> {

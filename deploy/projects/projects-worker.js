@@ -40,6 +40,10 @@ export class ProjectsPolicyStore extends WorkerEntrypoint {
     // Sealed "this registered client has a live grant" marker (open DCR).
     const dcrClientSlot = /^\/dcr-client\/([A-Za-z0-9_-]{43})$/.exec(url.pathname);
     const jtiSlot = /^\/jti\/([A-Za-z0-9_-]{43})$/.exec(url.pathname);
+    const commitSlot = /^\/connector-commit\/([A-Za-z0-9_-]{43})$/.exec(url.pathname);
+    if (commitSlot && url.origin === policyStoreOrigin && !url.search && this.env.PROJECTS_MCP_KEY_B64) {
+      return await this.commitConnector(request, commitSlot[1]);
+    }
     if (jtiSlot && url.origin === policyStoreOrigin && !url.search) {
       return await this.claimJti(request, jtiSlot[1]);
     }
@@ -101,6 +105,41 @@ export class ProjectsPolicyStore extends WorkerEntrypoint {
     }
   }
 
+  // A DCR client's connector grant and its active marker, committed together
+  // (as crate-planner's grant store does): both CAS'd on their own If-Match
+  // in one storage transaction, all or nothing. The marker only moves forward.
+  async commitConnector(request, slot) {
+    const headers = { "Cache-Control": "no-store" };
+    if (request.method !== "PUT") return new Response(null, { status: 405, headers });
+    const version = request.headers.get("if-match");
+    const markerVersion = request.headers.get("x-dcr-marker-if-match");
+    if (!version || !markerVersion) return new Response(null, { status: 428, headers });
+    const markerId = request.headers.get("x-dcr-marker-id") ?? "";
+    const sealed = request.headers.get("x-dcr-marker") ?? "";
+    const untilText = request.headers.get("x-dcr-marker-until") ?? "";
+    if (!/^[A-Za-z0-9_-]{43}$/.test(markerId) || !/^[A-Za-z0-9_-]{40,512}$/.test(sealed) ||
+        sealed.length % 4 === 1 || !/^[0-9]{1,12}$/.test(untilText)) {
+      return new Response(null, { status: 400, headers });
+    }
+    if (request.headers.get("content-type") !== "application/octet-stream" || !request.body) {
+      return new Response(null, { status: 415, headers });
+    }
+    const grant = new Uint8Array(await request.arrayBuffer());
+    if (!grant.byteLength || grant.byteLength > maxPolicyGrantBytes) return new Response(null, { status: 400, headers });
+    const marker = Uint8Array.from(atob(sealed.replace(/-/g, "+").replace(/_/g, "/")), c => c.charCodeAt(0));
+    let result;
+    try {
+      result = await this.env.PROJECTS.getByName("project.crate.social").commitConnectorGrant(
+        `projects-connector-session-v1:${slot}`, version, grant,
+        `projects-dcr-client-v1:${markerId}`, markerVersion, marker, Number(untilText));
+    } catch {
+      // The transaction rolled back: neither key was written.
+      return new Response(null, { status: 503, headers });
+    }
+    if (result === "ok") return new Response(null, { status: 204, headers });
+    return new Response(null, { status: 412, headers: { ...headers, "x-conflict": result } });
+  }
+
   async claimJti(request, hash) {
     const headers = { "Cache-Control": "no-store" };
     if (request.method !== "POST") return new Response(null, { status: 405, headers });
@@ -137,6 +176,20 @@ export class ProjectsContainer extends DurableObject {
       if ((current?.version ?? '"empty"') !== expectedVersion) return false;
       await transaction.put(key, { version: `"${crypto.randomUUID()}"`, grant });
       return true;
+    });
+  }
+
+  async commitConnectorGrant(key, version, grant, markerKey, markerVersion, marker, until) {
+    return await this.ctx.storage.transaction(async transaction => {
+      const current = await transaction.get(key);
+      if ((current?.version ?? '"empty"') !== version) return "grant";
+      const active = await transaction.get(markerKey);
+      if ((active?.version ?? '"empty"') !== markerVersion) return "marker";
+      await transaction.put(key, { version: `"${crypto.randomUUID()}"`, grant });
+      if (!(active?.until > until)) {
+        await transaction.put(markerKey, { version: `"${crypto.randomUUID()}"`, grant: marker, until });
+      }
+      return "ok";
     });
   }
 

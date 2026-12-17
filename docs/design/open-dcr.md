@@ -220,6 +220,49 @@ validated redirect.
   sealed with the connector key (AAD: label, resource, client ID) and holds
   only `until`, the latest connector deadline issued to that client (30 days
   idle, 90 days absolute). It only moves forward.
+- **Atomic with the grant** (as crate-planner #13 does): a DCR client's
+  connector grant is never written alone. The container sends the sealed
+  grant and the sealed marker to the internal `PUT /connector-commit/<slot>`;
+  the Worker checks the grant's `If-Match` and the marker's
+  `x-dcr-marker-if-match` and writes both inside one
+  `ctx.storage.transaction`, or neither. A grant conflict is 412
+  `x-conflict: grant` (the caller fails, as any stale connector write does);
+  a marker conflict is 412 `x-conflict: marker` and the container re-reads
+  the marker and retries (three tries). Any other result, including 404 from
+  a Worker that predates the route, is 503 `temporarily_unavailable` and
+  nothing was written; on refresh the old refresh token is untouched and
+  works on retry. There is no prewrite and no marker-only write.
+- **Commit last:** a new connector's upstream session is first saved
+  unpublished (no connector secret, so no refresh token, revocation or
+  access can use it, and no marker). Upstream restoration and the token
+  response (`prepare_access`) run against it; only then does
+  `publish_connector` bind the secret and commit grant and marker. After
+  that only the in-memory access token is inserted and the built response
+  returned. Any earlier failure removes the staged session (if that removal
+  fails too, the leftover has no secret, no marker and an expiry) and never
+  touches a marker, which may belong to another live grant of the client.
+- **Unknown commit outcomes:** the Worker answers 4xx only before writing
+  and 503 only after its transaction rolled back, so those are definite
+  failures. A transport error, a lost reply or any 5xx (which might come
+  from the platform after a commit) is ambiguous, and the container
+  re-reads the session:
+  - published with this issuance's secret: the commit happened. Nothing is
+    deleted and the prebuilt token response is returned, since it matches
+    the committed grant (a 503 would strand a grant the client can never
+    use, because the authorization code is already spent);
+  - still the exact staged version: removed by a CAS on that version;
+  - anything else, or the read fails: left alone (unusable or a live grant;
+    a staged leftover has no secret, no marker and an expiry) and 503.
+  No path deletes without a CAS on the staged version.
+- **Refresh with an unknown outcome:** if the re-read shows the rotated
+  secret, the rotation committed and the old refresh token is spent; the
+  container returns the new tokens it already built. If the re-read shows
+  the old secret, nothing changed and the old token works on retry. If the
+  re-read itself fails, the client gets 503 and may retry the old token:
+  if the rotation did commit, that retry gets 503 with `Retry-After` for
+  the 60-second reuse grace, then counts as a replay, which ends the
+  session (`invalid_grant`, sign in again). This is the existing replay
+  rule; a client that loses both the reply and the re-read must reconnect.
 - **Past the window**, `/oauth/authorize` reads the marker. If `until` is in
   the future, the client has a live grant and may start new authorizations.
   Otherwise the response is 400 `invalid_client` with "This client
@@ -232,8 +275,13 @@ validated redirect.
 - **Revocation and expiry:** once every grant's deadline has passed, the
   marker no longer extends the window. Revoking one grant doesn't shorten the
   marker, because another grant of the same client may still be live; the
-  marker then lapses at that grant's deadline at the latest. Marker writes are
-  best effort: if one fails at issue, the next refresh writes it again.
+  marker then lapses at that grant's deadline at the latest. A client whose
+  marker #82 missed (its best-effort write failed) gets it with its next
+  successful refresh, which commits the marker again.
+- **Deploy order:** the Worker must have `/connector-commit` before the
+  container uses it. The production workflow ships both in one
+  `wrangler deploy`; if a new container ever meets an old Worker, grant
+  issue and refresh fail with a retryable 503 and nothing is rotated.
 - **Restarts:** the marker is in Durable Object storage, so it survives
   container restarts and deploys. Markers are a few hundred bytes, one per
   client that ever got a grant, and stop mattering once `until` passes.

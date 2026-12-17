@@ -1566,14 +1566,13 @@ async fn exchange(State(broker): State<Arc<Broker>>, headers: HeaderMap, body: B
             .parse()
             .map_err(|_| failed(Stage::ConnectorSubject))?;
         let _lock = slot.lock().await;
+        // Everything that can fail runs against an unpublished session first;
+        // the grant (and a DCR client's active marker) is committed last, so
+        // a failed issuance leaves no grant and no marker.
         let deadline = slot
-            .create_connector(seed, &subject, &refresh.secret)
+            .stage_connector(seed, &subject)
             .await
             .map_err(|_| failed(Stage::ConnectorStore))?;
-        // Best effort: a refresh writes the marker again.
-        if dcr::mark_active(&broker, &client, deadline).await.is_err() {
-            eprintln!("projects: could not record a registered client's grant");
-        }
         let restored = match refresh.invitation.clone() {
             Some(invitation) => {
                 broker
@@ -1587,22 +1586,36 @@ async fn exchange(State(broker): State<Arc<Broker>>, headers: HeaderMap, body: B
             Ok(project) => project,
             Err(_) => {
                 failed(Stage::ConnectorRestore);
-                slot.remove_browser().await.map_err(|_| ())?;
+                let _ = slot.discard_staged().await;
                 return Err(());
             }
         };
         login.project = Some(project);
-        let response = issue_access(
-            &broker,
-            &mut *broker.store.lock().await,
-            client,
-            login,
-            Some((refresh.family, encoded, deadline)),
-        );
-        if response.status() != StatusCode::OK {
-            slot.remove_browser().await.map_err(|_| ())?;
+        let access = {
+            let mut store = broker.store.lock().await;
+            prepare_access(
+                &broker,
+                &mut store,
+                client,
+                login,
+                Some((refresh.family, encoded, deadline)),
+            )
+        };
+        let access = match access {
+            Ok(access) => access,
+            Err(response) => {
+                let _ = slot.discard_staged().await;
+                return Ok(response);
+            }
+        };
+        // Cleanup of a failed or unknown commit happens inside, by CAS on
+        // the staged version only. `Ok` includes a commit whose reply was
+        // lost: the prebuilt response then matches the committed grant.
+        if slot.publish_connector(&refresh.secret).await.is_err() {
+            failed(Stage::ConnectorStore);
+            return Err(());
         }
-        Ok(response)
+        Ok(access.publish(&mut *broker.store.lock().await))
     }
     .await;
     issued.unwrap_or_else(|()| error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable"))
@@ -1615,6 +1628,21 @@ fn unix_now() -> u64 {
         .as_secs()
 }
 
+/// A token response built and checked, not yet usable: [`Access::publish`]
+/// (infallible) makes the access token live and returns the response.
+struct Access {
+    key: [u8; 32],
+    grant: Grant,
+    response: Response,
+}
+
+impl Access {
+    fn publish(self, store: &mut FlowStore) -> Response {
+        store.grants.insert(self.key, self.grant);
+        self.response
+    }
+}
+
 fn issue_access(
     broker: &Broker,
     store: &mut FlowStore,
@@ -1622,10 +1650,36 @@ fn issue_access(
     login: VerifiedLogin,
     refresh: Option<(String, String, u64)>,
 ) -> Response {
+    match prepare_access(broker, store, client, login, refresh) {
+        Ok(access) => access.publish(store),
+        Err(response) => response,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Makes the next `prepare_access` fail as a full token table would.
+    static TEST_ACCESS_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn prepare_access(
+    broker: &Broker,
+    store: &mut FlowStore,
+    client: String,
+    login: VerifiedLogin,
+    refresh: Option<(String, String, u64)>,
+) -> Result<Access, Response> {
     let token = nonce();
     store.prune();
-    if store.grants.len() >= LIMIT {
-        return error(StatusCode::TOO_MANY_REQUESTS, "temporarily_unavailable");
+    #[cfg(test)]
+    let full = TEST_ACCESS_FAILS.with(|fails| fails.replace(false));
+    #[cfg(not(test))]
+    let full = false;
+    if full || store.grants.len() >= LIMIT {
+        return Err(error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "temporarily_unavailable",
+        ));
     }
     // A connector's access never outlives its session deadline (the earlier
     // of its inactivity window and absolute cap).
@@ -1633,7 +1687,7 @@ fn issue_access(
         Some((_, _, deadline)) => {
             let remaining = deadline.saturating_sub(unix_now());
             if remaining == 0 {
-                return error(StatusCode::BAD_REQUEST, "invalid_grant");
+                return Err(error(StatusCode::BAD_REQUEST, "invalid_grant"));
             }
             CONNECTOR_TOKEN_TTL.min(Duration::from_secs(remaining))
         }
@@ -1644,17 +1698,17 @@ fn issue_access(
         response["refresh_token"] = json!(encoded);
         family
     });
-    store.grants.insert(
-        fingerprint(&token),
-        Grant {
+    Ok(Access {
+        key: fingerprint(&token),
+        grant: Grant {
             expires: Instant::now() + ttl,
             client,
             browser_goal: None,
             login,
             connector_family: family,
         },
-    );
-    no_store(json_response(response))
+        response: no_store(json_response(response)),
+    })
 }
 
 /// Tells a connector whose grant is really gone (sign in again) apart from a
@@ -1757,9 +1811,6 @@ async fn renew_connector(broker: &Broker, client: String, token: Option<String>)
         else {
             return Err(invalid());
         };
-        if dcr::mark_active(broker, &client, deadline).await.is_err() {
-            eprintln!("projects: could not record a registered client's grant");
-        }
         store.grants.retain(|_, grant| !same_family(grant));
         let login = VerifiedLogin {
             did: did.as_str().into(),

@@ -21,7 +21,7 @@ pub(super) async fn policy_store() -> (String, Slots) {
 }
 
 /// [`policy_store`] whose writes fail with 500 while the flag is set.
-async fn failing_policy_store() -> (String, Slots, Arc<std::sync::atomic::AtomicBool>) {
+pub(super) async fn failing_policy_store() -> (String, Slots, Arc<std::sync::atomic::AtomicBool>) {
     let failing: Arc<std::sync::atomic::AtomicBool> = Default::default();
     let fail = failing.clone();
     let slots: Slots = Default::default();
@@ -32,6 +32,9 @@ async fn failing_policy_store() -> (String, Slots, Arc<std::sync::atomic::Atomic
         async move {
             let key = request.uri().path().to_owned();
             let method = request.method().clone();
+            if let Some(id) = key.strip_prefix("/connector-commit/") {
+                return commit_connector(&slots, id, fail, request).await;
+            }
             let tag = request
                 .headers()
                 .get(header::IF_MATCH)
@@ -77,6 +80,100 @@ async fn failing_policy_store() -> (String, Slots, Arc<std::sync::atomic::Atomic
     let address = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     (format!("http://{address}"), slots, failing)
+}
+
+/// Slot key that, when present, makes the fake store behave like a Worker
+/// that predates `/connector-commit` (route absent, 404).
+pub(super) const NO_COMMIT_ROUTE: &str = "/test/no-connector-commit";
+/// Slot key that makes the next `/connector-commit` commit and then drop the
+/// connection without a reply (the client sees a transport error).
+pub(super) const LOSE_COMMIT_REPLY: &str = "/test/lose-connector-commit-reply";
+/// Slot key that makes the next `/connector-commit` refuse before writing
+/// (a definite 412 grant conflict).
+pub(super) const REJECT_COMMIT: &str = "/test/reject-connector-commit";
+
+/// The Worker's `/connector-commit`: the connector grant and the DCR marker,
+/// each CAS'd on its own version, written together or not at all.
+async fn commit_connector(
+    slots: &Slots,
+    id: &str,
+    fail: bool,
+    request: axum::extract::Request,
+) -> axum::response::Response {
+    use base64::Engine as _;
+    let status = |code: u16| StatusCode::from_u16(code).unwrap();
+    let headers = request.headers().clone();
+    let header = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned)
+    };
+    let (version, marker_id, marker_version, sealed, until) = (
+        header("if-match"),
+        header("x-dcr-marker-id"),
+        header("x-dcr-marker-if-match"),
+        header("x-dcr-marker"),
+        header("x-dcr-marker-until").and_then(|value| value.parse::<u64>().ok()),
+    );
+    let is_put = request.method() == axum::http::Method::PUT;
+    let body = axum::body::to_bytes(request.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let mut slots = slots.lock().unwrap();
+    if slots.contains_key(NO_COMMIT_ROUTE) {
+        return status(404).into_response();
+    }
+    if !is_put {
+        return status(405).into_response();
+    }
+    let (Some(version), Some(marker_id), Some(marker_version), Some(sealed), Some(until)) =
+        (version, marker_id, marker_version, sealed, until)
+    else {
+        return status(400).into_response();
+    };
+    if fail {
+        return status(500).into_response();
+    }
+    if slots.remove(REJECT_COMMIT).is_some() {
+        let mut response = status(412).into_response();
+        response
+            .headers_mut()
+            .insert("x-conflict", "grant".parse().unwrap());
+        return response;
+    }
+    let grant_key = format!("/connector-session/{id}");
+    let marker_key = format!("/dcr-client/{marker_id}");
+    let tag = |key: &str| {
+        slots
+            .get(key)
+            .map_or_else(|| "\"empty\"".to_owned(), |(_, tag)| tag.clone())
+    };
+    let conflict = |what: &str| {
+        let mut response = status(412).into_response();
+        response
+            .headers_mut()
+            .insert("x-conflict", what.parse().unwrap());
+        response
+    };
+    if tag(&grant_key) != version {
+        return conflict("grant");
+    }
+    if tag(&marker_key) != marker_version {
+        return conflict("marker");
+    }
+    let marker = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(sealed)
+        .unwrap();
+    let _ = until;
+    slots.insert(grant_key, (body.to_vec(), format!("\"{}\"", nonce())));
+    slots.insert(marker_key, (marker, format!("\"{}\"", nonce())));
+    if slots.remove(LOSE_COMMIT_REPLY).is_some() {
+        drop(slots);
+        // Committed; aborting the handler drops the connection unanswered.
+        std::panic::resume_unwind(Box::new("injected: connector commit reply lost"));
+    }
+    status(204).into_response()
 }
 
 #[derive(Clone)]
