@@ -117,3 +117,18 @@ test('a skipped agent-access step shows one notice and strips only its parameter
   assert.equal(replaced.length, 1);
   assert.match(mainScript, /if \(loaded\) takeAgentAccessNotice\(\);/);
 });
+
+test('phones show one full-width, snapping lane at a time with a sticky header', () => {
+  const mobile = between('@media (max-width: 860px) {\n    main:has', '</style>');
+  assert.match(mobile, /grid-auto-columns: 100%;[^}]*scroll-snap-type: x mandatory/);
+  assert.match(mobile, /> header \{ position: sticky; top: 0;/);
+  assert.match(mobile, /\.board-surface \.lane \{ min-height: 0; \}/);
+});
+
+test('phone header lets the ignored-events notice shrink instead of pushing controls off-screen', () => {
+  const mobile = between('@media (max-width: 860px) {\n    main:has', '</style>');
+  assert.match(mobile, /#board-actions \{ flex: 0 1 auto; min-width: 0;/);
+  assert.match(mobile, /#board-actions > :not\(#ignored-events\) \{ flex: none; \}/);
+  assert.match(mobile, /#ignored-events \{ min-width: 26px; max-width: [^;]+; overflow: hidden; \}/);
+  assert.match(mobile, /#ignored-events > span \{[^}]*text-overflow: ellipsis;/);
+});
