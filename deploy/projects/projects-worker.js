@@ -122,6 +122,15 @@ export class ProjectsContainer extends DurableObject {
       await exited;
       if (container.running) throw new Error("Previous Projects image is still stopping");
     }
+    // Intercepts last until the container stops, and re-registering replaces
+    // the handler, so install it on every ready(): a restarted Durable Object
+    // can find the container still running and must reattach its storage.
+    if (this.env.PROJECTS_POLICY_KEY_B64 || this.env.PROJECTS_MCP_KEY_B64 || this.env.PROJECTS_BROWSER_KEY_B64) {
+      await container.interceptOutboundHttp(
+        new URL(policyStoreOrigin).hostname,
+        this.ctx.exports.ProjectsPolicyStore,
+      );
+    }
     if (!container.running) {
       const keys = [
         "PROJECTS_SIGNING_JWK", "PROJECTS_AUTHORITY_DID",
@@ -143,12 +152,6 @@ export class ProjectsContainer extends DurableObject {
         if (this.env.PROJECTS_REHEARSAL_INGRESS) {
           env.PROJECTS_REHEARSAL_INGRESS = this.env.PROJECTS_REHEARSAL_INGRESS;
         }
-      }
-      if (this.env.PROJECTS_POLICY_KEY_B64 || this.env.PROJECTS_MCP_KEY_B64 || this.env.PROJECTS_BROWSER_KEY_B64) {
-        await container.interceptOutboundHttp(
-          new URL(policyStoreOrigin).hostname,
-          this.ctx.exports.ProjectsPolicyStore,
-        );
       }
       if (this.env.PROJECTS_MCP_KEY_B64) {
         env.PROJECTS_MCP_KEY_B64 = this.env.PROJECTS_MCP_KEY_B64;

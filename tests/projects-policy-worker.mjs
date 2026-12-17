@@ -124,6 +124,40 @@ test('container installs internal storage for any configured grant key', async (
   }
 });
 
+test('a restarted object reinstalls interception on a running container without restarting it', async () => {
+  for (const keyed of [true, false]) {
+    const calls = [];
+    const binding = {};
+    const ctx = {
+      storage: { get: async () => 'same-image', put: async () => calls.push('put') },
+      exports: { ProjectsPolicyStore: binding },
+      container: {
+        running: true,
+        images: { base: 'same-image' },
+        monitor: () => { calls.push('monitor'); return new Promise(() => {}); },
+        destroy: async () => calls.push('destroy'),
+        interceptOutboundHttp: async (host, handler) => {
+          assert.equal(host, 'projects-policy-store.internal');
+          assert.equal(handler, binding);
+          calls.push('intercept');
+        },
+        start: () => calls.push('start'),
+        setInactivityTimeout: async () => {},
+        getTcpPort: () => ({ fetch: async () => new Response(null, { status: 204 }) }),
+      },
+      blockConcurrencyWhile: async callback => callback(),
+    };
+    const env = {
+      PROJECTS_SIGNING_JWK: 'jwk', PROJECTS_AUTHORITY_DID: 'did:plc:a',
+      PROJECTS_PDS: 'https://pds.example', PROJECTS_SPACE_KEY: 'projects', PROJECTS_BIND: '0.0.0.0:8084',
+    };
+    if (keyed) env.PROJECTS_POLICY_KEY_B64 = 'synthetic-policy-key';
+    await new ProjectsContainer(ctx, env).ready();
+    await new ProjectsContainer(ctx, env).ready();
+    assert.deepEqual(calls, keyed ? ['intercept', 'intercept'] : []);
+  }
+});
+
 test('a new image stops the old process before starting, instead of draining', async () => {
   const calls = [];
   let running = true;
