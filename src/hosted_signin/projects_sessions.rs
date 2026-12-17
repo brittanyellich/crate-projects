@@ -26,7 +26,38 @@ use super::{URL_SAFE_NO_PAD, fingerprint, opaque};
 use base64::Engine as _;
 
 pub(super) const MAX_AGE: u64 = 400 * 24 * 60 * 60;
-pub(super) const CONNECTOR_MAX_AGE: u64 = 30 * 24 * 60 * 60;
+/// Agent connector lifetimes follow the Agent App Kit design defaults
+/// (guides/mcp.md, "Choose OAuth session lifetimes"): a 30-day inactivity
+/// window that each successful refresh advances, inside a 90-day cap measured
+/// from the original grant that rotation never extends.
+pub(super) const CONNECTOR_IDLE: u64 = 30 * 24 * 60 * 60;
+pub(super) const CONNECTOR_ABSOLUTE: u64 = 90 * 24 * 60 * 60;
+/// Releases before the absolute cap stored `created + 30 days` as the only
+/// deadline, so an old record's creation time is `expires - LEGACY_MAX_AGE`.
+const LEGACY_CONNECTOR_MAX_AGE: u64 = 30 * 24 * 60 * 60;
+/// A refresh presented with the secret it replaced this recently is a benign
+/// concurrent refresh, refused without ending the session. Later replay of a
+/// replaced secret ends the whole connector session.
+pub(super) const CONNECTOR_REUSE_GRACE: u64 = 60;
+
+/// The connector's next deadline: the inactivity window from `now`, never past
+/// the absolute cap from `issued`, nor past a known upstream ceiling (the
+/// downstream PDS grant's own end, when the issuer discloses it).
+pub(super) fn connector_deadline(now: u64, issued: u64, upstream: Option<u64>) -> u64 {
+    let deadline = (now + CONNECTOR_IDLE).min(issued + CONNECTOR_ABSOLUTE);
+    upstream.map_or(deadline, |ceiling| deadline.min(ceiling))
+}
+
+/// What a presented connector refresh secret matched.
+#[derive(Debug, PartialEq)]
+pub(super) enum ConnectorSecret {
+    Current(Did),
+    /// Replaced within [`CONNECTOR_REUSE_GRACE`]: a lost race, not theft.
+    JustReplaced,
+    /// Replaced earlier: a replay. The caller ends the session.
+    Replayed,
+    Unknown,
+}
 const HOSTED_BROWSER_MAX_AGE: u64 = 7 * 24 * 60 * 60;
 const MAX_BYTES: usize = 64 * 1024;
 
@@ -77,9 +108,36 @@ struct Record {
     /// The actor's resolved PDS. Records without one belong to the configured PDS.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pds: Option<String>,
+    /// Start of the connector grant; the absolute cap counts from here.
+    /// Absent on records from earlier releases (see [`Record::issued`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    issued: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_connector_secret: Option<[u8; 32]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rotated: Option<u64>,
 }
 
 impl Record {
+    fn issued(&self) -> u64 {
+        self.issued
+            .unwrap_or_else(|| self.expires.saturating_sub(LEGACY_CONNECTOR_MAX_AGE))
+    }
+
+    fn connector_secret(&self, secret: &str, now: u64) -> ConnectorSecret {
+        if self.matches_connector_secret(secret) {
+            return ConnectorSecret::Current(self.session.token_set.sub.clone());
+        }
+        let replaced = self
+            .previous_connector_secret
+            .is_some_and(|digest| opaque(secret) && bool::from(digest.ct_eq(&fingerprint(secret))));
+        match (replaced, self.rotated) {
+            (true, Some(at)) if now <= at + CONNECTOR_REUSE_GRACE => ConnectorSecret::JustReplaced,
+            (true, _) => ConnectorSecret::Replayed,
+            _ => ConnectorSecret::Unknown,
+        }
+    }
+
     fn pds(&self) -> Option<Url> {
         self.pds.as_deref().and_then(|pds| Url::parse(pds).ok())
     }
@@ -280,6 +338,28 @@ impl Slot {
     #[cfg(test)]
     pub(super) async fn connector_expiry_for_test(&self) -> Option<u64> {
         self.read().await.unwrap().map(|record| record.expires)
+    }
+
+    /// Moves the connector's clocks back by `seconds`, as if it was granted
+    /// and last refreshed that long ago. `legacy` drops the fields earlier
+    /// releases didn't write.
+    #[cfg(test)]
+    pub(super) async fn age_connector_for_test(&self, seconds: u64, legacy: bool) {
+        let mut record = self.read().await.unwrap().expect("fixture session");
+        record.issued = Some(record.issued() - seconds);
+        record.rotated = record.rotated.map(|at| at - seconds);
+        record.expires -= seconds;
+        if legacy {
+            record.issued = None;
+            record.previous_connector_secret = None;
+            record.rotated = None;
+        }
+        self.write(record, true).await.unwrap();
+    }
+
+    #[cfg(test)]
+    pub(super) async fn connector_issued_for_test(&self) -> Option<u64> {
+        self.read().await.unwrap().map(|record| record.issued())
     }
 
     #[cfg(test)]
@@ -556,10 +636,13 @@ impl Slot {
         }
         self.write(
             Record {
-                expires: now() + CONNECTOR_MAX_AGE,
+                expires: connector_deadline(now(), now(), None),
                 session,
                 connector_secret: Some(fingerprint(secret)),
                 pds: self.actor_pds.as_ref().map(Url::to_string),
+                issued: Some(now()),
+                previous_connector_secret: None,
+                rotated: None,
             },
             worker,
         )
@@ -573,6 +656,16 @@ impl Slot {
             .await?
             .filter(|record| record.matches_connector_secret(secret))
             .map(|record| record.session.token_set.sub))
+    }
+
+    /// Classifies a presented refresh secret. Hold the slot lock.
+    pub(super) async fn connector_secret(&self, secret: &str) -> io::Result<ConnectorSecret> {
+        Ok(self
+            .read()
+            .await?
+            .map_or(ConnectorSecret::Unknown, |record| {
+                record.connector_secret(secret, now())
+            }))
     }
 
     pub(super) async fn rotate_connector(
@@ -592,7 +685,12 @@ impl Slot {
         else {
             return Ok(false);
         };
+        let now = now();
+        record.issued = Some(record.issued());
+        record.previous_connector_secret = record.connector_secret;
+        record.rotated = Some(now);
         record.connector_secret = Some(fingerprint(replacement));
+        record.expires = connector_deadline(now, record.issued(), None);
         self.write(record, true).await?;
         Ok(true)
     }
@@ -614,6 +712,9 @@ impl Slot {
                 session,
                 connector_secret: None,
                 pds: self.actor_pds.as_ref().map(Url::to_string),
+                issued: None,
+                previous_connector_secret: None,
+                rotated: None,
             },
             false,
         )
@@ -628,6 +729,9 @@ impl Slot {
                 session,
                 connector_secret: None,
                 pds: self.actor_pds.as_ref().map(Url::to_string),
+                issued: None,
+                previous_connector_secret: None,
+                rotated: None,
             },
             true,
         )

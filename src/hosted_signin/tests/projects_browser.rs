@@ -1765,6 +1765,222 @@ async fn configured_owner_invites_unconfigured_agent_through_http_and_mcp() {
     server.abort();
 }
 
+/// Exercises the connector's inactivity window, absolute cap, legacy-record
+/// migration, restart (a freshly opened slot over the same storage), the
+/// benign concurrent-refresh race and replay detection.
+async fn connector_lifetimes(
+    policy: &BrowserSessions,
+    seed: &atrium_oauth::store::session::Session,
+    owner: &atrium_api::types::string::Did,
+) {
+    use projects_sessions::{
+        CONNECTOR_ABSOLUTE, CONNECTOR_IDLE, CONNECTOR_REUSE_GRACE, ConnectorSecret,
+        connector_deadline,
+    };
+    const DAY: u64 = 86400;
+    let clock = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    };
+    let start = |secret: String| async move {
+        let family = super::super::nonce();
+        let slot = policy.slot(&family).unwrap();
+        slot.create_connector(seed.clone(), owner, &secret)
+            .await
+            .unwrap();
+        family
+    };
+
+    // A record written before the absolute cap existed loads after a restart
+    // without re-auth; its cap counts from its original creation.
+    let secret = super::super::nonce();
+    let family = start(secret.clone()).await;
+    policy
+        .slot(&family)
+        .unwrap()
+        .age_connector_for_test(20 * DAY, true)
+        .await;
+    let restarted = policy.slot(&family).unwrap();
+    let issued = restarted.connector_issued_for_test().await.unwrap();
+    assert!(issued.abs_diff(clock() - 20 * DAY) <= 5);
+    assert_eq!(
+        restarted.connector_secret(&secret).await.unwrap(),
+        ConnectorSecret::Current(owner.clone())
+    );
+    let next = super::super::nonce();
+    assert!(restarted.rotate_connector(&secret, &next).await.unwrap());
+    let expiry = restarted.connector_expiry_for_test().await.unwrap();
+    assert!(expiry.abs_diff(clock() + CONNECTOR_IDLE) <= 5);
+    assert_eq!(restarted.connector_issued_for_test().await, Some(issued));
+
+    // Benign race: the replaced secret, presented within the grace window, is
+    // refused but leaves the session (and the winner's secret) working.
+    assert_eq!(
+        restarted.connector_secret(&secret).await.unwrap(),
+        ConnectorSecret::JustReplaced
+    );
+    assert!(
+        !restarted
+            .rotate_connector(&secret, &super::super::nonce())
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        policy
+            .slot(&family)
+            .unwrap()
+            .connector_secret(&next)
+            .await
+            .unwrap(),
+        ConnectorSecret::Current(owner.clone())
+    );
+    // After the grace window the same secret is a replay.
+    restarted
+        .age_connector_for_test(CONNECTOR_REUSE_GRACE + 1, false)
+        .await;
+    assert_eq!(
+        restarted.connector_secret(&secret).await.unwrap(),
+        ConnectorSecret::Replayed
+    );
+    assert_eq!(
+        restarted
+            .connector_secret(&super::super::nonce())
+            .await
+            .unwrap(),
+        ConnectorSecret::Unknown
+    );
+
+    // Two overlapping refreshes of one secret: exactly one rotation wins and
+    // the loser sees the benign race, not a replay.
+    let secret = super::super::nonce();
+    let family = start(secret.clone()).await;
+    let race = |replacement: String| {
+        let (secret, family) = (secret.clone(), family.clone());
+        async move {
+            let slot = policy.slot(&family).unwrap();
+            let _lock = slot.lock().await;
+            match slot.connector_secret(&secret).await.unwrap() {
+                ConnectorSecret::Current(_) => {
+                    slot.rotate_connector(&secret, &replacement).await.unwrap()
+                }
+                ConnectorSecret::JustReplaced => false,
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+    };
+    let (a, b) = tokio::join!(race(super::super::nonce()), race(super::super::nonce()));
+    assert!(a ^ b);
+    assert!(
+        policy
+            .slot(&family)
+            .unwrap()
+            .connector_expiry_for_test()
+            .await
+            .is_some()
+    );
+
+    // Inactivity: unused for the whole window, the session ends.
+    let secret = super::super::nonce();
+    let family = start(secret.clone()).await;
+    let slot = policy.slot(&family).unwrap();
+    slot.age_connector_for_test(CONNECTOR_IDLE - DAY, false)
+        .await;
+    assert!(slot.connector_subject(&secret).await.unwrap().is_some());
+    slot.age_connector_for_test(DAY, false).await;
+    assert!(slot.connector_subject(&secret).await.unwrap().is_none());
+
+    // Absolute cap: regular refreshes cannot carry a session past 90 days.
+    let mut secret = super::super::nonce();
+    let family = start(secret.clone()).await;
+    let slot = policy.slot(&family).unwrap();
+    for _ in 0..3 {
+        slot.age_connector_for_test(25 * DAY, false).await;
+        let next = super::super::nonce();
+        assert!(slot.rotate_connector(&secret, &next).await.unwrap());
+        secret = next;
+    }
+    let issued = slot.connector_issued_for_test().await.unwrap();
+    let expiry = slot.connector_expiry_for_test().await.unwrap();
+    assert_eq!(expiry, issued + CONNECTOR_ABSOLUTE);
+    assert!(expiry < clock() + CONNECTOR_IDLE);
+    slot.age_connector_for_test(expiry - clock(), false).await;
+    assert!(slot.connector_subject(&secret).await.unwrap().is_none());
+
+    // The deadline is the earliest of inactivity, cap and an upstream ceiling.
+    let now = 1_000_000_000;
+    assert_eq!(connector_deadline(now, now, None), now + CONNECTOR_IDLE);
+    assert_eq!(
+        connector_deadline(now, now - 80 * DAY, None),
+        now + 10 * DAY
+    );
+    assert_eq!(connector_deadline(now, now, Some(now + DAY)), now + DAY);
+    assert_eq!(
+        connector_deadline(now, now, Some(now + 365 * DAY)),
+        now + CONNECTOR_IDLE
+    );
+}
+
+#[tokio::test]
+async fn revoking_a_connector_ends_its_live_access_tokens_at_once() {
+    use tower::ServiceExt;
+    let fixture = Fixture::new();
+    let broker = fixture_broker(
+        fixture.directory.path(),
+        fixture.encryption.path(),
+        fixture.signing.path(),
+        fixture.pds.clone(),
+        &[DID],
+        true,
+    );
+    let app: Router = Router::new()
+        .route("/mcp", axum::routing::post(|| async { "ok" }))
+        .route_layer(middleware::from_fn_with_state(broker.clone(), bearer));
+    let grant = |family: &str| Grant {
+        expires: Instant::now() + CONNECTOR_TOKEN_TTL,
+        client: CODEX_PUBLIC_CLIENT.into(),
+        browser_goal: None,
+        connector_family: Some(family.into()),
+        login: VerifiedLogin {
+            did: DID.into(),
+            goals: None,
+            weekly: None,
+            weekly_setup: None,
+            project: None,
+            rhythms: None,
+            weekly_session: None,
+            rhythm_agent: None,
+        },
+    };
+    let (revoked, kept) = (nonce(), nonce());
+    {
+        let mut store = broker.store.lock().await;
+        store
+            .grants
+            .insert(fingerprint(&revoked), grant("family-a"));
+        store.grants.insert(fingerprint(&kept), grant("family-b"));
+    }
+    let call = |token: String| {
+        let app = app.clone();
+        async move {
+            app.oneshot(
+                axum::extract::Request::post("/mcp")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status()
+        }
+    };
+    assert_eq!(call(revoked.clone()).await, StatusCode::OK);
+    purge_connector_access(&broker, CODEX_PUBLIC_CLIENT, "family-a").await;
+    assert_eq!(call(revoked).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(call(kept).await, StatusCode::OK);
+}
+
 #[tokio::test]
 async fn workspace_policy_slots_reopen_and_remove_independently() {
     use atrium_common::store::Store;
@@ -1886,6 +2102,7 @@ async fn workspace_policy_slots_reopen_and_remove_independently() {
                 .await
                 .unwrap()
         );
+        connector_lifetimes(&policy, &seed, &owner).await;
         let slot = policy.owner_policy_slot(&space.to_string(), true);
         slot.replace(seed, &owner).await.unwrap();
     }

@@ -104,6 +104,9 @@ const BROWSER_COOKIE: &str = "__Host-planner-oauth";
 const LOGIN_TTL: Duration = Duration::from_secs(300);
 const CODE_TTL: Duration = Duration::from_secs(60);
 const TOKEN_TTL: Duration = Duration::from_secs(300);
+/// Access tokens for a renewable agent connector. The Agent App Kit suggests
+/// one hour (guides/mcp.md); revoke and replay detection purge them at once.
+const CONNECTOR_TOKEN_TTL: Duration = Duration::from_secs(3600);
 const LIMIT: usize = 64;
 const STARTS_PER_WINDOW: usize = 8;
 const START_WINDOW: Duration = Duration::from_secs(60);
@@ -1491,7 +1494,12 @@ fn issue_access(
     if store.grants.len() >= LIMIT {
         return error(StatusCode::TOO_MANY_REQUESTS, "temporarily_unavailable");
     }
-    let mut response = json!({"access_token":token,"token_type":"Bearer","scope":broker.scope,"expires_in":TOKEN_TTL.as_secs()});
+    let ttl = if refresh.is_some() {
+        CONNECTOR_TOKEN_TTL
+    } else {
+        TOKEN_TTL
+    };
+    let mut response = json!({"access_token":token,"token_type":"Bearer","scope":broker.scope,"expires_in":ttl.as_secs()});
     let family = refresh.map(|(family, encoded)| {
         response["refresh_token"] = json!(encoded);
         family
@@ -1499,7 +1507,7 @@ fn issue_access(
     store.grants.insert(
         fingerprint(&token),
         Grant {
-            expires: Instant::now() + TOKEN_TTL,
+            expires: Instant::now() + ttl,
             client,
             browser_goal: None,
             login,
@@ -1539,8 +1547,8 @@ async fn renew_connector(broker: &Broker, client: String, token: Option<String>)
         let _lock = slot.lock().await;
         // A connection saved under different scopes (an older release) can't
         // be decrypted any more; the client must sign in again, not retry.
-        let did = slot
-            .connector_subject(&refresh.secret)
+        let secret = slot
+            .connector_secret(&refresh.secret)
             .await
             .map_err(|error| {
                 if error.kind() == std::io::ErrorKind::InvalidData {
@@ -1551,8 +1559,21 @@ async fn renew_connector(broker: &Broker, client: String, token: Option<String>)
                 } else {
                     unavailable()
                 }
-            })?
-            .ok_or_else(invalid)?;
+            })?;
+        let did = match secret {
+            projects_sessions::ConnectorSecret::Current(did) => did,
+            projects_sessions::ConnectorSecret::JustReplaced => {
+                // A concurrent refresh won; its response holds the new secret.
+                return Err(invalid());
+            }
+            projects_sessions::ConnectorSecret::Replayed => {
+                eprintln!("projects: replaced connector refresh replayed; ending the session");
+                slot.remove().await.map_err(|_| unavailable())?;
+                purge_connector_access(broker, &client, &refresh.family).await;
+                return Err(invalid());
+            }
+            projects_sessions::ConnectorSecret::Unknown => return Err(invalid()),
+        };
         if !broker.permits_account(did.as_str()) {
             return Err(invalid());
         }
@@ -1604,6 +1625,13 @@ async fn renew_connector(broker: &Broker, client: String, token: Option<String>)
     renewed.unwrap_or_else(|response| response)
 }
 
+/// Ends every live access token of one connector session.
+async fn purge_connector_access(broker: &Broker, client: &str, family: &str) {
+    broker.store.lock().await.grants.retain(|_, grant| {
+        grant.client != client || grant.connector_family.as_deref() != Some(family)
+    });
+}
+
 async fn revoke(State(broker): State<Arc<Broker>>, headers: HeaderMap, body: Bytes) -> Response {
     let Some(request) = form::<Revoke>(&headers, &body) else {
         return error(StatusCode::BAD_REQUEST, "invalid_request");
@@ -1618,9 +1646,7 @@ async fn revoke(State(broker): State<Arc<Broker>>, headers: HeaderMap, body: Byt
             Err(()) => return error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable"),
         };
         match result {
-            Ok(true) => broker.store.lock().await.grants.retain(|_, grant| {
-                grant.client != client || grant.connector_family.as_ref() != Some(&refresh.family)
-            }),
+            Ok(true) => purge_connector_access(&broker, &client, &refresh.family).await,
             Ok(false) => (),
             Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable"),
         }
