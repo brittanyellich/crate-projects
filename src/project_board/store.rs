@@ -959,10 +959,12 @@ impl Store {
             .truncate(false)
             .mode(0o600)
             .open(self.0.join("board.lock"))
-            .map_err(|_| Error::Storage)?;
-        flock(&lock, FlockOperation::LockExclusive).map_err(|_| Error::Storage)?;
-        let file = File::open(self.0.join("board.json")).map_err(|_| Error::Storage)?;
-        let mut state: State = serde_json::from_reader(file).map_err(|_| Error::Storage)?;
+            .map_err(crate::stage_error!(LocalStore))?;
+        flock(&lock, FlockOperation::LockExclusive).map_err(crate::stage_error!(LocalStore))?;
+        let file =
+            File::open(self.0.join("board.json")).map_err(crate::stage_error!(LocalStore))?;
+        let mut state: State =
+            serde_json::from_reader(file).map_err(crate::stage_error!(LocalStore))?;
         let changed = change.is_some();
         let snapshot = state.access(
             token,
@@ -971,7 +973,7 @@ impl Store {
             chrono::DateTime::<chrono::Utc>::from(SystemTime::now()).to_rfc3339(),
         )?;
         if changed {
-            self.save(&state).map_err(|_| Error::Storage)?;
+            self.save(&state).map_err(crate::stage_error!(LocalStore))?;
         }
         Ok(snapshot)
     }
@@ -1080,7 +1082,8 @@ impl State {
                 if !valid_key(id) {
                     return Err(Error::Invalid);
                 }
-                let encoded = serde_json::to_vec(change).map_err(|_| Error::Storage)?;
+                let encoded =
+                    serde_json::to_vec(change).map_err(crate::stage_error!(LocalStore))?;
                 let digest = URL_SAFE_NO_PAD.encode(Sha256::digest(encoded));
                 Ok((format!("{}:{id}", member.did), digest))
             })
@@ -1679,7 +1682,7 @@ impl State {
                 })
                 .collect(),
         })
-        .map_err(|_| Error::Storage)
+        .map_err(crate::stage_error!(LocalStore))
     }
 }
 

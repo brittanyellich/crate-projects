@@ -484,3 +484,77 @@ test('the container starts without PROJECTS_ROSTER and passes it only when set',
     if (roster !== undefined) assert.equal(started[0].PROJECTS_ROSTER, roster);
   }
 });
+
+// x-crate-diag: logged only when allowlisted, always stripped.
+const diagBody = '{"error":"The board store is unavailable."}';
+const headers = () => ({
+  'content-type': 'application/json',
+  'cache-control': 'no-store',
+  'x-other': 'kept',
+});
+
+async function proxy(diag) {
+  const env = { PROJECTS: { getByName: () => ({
+    fetch: async () => new Response(diagBody, {
+      status: 500,
+      headers: diag === undefined ? headers() : { ...headers(), 'x-crate-diag': diag },
+    }),
+  }) } };
+  const logs = [];
+  const original = console.log;
+  console.log = (...args) => logs.push(args.join(' '));
+  try {
+    const response = await worker.fetch(new Request('https://project.crate.social/boards'), env);
+    return { response, logs };
+  } finally {
+    console.log = original;
+  }
+}
+
+async function assertUnchanged(response) {
+  assert.equal(response.status, 500);
+  assert.equal(await response.text(), diagBody);
+  assert.equal(response.headers.get('x-crate-diag'), null);
+  assert.deepEqual([...response.headers].sort(), Object.entries(headers()).sort());
+}
+
+test('a valid diagnostic is logged as structured fields and stripped', async () => {
+  const value = 'stage=authorize_space_sync;status=502;error=UpstreamFailure;class=xrpc_other;ref=0a1b2c3d';
+  const { response, logs } = await proxy(value);
+  await assertUnchanged(response);
+  assert.equal(logs.length, 1);
+  assert.deepEqual(JSON.parse(logs[0]), {
+    diag: { stage: 'authorize_space_sync', status: 502, error: 'UpstreamFailure', class: 'xrpc_other', ref: '0a1b2c3d' },
+    path: '/boards',
+    status: 500,
+  });
+});
+
+test('invalid or injected diagnostics are stripped and never logged verbatim', async () => {
+  const did = 'did:plc:abcdefghijklmnopqrstuvwx';
+  const token = 'eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJ4In0.c2ln';
+  for (const value of [
+    `stage=get_space;status=500;error=other;class=xrpc_other;ref=0a1b2c3d;did=${did}`,
+    `stage=${did};status=500;error=other;class=xrpc_other;ref=0a1b2c3d`,
+    `stage=get_space;status=500;error=${token};class=xrpc_other;ref=0a1b2c3d`,
+    'stage=get_space;status=500;error=Custom;class=xrpc_other;ref=0a1b2c3d',
+    'stage=get_space;status=5000;error=other;class=xrpc_other;ref=0a1b2c3d',
+    'stage=get_space;status=500;error=other;class=xrpc_other;ref=0A1B2C3D',
+    'garbage',
+  ]) {
+    const { response, logs } = await proxy(value);
+    await assertUnchanged(response);
+    assert.equal(logs.length, 1);
+    assert.deepEqual(JSON.parse(logs[0]), { diag: 'invalid', path: '/boards', status: 500 });
+    assert(!logs[0].includes(did) && !logs[0].includes(token) && !logs[0].includes('Custom'));
+  }
+  // A newline can't be sent in a header; a value that tries is refused by
+  // the runtime before it reaches the Worker.
+  assert.throws(() => new Headers({ 'x-crate-diag': 'stage=get_space\nx: y' }));
+});
+
+test('responses without a diagnostic are untouched and not logged', async () => {
+  const { response, logs } = await proxy(undefined);
+  await assertUnchanged(response);
+  assert.deepEqual(logs, []);
+});

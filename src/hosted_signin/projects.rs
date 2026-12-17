@@ -452,7 +452,7 @@ impl<T: atrium_xrpc::HttpClient + Clone + Send + Sync + 'static> Upstream for Pr
                 }
                 slot.browser_identity()
                     .await
-                    .map_err(crate::storage_error!("read browser session"))?
+                    .map_err(crate::stage_error!(BrowserSessionDecode))?
                     .ok_or(BoardError::Unauthorized)?
             };
             let actor = did.as_str().to_owned();
@@ -493,7 +493,7 @@ impl<T: atrium_xrpc::HttpClient + Clone + Send + Sync + 'static> Upstream for Pr
                     let session = upstream
                         .restore_projects(slot.clone(), did)
                         .await
-                        .map_err(crate::storage_error!())?;
+                        .map_err(crate::stage_error!(PdsRefresh))?;
                     let result = xrpc(&session, nsid, method, value).await;
                     if matches!(
                         result,
@@ -2349,6 +2349,24 @@ pub(super) fn browser_router(broker: Arc<Broker>) -> Router {
         .route("/members/import-roster", post(import_roster))
         .layer(DefaultBodyLimit::max(64 * 1024))
         .with_state(broker)
+}
+
+/// Adds the sanitized `x-crate-diag` header to failed responses. The Worker
+/// logs it and strips it before the response reaches the client.
+pub(super) async fn diag_header(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let (mut response, diag) = crate_projects::diag::scope(next.run(request)).await;
+    if let Some(diag) = diag
+        && (response.status().is_client_error() || response.status().is_server_error())
+        && let Ok(value) = axum::http::HeaderValue::from_str(&diag.header_value())
+    {
+        response
+            .headers_mut()
+            .insert(crate_projects::diag::HEADER, value);
+    }
+    response
 }
 
 fn invited_workspace<T: atrium_xrpc::HttpClient + Clone + Send + Sync + 'static>(

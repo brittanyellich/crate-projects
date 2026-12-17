@@ -1,5 +1,6 @@
 //! Optional local browser sessions. Each OAuth session and DPoP key is bound to
 //! an opaque cookie fingerprint and to this exact Projects deployment.
+use crate_projects::diag::{Class, Stage};
 use std::{
     fs,
     io::{self, ErrorKind},
@@ -398,6 +399,25 @@ impl Slot {
         self.worker_version.lock().unwrap().clone()
     }
 
+    fn is_browser_session(&self) -> bool {
+        self.worker_endpoint
+            .as_deref()
+            .is_some_and(|endpoint| endpoint.contains("/browser-session/"))
+    }
+
+    fn diag_read(&self, status: Option<u16>, class: Class) {
+        crate_projects::diag::record(Stage::PolicyRead, status, None, class, "policy store read");
+    }
+
+    fn diag_decode(&self) {
+        let stage = if self.is_browser_session() {
+            Stage::BrowserSessionDecode
+        } else {
+            Stage::PolicyDecode
+        };
+        crate_projects::diag::record(stage, None, None, Class::Decode, "sealed record");
+    }
+
     fn worker_endpoint(&self) -> &str {
         self.worker_endpoint.as_deref().unwrap_or(POLICY_ENDPOINT)
     }
@@ -407,8 +427,12 @@ impl Slot {
             .get(self.worker_endpoint())
             .send()
             .await
-            .map_err(io::Error::other)?;
+            .map_err(|error| {
+                self.diag_read(None, Class::Network);
+                io::Error::other(error)
+            })?;
         if !matches!(response.status().as_u16(), 200 | 404) {
+            self.diag_read(Some(response.status().as_u16()), Class::XrpcOther);
             return Err(io::Error::other("Projects policy store read failed"));
         }
         let tag = response
@@ -456,7 +480,10 @@ impl Slot {
         };
         // A grant sealed or scoped for another configuration (for example a
         // release that requests new scopes) is unusable rather than unavailable.
-        let unusable = |error: io::Error| io::Error::new(ErrorKind::InvalidData, error);
+        let unusable = |error: io::Error| {
+            self.diag_decode();
+            io::Error::new(ErrorKind::InvalidData, error)
+        };
         let plaintext =
             unseal(&self.storage.key, &self.aad(), &mut ciphertext).map_err(unusable)?;
         let record: Record =
