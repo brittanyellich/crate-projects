@@ -1747,7 +1747,7 @@ pub(super) async fn complete_policy(
     allow: bool,
 ) -> Response {
     if !allow {
-        return policy_skipped(broker);
+        return policy_skipped(broker, None);
     }
     let Some(project) = login.project.filter(|grant| {
         grant.is_owner() && (grant.actor == broker.operator || grant.selected_policy_slot.is_some())
@@ -2010,14 +2010,28 @@ fn browser_cookie(token: &str, age: u64) -> String {
 
 /// Back to the boards without touching the session cookie, noting that the
 /// optional agent access was not granted.
-pub(super) fn policy_skipped(broker: &Broker) -> Response {
+pub(super) fn policy_skipped(broker: &Broker, workspace: Option<&str>) -> Response {
+    let mut location = format!("{}/?", broker.issuer);
+    if let Some(key) = workspace.filter(|key| owned_workspace_key(key)) {
+        location.push_str(&format!("space={key}&"));
+    }
+    location.push_str("agent_access=skipped");
     let mut response = StatusCode::SEE_OTHER.into_response();
     response.headers_mut().insert(
         header::LOCATION,
-        header::HeaderValue::from_str(&format!("{}/?agent_access=skipped", broker.issuer))
-            .expect("issuer is a valid header value"),
+        header::HeaderValue::from_str(&location).expect("issuer is a valid header value"),
     );
     response
+}
+
+/// A generated owned-workspace key (`workspace-` and 32 lowercase hex).
+fn owned_workspace_key(key: &str) -> bool {
+    key.strip_prefix("workspace-").is_some_and(|hex| {
+        hex.len() == 32
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
 }
 
 pub(super) fn cancel(broker: &Broker) -> Response {

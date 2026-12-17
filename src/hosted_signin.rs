@@ -259,6 +259,9 @@ struct Client {
 
 struct Pending {
     draft: Option<projects::SpaceDraft>,
+    /// The owned workspace a policy transaction is for, from the server-side
+    /// Space it started with; never from the request.
+    workspace: Option<String>,
     expires: Instant,
     request: Authorize,
     upstream_did: String,
@@ -716,6 +719,10 @@ async fn start_flow(
     member_space: Option<Arc<projects_space::ProjectsSpace>>,
     direct: bool,
 ) -> Response {
+    let policy_workspace = member_space
+        .as_ref()
+        .filter(|_| request.browser_goal.as_deref() == Some(projects::POLICY_TARGET))
+        .map(|space| space.space.space_key.to_string());
     let Ok(_permit) = broker.starts.try_acquire() else {
         return sign_in_busy();
     };
@@ -819,6 +826,7 @@ async fn start_flow(
         binding.clone(),
         Pending {
             draft,
+            workspace: policy_workspace,
             expires: Instant::now() + LOGIN_TTL,
             request,
             upstream_did: flow.did,
@@ -912,7 +920,7 @@ async fn callback(
     let projects_policy_step = broker.scope == projects::SCOPE
         && pending.request.browser_goal.as_deref() == Some(projects::POLICY_TARGET);
     if projects_policy_step && (cancelled || refused.is_some()) {
-        return projects::policy_skipped(&broker);
+        return projects::policy_skipped(&broker, pending.workspace.as_deref());
     }
     if let Some(refused) = refused {
         // Connector and MCP-client callbacks keep the generic response.
@@ -951,7 +959,7 @@ async fn callback(
             );
         }
         if projects_policy_step {
-            return projects::policy_skipped(&broker);
+            return projects::policy_skipped(&broker, pending.workspace.as_deref());
         }
         if broker.scope == projects::SCOPE {
             return projects::sign_in_failed(&pending.upstream_did);

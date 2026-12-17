@@ -999,6 +999,7 @@ fn start_budget_recovers_after_window_and_expired_pending_entries() {
             index.to_string(),
             Pending {
                 draft: None,
+                workspace: None,
                 expires: now,
                 request: Authorize {
                     response_type: "code".into(),

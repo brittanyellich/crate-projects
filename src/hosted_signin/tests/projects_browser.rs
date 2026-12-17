@@ -2594,3 +2594,46 @@ async fn optional_policy_step_failure_keeps_the_board_and_session() {
     drop(child);
     issuer_server.abort();
 }
+
+#[test]
+fn skipped_policy_redirect_keeps_only_a_valid_workspace_key_on_this_origin() {
+    let fixture = Fixture::new();
+    let broker = fixture_broker(
+        fixture.directory.path(),
+        fixture.encryption.path(),
+        fixture.signing.path(),
+        fixture.pds.clone(),
+        &[DID],
+        true,
+    );
+    let location = |workspace: Option<&str>| {
+        let response = projects::policy_skipped(&broker, workspace);
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        response.headers()[header::LOCATION]
+            .to_str()
+            .unwrap()
+            .to_owned()
+    };
+    let key = "workspace-0123456789abcdef0123456789abcdef";
+    assert_eq!(
+        location(Some(key)),
+        format!("{HOST}/?space={key}&agent_access=skipped")
+    );
+    assert_eq!(location(None), format!("{HOST}/?agent_access=skipped"));
+    for hostile in [
+        "//evil.example",
+        "https://evil.example",
+        "workspace-0123456789ABCDEF0123456789abcdef",
+        "workspace-0123456789abcdef0123456789abcde",
+        "workspace-0123456789abcdef0123456789abcdef&x=1",
+        "projects",
+        "",
+    ] {
+        let target = location(Some(hostile));
+        assert_eq!(target, format!("{HOST}/?agent_access=skipped"), "{hostile}");
+        assert_eq!(
+            Url::parse(&target).unwrap().origin(),
+            Url::parse(HOST).unwrap().origin()
+        );
+    }
+}
