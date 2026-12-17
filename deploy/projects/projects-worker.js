@@ -89,6 +89,7 @@ export class ProjectsPolicyStore extends WorkerEntrypoint {
 
 export class ProjectsContainer extends DurableObject {
   starting;
+  interceptionReady;
 
   constructor(ctx, env) {
     super(ctx, env);
@@ -122,6 +123,21 @@ export class ProjectsContainer extends DurableObject {
       await exited;
       if (container.running) throw new Error("Previous Projects image is still stopping");
     }
+    // Intercepts last until the container stops and can be registered on a
+    // running one, so a restarted Durable Object that finds its container still
+    // running installs it once per instance; a new container needs it again.
+    // https://developers.cloudflare.com/containers/api/durable-object-container/#interceptoutboundhttp
+    if (this.env.PROJECTS_POLICY_KEY_B64 || this.env.PROJECTS_MCP_KEY_B64 || this.env.PROJECTS_BROWSER_KEY_B64) {
+      if (!container.running) this.interceptionReady = undefined;
+      this.interceptionReady ??= container.interceptOutboundHttp(
+        new URL(policyStoreOrigin).hostname,
+        this.ctx.exports.ProjectsPolicyStore,
+      ).catch(error => {
+        this.interceptionReady = undefined;
+        throw error;
+      });
+      await this.interceptionReady;
+    }
     if (!container.running) {
       const keys = [
         "PROJECTS_SIGNING_JWK", "PROJECTS_AUTHORITY_DID",
@@ -143,12 +159,6 @@ export class ProjectsContainer extends DurableObject {
         if (this.env.PROJECTS_REHEARSAL_INGRESS) {
           env.PROJECTS_REHEARSAL_INGRESS = this.env.PROJECTS_REHEARSAL_INGRESS;
         }
-      }
-      if (this.env.PROJECTS_POLICY_KEY_B64 || this.env.PROJECTS_MCP_KEY_B64 || this.env.PROJECTS_BROWSER_KEY_B64) {
-        await container.interceptOutboundHttp(
-          new URL(policyStoreOrigin).hostname,
-          this.ctx.exports.ProjectsPolicyStore,
-        );
       }
       if (this.env.PROJECTS_MCP_KEY_B64) {
         env.PROJECTS_MCP_KEY_B64 = this.env.PROJECTS_MCP_KEY_B64;
