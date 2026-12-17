@@ -33,6 +33,7 @@ struct Consent {
     refreshes: usize,
     reject_refresh: bool,
     space_unauthorized: bool,
+    projects_created_records: usize,
     browser_tokens: HashMap<String, (String, String, String)>,
     expire_browser_access: bool,
     expired_tokens: std::collections::HashSet<String>,
@@ -338,10 +339,13 @@ impl HttpClient for SyntheticPds {
                                         .find(|(key, _)| key == "space")
                                         .map(|(_, value)| value.into_owned())
                                         .unwrap_or(space);
-                                    assert!(scope.contains(&format!(
-                                        "skey={}&",
-                                        space.rsplit('/').next().unwrap()
-                                    )));
+                                    assert!(
+                                        scope.contains("skey=*&")
+                                            || scope.contains(&format!(
+                                                "skey={}&",
+                                                space.rsplit('/').next().unwrap()
+                                            ))
+                                    );
                                     json!({"space":space,"policy":{"$type":"com.atproto.memberspace.policy","publicRead":false,"publicWrite":false,"publishPolicy":false,"publishMembers":false}})
                                 }
                                 "getDelegationToken"
@@ -353,6 +357,22 @@ impl HttpClient for SyntheticPds {
                                         .body(br#"{"error":"Forbidden"}"#.to_vec())?);
                                 }
                                 "getDelegationToken" => json!({"token":subject}),
+                                "createRecord"
+                                    if subject == DID && scope.contains("manage=create") =>
+                                {
+                                    consent.projects_created_records += 1;
+                                    let body: Value = serde_json::from_slice(request.body())?;
+                                    json!({
+                                        "uri": format!(
+                                            "{}/{}/{}/{}",
+                                            body["space"].as_str().unwrap_or_default(),
+                                            body["repo"].as_str().unwrap_or_default(),
+                                            body["collection"].as_str().unwrap_or_default(),
+                                            body["rkey"].as_str().unwrap_or_default()
+                                        ),
+                                        "cid": "bafyreie5737gdxlw5i64vzichcalba3z2v5n6icifvx5xytvske7mr3hpm"
+                                    })
+                                }
                                 "putMembers"
                                     if subject == DID && scope.contains("manage=update") =>
                                 {
