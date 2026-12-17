@@ -28,6 +28,8 @@ struct Consent {
     state: String,
     handle_aliases: Vec<String>,
     returning_projects: bool,
+    /// Issue refresh tokens to the plain agent client too.
+    refresh_agent: bool,
     projects_member_writes: Vec<String>,
     projects_agent_revoked: bool,
     refreshes: usize,
@@ -277,6 +279,7 @@ impl HttpClient for SyntheticPds {
                     };
                     if consent.returning_projects
                         && (client.ends_with(projects::BROWSER_METADATA)
+                            || (consent.refresh_agent && client.ends_with(AT_CLIENT))
                             || client.ends_with(projects::SPACES_METADATA)
                             || client.ends_with(projects::POLICY_METADATA)
                             || client.contains("/oauth/atproto/projects-owned-policy/"))
@@ -1013,6 +1016,7 @@ fn start_budget_recovers_after_window_and_expired_pending_entries() {
                     account: None,
                     project_invitation: None,
                     browser_goal: None,
+                    connector: false,
                 },
                 upstream_did: DID.into(),
                 upstream_state: "synthetic".into(),

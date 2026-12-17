@@ -69,10 +69,73 @@ async fn policy_store() -> (String, Slots) {
     (format!("http://{address}"), slots)
 }
 
+#[derive(Clone)]
 struct ConnectorUpstream {
     metadata: Value,
     space: Arc<ProjectsSpace>,
+    /// The upstream session an agent sign-in hands over, if refreshable.
+    seed: Arc<Mutex<Option<atrium_oauth::store::session::Session>>>,
+    fail_restore: Arc<std::sync::atomic::AtomicBool>,
 }
+
+impl ConnectorUpstream {
+    /// A finished agent sign-in for the owner account, as the real upstream
+    /// returns it.
+    fn flow(&self, connector: bool) -> LoginResult<UpstreamFlow> {
+        let space = self.space.clone();
+        let seed = connector
+            .then(|| self.seed.lock().unwrap().clone())
+            .flatten();
+        Box::pin(async move {
+            Ok(UpstreamFlow {
+                did: DID.into(),
+                authorize: format!("{PDS}/authorize"),
+                state: UPSTREAM_STATE.into(),
+                issuer: PDS.into(),
+                finish: Box::new(move |_| {
+                    Box::pin(async move {
+                        let mut grant = space.grant_for_test(
+                            DID.into(),
+                            Arc::new(|_, _, _| Box::pin(async { Err(BoardError::Unauthorized) })),
+                        );
+                        grant.connector_seed = seed;
+                        Ok(VerifiedLogin {
+                            did: DID.into(),
+                            project: Some(grant),
+                            goals: None,
+                            weekly: None,
+                            weekly_setup: None,
+                            rhythms: None,
+                            weekly_session: None,
+                            rhythm_agent: None,
+                        })
+                    })
+                }),
+            })
+        })
+    }
+
+    fn restore(&self, slot: projects_sessions::Slot) -> projects::RestoreBrowser {
+        let space = self.space.clone();
+        let fail = self.fail_restore.load(std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move {
+            if fail {
+                return Err(BoardError::Unauthorized);
+            }
+            let did = slot
+                .subject()
+                .await
+                .map_err(|_| BoardError::Storage)?
+                .ok_or(BoardError::Unauthorized)?;
+            Ok(space.grant_for_test(
+                did.as_str().into(),
+                Arc::new(|_, _, _| panic!("no Space call in connector lifetime tests")),
+            ))
+        })
+    }
+}
+
+const UPSTREAM_STATE: &str = "synthetic-upstream-state";
 
 impl Upstream for ConnectorUpstream {
     fn start(&self) -> LoginResult<UpstreamFlow> {
@@ -100,24 +163,29 @@ impl Upstream for ConnectorUpstream {
         _: String,
         slot: projects_sessions::Slot,
     ) -> projects::RestoreBrowser {
-        let space = self.space.clone();
-        Box::pin(async move {
-            let did = slot
-                .subject()
-                .await
-                .map_err(|_| BoardError::Storage)?
-                .ok_or(BoardError::Unauthorized)?;
-            Ok(space.grant_for_test(
-                did.as_str().into(),
-                Arc::new(|_, _, _| panic!("no Space call in connector lifetime tests")),
-            ))
-        })
+        self.restore(slot)
+    }
+    fn restore_projects_agent(&self, slot: projects_sessions::Slot) -> projects::RestoreBrowser {
+        self.restore(slot)
+    }
+    fn projects_agent_metadata(&self) -> Option<Value> {
+        Some(self.metadata.clone())
+    }
+    fn start_for(&self, _: String, _: bool) -> LoginResult<UpstreamFlow> {
+        self.flow(false)
+    }
+    fn start_projects_agent(&self, _: String) -> LoginResult<UpstreamFlow> {
+        self.flow(true)
+    }
+    fn start_projects_invited_agent(&self, _: String, _: String) -> LoginResult<UpstreamFlow> {
+        self.flow(true)
     }
 }
 
 struct Harness {
     app: Router,
     broker: Arc<Broker>,
+    upstream: ConnectorUpstream,
     slots: Slots,
     seed: atrium_oauth::store::session::Session,
     invitation: String,
@@ -180,22 +248,18 @@ impl Harness {
             ]),
         )
         .unwrap();
-        let broker = Arc::new(Broker {
-            resource: Url::parse(RESOURCE).unwrap(),
-            issuer: HOST.into(),
-            operator: "Projects".into(),
-            scope: projects::SCOPE,
-            goal_editing: false,
-            goal_space_key: None,
-            clients: HashMap::new(),
-            upstream: Box::new(ConnectorUpstream { metadata, space }),
-            store: Default::default(),
-            starts: tokio::sync::Semaphore::new(4),
-        });
+        let upstream = ConnectorUpstream {
+            metadata,
+            space,
+            seed: Arc::new(Mutex::new(Some(seed.clone()))),
+            fail_restore: Default::default(),
+        };
+        let broker = connector_broker(&upstream);
         assert!(projects_connector::key_path(&broker).is_some());
         Self {
             app: router(Catalog::default(), broker.clone()),
             broker,
+            upstream,
             slots,
             seed,
             invitation: format!(
@@ -205,13 +269,149 @@ impl Harness {
         }
     }
 
+    /// A restarted container: no access tokens or flows in memory, the same
+    /// key and connector storage.
+    fn restart(&mut self) {
+        self.broker = connector_broker(&self.upstream);
+        self.app = router(Catalog::default(), self.broker.clone());
+    }
+
+    async fn send(
+        &self,
+        request: axum::http::request::Builder,
+        body: String,
+    ) -> (StatusCode, HeaderMap, String) {
+        let response = self
+            .app
+            .clone()
+            .oneshot(request.body(axum::body::Body::from(body)).unwrap())
+            .await
+            .unwrap();
+        let (parts, body) = response.into_parts();
+        let body = axum::body::to_bytes(body, 1 << 20).await.unwrap();
+        (
+            parts.status,
+            parts.headers,
+            String::from_utf8_lossy(&body).into(),
+        )
+    }
+
+    /// An agent consent through `/oauth/authorize`, the upstream callback and
+    /// `/oauth/consent`, then the code exchange at `/oauth/token`.
+    async fn consent(
+        &self,
+        client: &str,
+        invitation: Option<&str>,
+    ) -> (StatusCode, HeaderMap, Value) {
+        let verifier = nonce();
+        let redirect = redirect_for(client);
+        let mut query = url::form_urlencoded::Serializer::new(String::new());
+        query.extend_pairs([
+            ("response_type", "code"),
+            ("client_id", client),
+            ("redirect_uri", redirect),
+            ("resource", RESOURCE),
+            ("scope", projects::SCOPE),
+            ("state", "connector-state"),
+            ("code_challenge_method", "S256"),
+            ("account", DID),
+        ]);
+        query.append_pair(
+            "code_challenge",
+            &URL_SAFE_NO_PAD.encode(fingerprint(&verifier)),
+        );
+        if let Some(invitation) = invitation {
+            query.append_pair("project_invitation", invitation);
+        }
+        let (status, headers, _) = self
+            .send(
+                axum::extract::Request::get(format!("/oauth/authorize?{}", query.finish())),
+                String::new(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let cookie = headers[header::SET_COOKIE].to_str().unwrap();
+        let binding = cookie.split(';').next().unwrap().to_owned();
+        let callback = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs([
+                ("code", "synthetic-pds-code"),
+                ("state", UPSTREAM_STATE),
+                ("iss", PDS),
+            ])
+            .finish();
+        let (status, _, html) = self
+            .send(
+                axum::extract::Request::get(format!("{CALLBACK}?{callback}"))
+                    .header(header::COOKIE, &binding),
+                String::new(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{html}");
+        let csrf = html
+            .split_once("name=\"csrf\" value=\"")
+            .unwrap()
+            .1
+            .split_once('"')
+            .unwrap()
+            .0;
+        let form = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs([("csrf", csrf), ("decision", "allow")])
+            .finish();
+        let (status, headers, _) = self
+            .send(
+                axum::extract::Request::post("/oauth/consent")
+                    .header(header::COOKIE, &binding)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded"),
+                form,
+            )
+            .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let target = Url::parse(headers[header::LOCATION].to_str().unwrap()).unwrap();
+        let code = target
+            .query_pairs()
+            .find(|(key, _)| key == "code")
+            .unwrap()
+            .1
+            .into_owned();
+        let exchange = |redirect: &str| {
+            [
+                ("grant_type", "authorization_code".to_owned()),
+                ("client_id", client.to_owned()),
+                ("redirect_uri", redirect.to_owned()),
+                ("resource", RESOURCE.to_owned()),
+                ("code", code.clone()),
+                ("code_verifier", verifier.clone()),
+            ]
+        };
+        // A mismatched redirect is refused without consuming the code.
+        let wrong = exchange("http://127.0.0.1:49153/other");
+        let wrong: Vec<_> = wrong.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        assert_eq!(
+            self.post("/oauth/token", &wrong).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        let right = exchange(redirect);
+        let right: Vec<_> = right.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        self.post("/oauth/token", &right).await
+    }
+
+    fn connector_rows(&self) -> usize {
+        self.slots.lock().unwrap().len()
+    }
+
+    /// The live connector slot of a refresh token.
+    fn slot_of(&self, client: &str, token: &str) -> projects_sessions::Slot {
+        let refresh = Refresh::decode(&self.broker, client, token).unwrap();
+        refresh.slot(&self.broker, client).unwrap()
+    }
+
     /// A saved connector session, as the authorization-code exchange leaves
     /// it, with its refresh token.
     async fn connect(&self) -> (Refresh, String) {
         let refresh = Refresh {
             family: nonce(),
             secret: nonce(),
-            invitation: self.invitation.clone(),
+            invitation: Some(self.invitation.clone()),
         };
         let slot = self.slot(&refresh);
         let _lock = slot.lock().await;
@@ -249,11 +449,15 @@ impl Harness {
     }
 
     async fn refresh(&self, token: &str) -> (StatusCode, HeaderMap, Value) {
+        self.refresh_as(CODEX_PUBLIC_CLIENT, token).await
+    }
+
+    async fn refresh_as(&self, client: &str, token: &str) -> (StatusCode, HeaderMap, Value) {
         self.post(
             "/oauth/token",
             &[
                 ("grant_type", "refresh_token"),
-                ("client_id", CODEX_PUBLIC_CLIENT),
+                ("client_id", client),
                 ("refresh_token", token),
             ],
         )
@@ -284,6 +488,29 @@ impl Harness {
             .await
             .unwrap();
         response.status() != StatusCode::UNAUTHORIZED
+    }
+}
+
+fn connector_broker(upstream: &ConnectorUpstream) -> Arc<Broker> {
+    Arc::new(Broker {
+        resource: Url::parse(RESOURCE).unwrap(),
+        issuer: HOST.into(),
+        operator: "Projects".into(),
+        scope: projects::SCOPE,
+        goal_editing: false,
+        goal_space_key: None,
+        clients: HashMap::new(),
+        upstream: Box::new(upstream.clone()),
+        store: Default::default(),
+        starts: tokio::sync::Semaphore::new(4),
+    })
+}
+
+fn redirect_for(client: &str) -> &'static str {
+    if client == OPENCODE_PUBLIC_CLIENT {
+        "http://127.0.0.1:51234/callback"
+    } else {
+        "http://127.0.0.1:49152/callback"
     }
 }
 
@@ -457,4 +684,233 @@ async fn access_is_clamped_to_the_cap_and_refused_past_it() {
     let (status, _, body) = harness.refresh(&token).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body, json!({"error": "invalid_grant"}));
+}
+
+/// Consent, exchange, restart, rotation, the benign race, replay and revoke
+/// for one connector consent (ambient when `invitation` is `None`).
+async fn durable_consent(invitation: Option<&str>) {
+    let mut harness = Harness::new().await;
+    let rows = harness.connector_rows();
+    let (status, _, body) = harness.consent(CODEX_PUBLIC_CLIENT, invitation).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["expires_in"], 3600);
+    let (access, token) = tokens(&body);
+    assert!(harness.authorized(&access).await);
+    assert_eq!(harness.connector_rows(), rows + 1);
+    let refresh = Refresh::decode(&harness.broker, CODEX_PUBLIC_CLIENT, &token).unwrap();
+    assert_eq!(refresh.invitation.as_deref(), invitation);
+    let expiry = harness
+        .slot_of(CODEX_PUBLIC_CLIENT, &token)
+        .connector_expiry_for_test()
+        .await
+        .unwrap();
+    assert!(expiry.abs_diff(unix_now() + CONNECTOR_IDLE) <= 5);
+
+    // Another client can't use it.
+    let (status, _, body) = harness.refresh_as(OPENCODE_PUBLIC_CLIENT, &token).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body, json!({"error": "invalid_grant"}));
+
+    harness.restart();
+    assert!(!harness.authorized(&access).await);
+    let (status, _, body) = harness.refresh(&token).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (access, rotated) = tokens(&body);
+    assert_ne!(rotated, token);
+    assert!(harness.authorized(&access).await);
+
+    // The replaced token within the grace window: retry later, session kept.
+    let (status, headers, _) = harness.refresh(&token).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(headers[header::RETRY_AFTER], "1");
+    let (status, _, body) = harness.refresh(&rotated).await;
+    assert_eq!(status, StatusCode::OK);
+    let (access, latest) = tokens(&body);
+
+    // A replay after the grace window ends the whole family.
+    harness
+        .slot_of(CODEX_PUBLIC_CLIENT, &latest)
+        .age_connector_for_test(CONNECTOR_REUSE_GRACE + 1, false)
+        .await;
+    let (status, _, body) = harness.refresh(&rotated).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body, json!({"error": "invalid_grant"}));
+    assert!(!harness.authorized(&access).await);
+    assert_eq!(harness.refresh(&latest).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(harness.connector_rows(), rows);
+
+    // Revoke ends a second consent's access and refresh.
+    let (status, _, body) = harness.consent(CODEX_PUBLIC_CLIENT, invitation).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (access, token) = tokens(&body);
+    assert_eq!(harness.revoke(&token).await, StatusCode::OK);
+    assert!(!harness.authorized(&access).await);
+    assert_eq!(harness.refresh(&token).await.0, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn ambient_agent_consent_is_durable_across_restart() {
+    durable_consent(None).await;
+}
+
+#[tokio::test]
+async fn invited_agent_consent_is_durable_across_restart() {
+    let invitation = Harness::new().await.invitation;
+    durable_consent(Some(&invitation)).await;
+}
+
+/// The response refuses without an access token, leaves no connector
+/// session and carries only the allowlisted diagnostic.
+fn assert_refused(status: StatusCode, headers: &HeaderMap, body: &Value) {
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body, &json!({"error": "temporarily_unavailable"}));
+    let diag = headers[crate_projects::diag::HEADER].to_str().unwrap();
+    assert!(diag.starts_with("stage=connector_issue;"), "{diag}");
+    assert!(crate_projects::diag::valid_header(diag));
+}
+
+#[tokio::test]
+async fn connector_consent_without_a_durable_upstream_session_is_refused() {
+    let harness = Harness::new().await;
+    *harness.upstream.seed.lock().unwrap() = None;
+    for invitation in [None, Some(harness.invitation.as_str())] {
+        let (status, headers, body) = harness.consent(CODEX_PUBLIC_CLIENT, invitation).await;
+        assert_refused(status, &headers, &body);
+    }
+    assert_eq!(harness.connector_rows(), 0);
+    assert!(harness.broker.store.lock().await.grants.is_empty());
+}
+
+#[tokio::test]
+async fn connector_consent_that_cannot_restore_leaves_nothing_behind() {
+    let harness = Harness::new().await;
+    harness
+        .upstream
+        .fail_restore
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (status, headers, body) = harness.consent(CODEX_PUBLIC_CLIENT, None).await;
+    assert_refused(status, &headers, &body);
+    assert_eq!(harness.connector_rows(), 0);
+    assert!(harness.broker.store.lock().await.grants.is_empty());
+}
+
+#[tokio::test]
+async fn without_the_connector_key_consent_stays_access_only() {
+    let mut harness = Harness::new().await;
+    TEST_KEY_PATH.with(|path| *path.borrow_mut() = None);
+    harness.restart();
+    assert!(projects_connector::key_path(&harness.broker).is_none());
+    for invitation in [None, Some(harness.invitation.clone())] {
+        let (status, _, body) = harness
+            .consent(CODEX_PUBLIC_CLIENT, invitation.as_deref())
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["expires_in"], TOKEN_TTL.as_secs());
+        assert!(body.get("refresh_token").is_none());
+        assert!(
+            harness
+                .authorized(body["access_token"].as_str().unwrap())
+                .await
+        );
+    }
+    assert_eq!(harness.connector_rows(), 0);
+    let (_, _, metadata) = harness
+        .send(
+            axum::extract::Request::get("/.well-known/oauth-authorization-server"),
+            String::new(),
+        )
+        .await;
+    let metadata: Value = serde_json::from_str(&metadata).unwrap();
+    assert_eq!(
+        metadata["grant_types_supported"],
+        json!(["authorization_code"])
+    );
+    let (_, _, client) = harness
+        .send(axum::extract::Request::get(AT_CLIENT), String::new())
+        .await;
+    assert_eq!(client, "{}");
+}
+
+#[tokio::test]
+async fn real_ambient_agent_sign_in_saves_a_refreshable_session_and_restores() {
+    let fixture = Fixture::new();
+    let (store, slots) = policy_store().await;
+    TEST_POLICY_STORE.with(|proxy| *proxy.borrow_mut() = Some(store));
+    TEST_KEY_PATH.with(|path| *path.borrow_mut() = Some(fixture.encryption.path().into()));
+    let broker = || {
+        fixture_broker(
+            fixture.directory.path(),
+            fixture.encryption.path(),
+            fixture.signing.path(),
+            fixture.pds.clone(),
+            &[DID, OTHER_DID],
+            true,
+        )
+    };
+    let first = broker();
+    let plain = first.upstream.metadata();
+    let agent = first.upstream.projects_agent_metadata().unwrap();
+    // The same client and scopes as a plain agent sign-in, plus refresh.
+    assert_eq!(agent["client_id"], plain["client_id"]);
+    assert_eq!(agent["scope"], plain["scope"]);
+    assert_eq!(plain["grant_types"], json!(["authorization_code"]));
+    assert_eq!(
+        agent["grant_types"],
+        json!(["authorization_code", "refresh_token"])
+    );
+    {
+        let mut consent = fixture.pds.0.lock().unwrap();
+        consent.returning_projects = true;
+        consent.refresh_agent = true;
+        consent.approved_apps.insert(
+            agent["client_id"].as_str().unwrap().into(),
+            agent["scope"].as_str().unwrap().into(),
+        );
+    }
+    let flow = first
+        .upstream
+        .start_projects_agent(OTHER_DID.into())
+        .await
+        .unwrap();
+    let login = (flow.finish)(atrium_oauth::CallbackParams {
+        code: "synthetic-pds-code".into(),
+        state: Some(flow.state),
+        iss: Some(PDS.into()),
+    })
+    .await
+    .unwrap();
+    let grant = login.project.unwrap();
+    assert_eq!(grant.actor, OTHER_DID);
+    assert!(projects::role_matches(&grant, false, false));
+    let seed = grant.connector_seed.clone().unwrap();
+    drop(grant);
+    assert!(seed.token_set.refresh_token.is_some());
+    let refresh = Refresh {
+        family: nonce(),
+        secret: nonce(),
+        invitation: None,
+    };
+    {
+        let slot = refresh.slot(&first, CODEX_PUBLIC_CLIENT).unwrap();
+        let _lock = slot.lock().await;
+        slot.create_connector(seed, &OTHER_DID.parse().unwrap(), &refresh.secret)
+            .await
+            .unwrap();
+    }
+    assert_eq!(slots.lock().unwrap().len(), 1);
+    drop(first);
+    // After a restart the agent's grant comes back from the saved session.
+    let restarted = broker();
+    let slot = refresh.slot(&restarted, CODEX_PUBLIC_CLIENT).unwrap();
+    let _lock = slot.lock().await;
+    let restored = restarted
+        .upstream
+        .restore_projects_agent(slot.clone())
+        .await
+        .unwrap();
+    assert_eq!(restored.actor, OTHER_DID);
+    assert!(projects::role_matches(&restored, false, false));
+    // Bound to its client: another client's slot doesn't open this session.
+    let other = refresh.slot(&restarted, OPENCODE_PUBLIC_CLIENT).unwrap();
+    assert!(other.subject().await.is_err());
 }

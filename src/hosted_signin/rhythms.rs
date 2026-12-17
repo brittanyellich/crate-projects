@@ -232,6 +232,7 @@ async fn sign_in(State(broker): State<Arc<Broker>>, headers: HeaderMap, body: By
             account: Some(account.into()),
             project_invitation: None,
             browser_goal: Some(TARGET.into()),
+            connector: false,
         },
     )
     .await

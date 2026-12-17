@@ -178,6 +178,19 @@ trait Upstream: Send + Sync {
     fn projects_owned_agent_metadata(&self, _: &str, _: &str) -> Option<Value> {
         None
     }
+    /// An agent sign-in without an invitation whose upstream grant is saved
+    /// for a connector refresh token.
+    fn start_projects_agent(&self, _: String) -> LoginResult<UpstreamFlow> {
+        Box::pin(async { Err(()) })
+    }
+    // The caller holds the connector slot lock through restoration and rotation.
+    fn restore_projects_agent(&self, _: projects_sessions::Slot) -> projects::RestoreBrowser {
+        Box::pin(async { Err(crate::project_board::store::Error::Unauthorized) })
+    }
+    /// The upstream client metadata [`Upstream::start_projects_agent`] uses.
+    fn projects_agent_metadata(&self) -> Option<Value> {
+        None
+    }
     fn start_projects_members(
         &self,
         _: String,
@@ -469,6 +482,10 @@ struct Authorize {
     project_invitation: Option<String>,
     #[serde(skip)]
     browser_goal: Option<String>,
+    /// Decided when the agent sign-in starts: `/token` must then return a
+    /// connector refresh token or an error, never access alone.
+    #[serde(skip)]
+    connector: bool,
 }
 
 #[derive(Deserialize)]
@@ -733,7 +750,7 @@ async fn start_authorization_with_space(
 
 async fn start_flow(
     broker: &Broker,
-    request: Authorize,
+    mut request: Authorize,
     draft: Option<projects::SpaceDraft>,
     member_space: Option<Arc<projects_space::ProjectsSpace>>,
     direct: bool,
@@ -754,6 +771,10 @@ async fn start_flow(
     }
     let setup = is_setup(broker.scope, request.browser_goal.as_deref());
     let workspace = request.browser_goal.as_deref() == Some(rhythms::TARGET);
+    request.connector = broker.scope == projects::SCOPE
+        && request.browser_goal.is_none()
+        && !setup
+        && projects_connector::key_path(broker).is_some();
     let flow = match (broker.upstream.selects_account(), &request.account) {
         (true, Some(account)) if broker.scope == projects::SCOPE && draft.is_some() => {
             broker.upstream.start_projects_spaces(account.clone()).await
@@ -829,6 +850,8 @@ async fn start_flow(
                     .upstream
                     .start_browser_for(account.clone(), setup)
                     .await
+            } else if request.connector {
+                broker.upstream.start_projects_agent(account.clone()).await
             } else {
                 broker.upstream.start_for(account.clone(), setup).await
             }
@@ -1424,45 +1447,61 @@ async fn exchange(State(broker): State<Arc<Broker>>, headers: HeaderMap, body: B
         .remove(&key)
         .expect("code is present under lock");
     let mut login = code.login;
-    let connector = code
-        .request
-        .project_invitation
-        .zip(
-            login
-                .project
-                .as_mut()
-                .and_then(|project| project.connector_seed.take()),
-        )
-        .filter(|_| projects_connector::key_path(&broker).is_some());
-    let Some((invitation, seed)) = connector else {
+    if !code.request.connector {
         return issue_access(&broker, &mut store, client, login, None);
-    };
+    }
     drop(store);
     let refresh = projects_connector::Refresh {
         family: nonce(),
         secret: nonce(),
-        invitation,
+        invitation: code.request.project_invitation,
     };
     let issued = async {
-        let encoded = refresh.encode(&broker, &client)?;
-        let mut slot = refresh.slot(&broker, &client)?;
+        let failed = |kind| {
+            crate_projects::diag::record(
+                crate_projects::diag::Stage::ConnectorIssue,
+                None,
+                None,
+                crate_projects::diag::Class::Internal,
+                kind,
+            );
+        };
+        // Without a refreshable upstream session the connector can't last;
+        // refuse rather than hand out access that silently expires.
+        let seed = login
+            .project
+            .as_mut()
+            .and_then(|project| project.connector_seed.take())
+            .ok_or_else(|| failed("missing upstream session"))?;
+        let encoded = refresh
+            .encode(&broker, &client)
+            .map_err(|()| failed("seal"))?;
+        let mut slot = refresh
+            .slot(&broker, &client)
+            .map_err(|()| failed("slot"))?;
         if let Some(pds) = login.project.as_ref().and_then(|p| p.actor_pds.clone()) {
             slot = slot.with_actor_pds(pds);
         }
-        let subject = login.did.parse().map_err(|_| ())?;
+        let subject = login.did.parse().map_err(|_| failed("subject"))?;
         let _lock = slot.lock().await;
         let deadline = slot
             .create_connector(seed, &subject, &refresh.secret)
             .await
-            .map_err(|_| ())?;
-        let project = match broker
-            .upstream
-            .restore_projects_invited_agent(refresh.invitation, slot.clone())
-            .await
-        {
+            .map_err(|_| failed("store"))?;
+        let restored = match refresh.invitation.clone() {
+            Some(invitation) => {
+                broker
+                    .upstream
+                    .restore_projects_invited_agent(invitation, slot.clone())
+                    .await
+            }
+            None => broker.upstream.restore_projects_agent(slot.clone()).await,
+        };
+        let project = match restored {
             Ok(project) => project,
             Err(_) => {
-                slot.remove().await.map_err(|_| ())?;
+                failed("restore");
+                slot.remove_browser().await.map_err(|_| ())?;
                 return Err(());
             }
         };
@@ -1475,7 +1514,7 @@ async fn exchange(State(broker): State<Arc<Broker>>, headers: HeaderMap, body: B
             Some((refresh.family, encoded, deadline)),
         );
         if response.status() != StatusCode::OK {
-            slot.remove().await.map_err(|_| ())?;
+            slot.remove_browser().await.map_err(|_| ())?;
         }
         Ok(response)
     }
@@ -1597,11 +1636,16 @@ async fn renew_connector(broker: &Broker, client: String, token: Option<String>)
         if !broker.permits_account(did.as_str()) {
             return Err(invalid());
         }
-        let project = broker
-            .upstream
-            .restore_projects_invited_agent(refresh.invitation.clone(), slot.clone())
-            .await
-            .map_err(connector_renewal_failure)?;
+        let restored = match refresh.invitation.clone() {
+            Some(invitation) => {
+                broker
+                    .upstream
+                    .restore_projects_invited_agent(invitation, slot.clone())
+                    .await
+            }
+            None => broker.upstream.restore_projects_agent(slot.clone()).await,
+        };
+        let project = restored.map_err(connector_renewal_failure)?;
         let old = std::mem::replace(&mut refresh.secret, nonce());
         let encoded = refresh.encode(broker, &client).map_err(|_| unavailable())?;
         let mut store = broker.store.lock().await;
@@ -1771,7 +1815,10 @@ fn router(catalog: Catalog, broker: Arc<Broker>) -> Router {
     }
     let resource = json!({"resource":broker.resource.as_str(),"authorization_servers":[issuer],
         "scopes_supported":[scope],"bearer_methods_supported":["header"]});
-    let at_metadata = broker.upstream.metadata();
+    // With connector refresh on, Projects agents sign in with a refresh grant.
+    let at_metadata = projects_connector::key_path(&broker)
+        .and_then(|_| broker.upstream.projects_agent_metadata())
+        .unwrap_or_else(|| broker.upstream.metadata());
     let mcp = if scope == projects::SCOPE {
         projects::mcp_router(&broker.resource)
     } else if scope == private::SCOPE {

@@ -174,7 +174,9 @@ pub(super) struct ConnectorBinding<'a> {
     pub(super) family: &'a str,
     pub(super) client: &'a str,
     pub(super) resource: &'a str,
-    pub(super) invitation: &'a str,
+    /// `None` for an agent of the configured Space; serialized as `null`, so
+    /// invited bindings keep their existing bytes.
+    pub(super) invitation: Option<&'a str>,
 }
 
 impl BrowserSessions {
