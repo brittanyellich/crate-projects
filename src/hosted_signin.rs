@@ -1581,7 +1581,12 @@ fn connector_renewal_failure(failure: crate::project_board::store::Error) -> Res
         | BoardError::CatalogRequired
         | BoardError::InvitationIncomplete => {
             eprintln!("projects: connector renewal unavailable: {failure:?}");
-            error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable")
+            // The connector is untouched; the same refresh token works on retry.
+            let mut response = error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable");
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, header::HeaderValue::from_static("5"));
+            response
         }
         _ => {
             eprintln!("projects: connector renewal refused: {failure:?}");

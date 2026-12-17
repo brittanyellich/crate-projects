@@ -276,8 +276,12 @@ impl<T: atrium_xrpc::HttpClient + Clone + Send + Sync + 'static> Upstream for Pr
             if did.as_str() == space.space.space_did.as_str() {
                 return Err(BoardError::Unauthorized);
             }
-            let mut grant = bind_agent(&client, &space, &slot, &did).await?;
-            grant.verify_selected_invitation(&locator).await?;
+            let outage = Outage::default();
+            let mut grant = bind_agent(&client, &space, &slot, &did, &outage).await?;
+            grant
+                .verify_selected_invitation(&locator)
+                .await
+                .map_err(|failure| outage.classify(failure))?;
             restore_calls(&mut grant, client, slot, did);
             Ok(grant)
         })
@@ -298,13 +302,17 @@ impl<T: atrium_xrpc::HttpClient + Clone + Send + Sync + 'static> Upstream for Pr
                 .map_err(crate::storage_error!())?
                 .ok_or(BoardError::Unauthorized)?;
             let known = space.roster.contains_key(did.as_str());
-            let mut grant = bind_agent(&client, &space, &slot, &did).await?;
+            let outage = Outage::default();
+            let mut grant = bind_agent(&client, &space, &slot, &did, &outage).await?;
             // The same checks the agent's sign-in passed.
             if !role_matches(&grant, false, false) {
                 return Err(BoardError::Unauthorized);
             }
             if known {
-                grant.check_login().await?;
+                grant
+                    .check_login()
+                    .await
+                    .map_err(|failure| outage.classify(failure))?;
             }
             restore_calls(&mut grant, client, slot, did);
             Ok(grant)
@@ -2759,29 +2767,66 @@ fn agent_client<T>(upstream: pds::PdsLogin<T>) -> Result<pds::PdsLogin<T>, ()> {
     upstream.with_projects_browser(AT_CLIENT)
 }
 
+/// Tells an upstream outage from a lost grant for connector renewal.
+#[derive(Clone, Default)]
+struct Outage {
+    down: Arc<std::sync::atomic::AtomicBool>,
+    revoked: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Outage {
+    /// An upstream `invalid_grant` ends the grant. Otherwise a refusal while
+    /// the upstream was failing is retryable (`Storage`, which renewal
+    /// answers with 503) and keeps the connector, and any other refusal
+    /// stands.
+    fn classify(&self, failure: BoardError) -> BoardError {
+        use std::sync::atomic::Ordering::Acquire;
+        if self.revoked.load(Acquire) {
+            BoardError::Unauthorized
+        } else if self.down.load(Acquire) {
+            crate_projects::diag::record(
+                crate_projects::diag::Stage::ConnectorIssue,
+                None,
+                None,
+                crate_projects::diag::Class::Network,
+                "upstream outage",
+            );
+            BoardError::Storage
+        } else {
+            failure
+        }
+    }
+}
+
 /// Binds an agent's Space from its connector slot.
 async fn bind_agent<T: atrium_xrpc::HttpClient + Clone + Send + Sync + 'static>(
     client: &pds::PdsLogin<T>,
     space: &Arc<ProjectsSpace>,
     slot: &Slot,
     did: &atrium_api::types::string::Did,
+    outage: &Outage,
 ) -> Result<ProjectGrant, BoardError> {
     let session = match client
         .clone()
-        .restore_projects(slot.clone(), did.clone())
+        .restore_projects_watched(
+            slot.clone(),
+            did.clone(),
+            outage.down.clone(),
+            outage.revoked.clone(),
+        )
         .await
     {
         Ok(session) => session,
         // A store that can't be read is an outage, not a lost grant.
         Err(()) => {
             slot.subject().await.map_err(crate::storage_error!())?;
-            return Err(BoardError::Unauthorized);
+            return Err(outage.classify(BoardError::Unauthorized));
         }
     };
     space
         .bind(did.as_str().to_owned(), false, true, session)
         .await
-        .map_err(|_| BoardError::Unauthorized)
+        .map_err(|_| outage.classify(BoardError::Unauthorized))
 }
 
 /// Makes every later Space call restore the session again under the slot

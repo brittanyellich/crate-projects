@@ -76,6 +76,8 @@ struct ConnectorUpstream {
     /// The upstream session an agent sign-in hands over, if refreshable.
     seed: Arc<Mutex<Option<atrium_oauth::store::session::Session>>>,
     fail_restore: Arc<std::sync::atomic::AtomicBool>,
+    /// Restores fail as the real upstream does during an outage.
+    outage: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl ConnectorUpstream {
@@ -118,7 +120,11 @@ impl ConnectorUpstream {
     fn restore(&self, slot: projects_sessions::Slot) -> projects::RestoreBrowser {
         let space = self.space.clone();
         let fail = self.fail_restore.load(std::sync::atomic::Ordering::SeqCst);
+        let outage = self.outage.load(std::sync::atomic::Ordering::SeqCst);
         Box::pin(async move {
+            if outage {
+                return Err(BoardError::Storage);
+            }
             if fail {
                 return Err(BoardError::Unauthorized);
             }
@@ -253,6 +259,7 @@ impl Harness {
             space,
             seed: Arc::new(Mutex::new(Some(seed.clone()))),
             fail_restore: Default::default(),
+            outage: Default::default(),
         };
         let broker = connector_broker(&upstream);
         assert!(projects_connector::key_path(&broker).is_some());
@@ -913,4 +920,215 @@ async fn real_ambient_agent_sign_in_saves_a_refreshable_session_and_restores() {
     // Bound to its client: another client's slot doesn't open this session.
     let other = refresh.slot(&restarted, OPENCODE_PUBLIC_CLIENT).unwrap();
     assert!(other.subject().await.is_err());
+}
+
+/// A retryable renewal failure: 503 with Retry-After and the same connector.
+fn assert_retryable(status: StatusCode, headers: &HeaderMap, body: &Value) {
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body, &json!({"error": "temporarily_unavailable"}));
+    assert!(headers.contains_key(header::RETRY_AFTER));
+}
+
+async fn renewal_outage_keeps_the_connector(invitation: Option<&str>) {
+    let harness = Harness::new().await;
+    let (status, _, body) = harness.consent(CODEX_PUBLIC_CLIENT, invitation).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, token) = tokens(&body);
+    let secret = Refresh::decode(&harness.broker, CODEX_PUBLIC_CLIENT, &token)
+        .unwrap()
+        .secret;
+    let rows = harness.connector_rows();
+    harness
+        .upstream
+        .outage
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    for _ in 0..2 {
+        let (status, headers, body) = harness.refresh(&token).await;
+        assert_retryable(status, &headers, &body);
+    }
+    assert_eq!(harness.connector_rows(), rows);
+    let slot = harness.slot_of(CODEX_PUBLIC_CLIENT, &token);
+    assert!(matches!(
+        slot.connector_secret(&secret).await.unwrap(),
+        projects_sessions::ConnectorSecret::Current(_)
+    ));
+    harness
+        .upstream
+        .outage
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let (status, _, body) = harness.refresh(&token).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_ne!(tokens(&body).1, token);
+}
+
+#[tokio::test]
+async fn ambient_renewal_during_an_outage_is_retryable_with_the_same_token() {
+    renewal_outage_keeps_the_connector(None).await;
+}
+
+#[tokio::test]
+async fn invited_renewal_during_an_outage_is_retryable_with_the_same_token() {
+    let invitation = Harness::new().await.invitation;
+    renewal_outage_keeps_the_connector(Some(&invitation)).await;
+}
+
+/// The real upstream and token endpoint: a connector for an ambient agent
+/// whose upstream access token has expired, so renewal must refresh it.
+struct RealRenewal {
+    fixture: Fixture,
+    broker: Arc<Broker>,
+    slots: Arc<Mutex<HashMap<String, (Vec<u8>, String)>>>,
+}
+
+impl RealRenewal {
+    async fn new() -> Self {
+        let fixture = Fixture::new();
+        let (store, slots) = policy_store().await;
+        TEST_POLICY_STORE.with(|proxy| *proxy.borrow_mut() = Some(store));
+        TEST_KEY_PATH.with(|path| *path.borrow_mut() = Some(fixture.encryption.path().into()));
+        let broker = fixture_broker(
+            fixture.directory.path(),
+            fixture.encryption.path(),
+            fixture.signing.path(),
+            fixture.pds.clone(),
+            &[DID, OTHER_DID],
+            true,
+        );
+        let agent = broker.upstream.projects_agent_metadata().unwrap();
+        {
+            let mut consent = fixture.pds.0.lock().unwrap();
+            consent.returning_projects = true;
+            consent.refresh_agent = true;
+            consent.approved_apps.insert(
+                agent["client_id"].as_str().unwrap().into(),
+                agent["scope"].as_str().unwrap().into(),
+            );
+        }
+        Self {
+            fixture,
+            broker,
+            slots,
+        }
+    }
+
+    /// Signs the agent in upstream and saves its connector; returns the
+    /// refresh token and its secret.
+    async fn connector(&self) -> (String, String) {
+        self.fixture.pds.0.lock().unwrap().expire_browser_access = false;
+        let flow = self
+            .broker
+            .upstream
+            .start_projects_agent(OTHER_DID.into())
+            .await
+            .unwrap();
+        let login = (flow.finish)(atrium_oauth::CallbackParams {
+            code: "synthetic-pds-code".into(),
+            state: Some(flow.state),
+            iss: Some(PDS.into()),
+        })
+        .await
+        .unwrap();
+        let seed = login.project.unwrap().connector_seed.clone().unwrap();
+        let refresh = Refresh {
+            family: nonce(),
+            secret: nonce(),
+            invitation: None,
+        };
+        let slot = refresh.slot(&self.broker, CODEX_PUBLIC_CLIENT).unwrap();
+        let _lock = slot.lock().await;
+        slot.create_connector(seed, &OTHER_DID.parse().unwrap(), &refresh.secret)
+            .await
+            .unwrap();
+        // Its upstream access token has lapsed: renewal must refresh it.
+        let mut consent = self.fixture.pds.0.lock().unwrap();
+        consent.expire_browser_access = true;
+        let issued: Vec<_> = consent.grants.keys().cloned().collect();
+        consent.expired_tokens.extend(issued);
+        drop(consent);
+        (
+            refresh.encode(&self.broker, CODEX_PUBLIC_CLIENT).unwrap(),
+            refresh.secret,
+        )
+    }
+
+    async fn refresh_as(&self, client: &str, token: &str) -> (StatusCode, HeaderMap, Value) {
+        let body = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs([
+                ("grant_type", "refresh_token"),
+                ("client_id", client),
+                ("refresh_token", token),
+            ])
+            .finish();
+        let response = router(Catalog::default(), self.broker.clone())
+            .oneshot(
+                axum::extract::Request::post("/oauth/token")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(axum::body::Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (parts, body) = response.into_parts();
+        let body = axum::body::to_bytes(body, 1 << 20).await.unwrap();
+        let value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        (parts.status, parts.headers, value)
+    }
+
+    async fn secret_is_current(&self, token: &str, secret: &str) -> bool {
+        let refresh = Refresh::decode(&self.broker, CODEX_PUBLIC_CLIENT, token).unwrap();
+        let slot = refresh.slot(&self.broker, CODEX_PUBLIC_CLIENT).unwrap();
+        matches!(
+            slot.connector_secret(secret).await,
+            Ok(projects_sessions::ConnectorSecret::Current(_))
+        )
+    }
+}
+
+#[tokio::test]
+async fn real_upstream_outage_during_renewal_keeps_the_same_refresh_token() {
+    let real = RealRenewal::new().await;
+    for outage in [503, 0] {
+        let (token, secret) = real.connector().await;
+        let rows = real.slots.lock().unwrap().len();
+        real.fixture.pds.0.lock().unwrap().token_outage = Some(outage);
+        let (status, headers, body) = real.refresh_as(CODEX_PUBLIC_CLIENT, &token).await;
+        assert_retryable(status, &headers, &body);
+        assert_eq!(real.slots.lock().unwrap().len(), rows);
+        assert!(real.secret_is_current(&token, &secret).await);
+        real.fixture.pds.0.lock().unwrap().token_outage = None;
+        let (status, _, body) = real.refresh_as(CODEX_PUBLIC_CLIENT, &token).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let rotated = body["refresh_token"].as_str().unwrap();
+        assert_ne!(rotated, token);
+        assert!(!real.secret_is_current(&token, &secret).await);
+    }
+}
+
+#[tokio::test]
+async fn real_terminal_renewal_failures_stay_invalid_grant() {
+    let real = RealRenewal::new().await;
+    let (token, _) = real.connector().await;
+    let invalid = json!({"error": "invalid_grant"});
+    // Another client.
+    let (status, _, body) = real.refresh_as(OPENCODE_PUBLIC_CLIENT, &token).await;
+    assert_eq!((status, &body), (StatusCode::BAD_REQUEST, &invalid));
+    // No saved connector for the token.
+    let absent = Refresh {
+        family: nonce(),
+        secret: nonce(),
+        invitation: None,
+    }
+    .encode(&real.broker, CODEX_PUBLIC_CLIENT)
+    .unwrap();
+    let (status, _, body) = real.refresh_as(CODEX_PUBLIC_CLIENT, &absent).await;
+    assert_eq!((status, &body), (StatusCode::BAD_REQUEST, &invalid));
+    // The upstream refused the refresh: the saved session is gone.
+    let rows = real.slots.lock().unwrap().len();
+    real.fixture.pds.0.lock().unwrap().reject_refresh = true;
+    let (status, _, body) = real.refresh_as(CODEX_PUBLIC_CLIENT, &token).await;
+    assert_eq!((status, &body), (StatusCode::BAD_REQUEST, &invalid));
+    assert_eq!(real.slots.lock().unwrap().len(), rows - 1);
+    real.fixture.pds.0.lock().unwrap().reject_refresh = false;
+    let (status, _, body) = real.refresh_as(CODEX_PUBLIC_CLIENT, &token).await;
+    assert_eq!((status, &body), (StatusCode::BAD_REQUEST, &invalid));
 }

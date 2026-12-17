@@ -30,6 +30,9 @@ struct Consent {
     returning_projects: bool,
     /// Issue refresh tokens to the plain agent client too.
     refresh_agent: bool,
+    /// Fail upstream refreshes: `Some(0)` drops the connection, any other
+    /// value is the HTTP status returned.
+    token_outage: Option<u16>,
     projects_member_writes: Vec<String>,
     projects_agent_revoked: bool,
     refreshes: usize,
@@ -199,6 +202,16 @@ impl HttpClient for SyntheticPds {
                     );
                     json!({"request_uri":"urn:ietf:params:oauth:request_uri:fixture","expires_in":120})
                 } else {
+                    if form["grant_type"] == "refresh_token"
+                        && let Some(status) = consent.token_outage
+                    {
+                        if status == 0 {
+                            return Err(std::io::Error::other("synthetic connection reset").into());
+                        }
+                        return Ok(PdsResponse::builder()
+                            .status(status)
+                            .body(b"upstream unavailable".to_vec())?);
+                    }
                     if form["grant_type"] == "refresh_token" {
                         let response = if !consent.reject_refresh
                             && let Some((client, subject, scope)) = consent
