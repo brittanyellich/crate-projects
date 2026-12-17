@@ -76,6 +76,7 @@ use crate::{
 
 mod actions;
 mod dcr;
+pub(crate) mod for_agents;
 mod goal_page;
 pub(crate) mod pds;
 mod private;
@@ -1912,8 +1913,12 @@ fn router(catalog: Catalog, broker: Arc<Broker>) -> Router {
         metadata["token_endpoint_auth_methods_supported"] = methods.clone();
         metadata["revocation_endpoint_auth_methods_supported"] = methods;
     }
-    let resource = json!({"resource":broker.resource.as_str(),"authorization_servers":[issuer],
-        "scopes_supported":[scope],"bearer_methods_supported":["header"]});
+    let resource = if scope == projects::SCOPE {
+        for_agents::ForAgents::from_broker(&broker).protected_resource()
+    } else {
+        json!({"resource":broker.resource.as_str(),"authorization_servers":[issuer],
+            "scopes_supported":[scope],"bearer_methods_supported":["header"]})
+    };
     let at_metadata = at_client_metadata(
         broker.upstream.metadata(),
         projects_connector::key_path(&broker).is_some(),
@@ -1934,7 +1939,10 @@ fn router(catalog: Catalog, broker: Arc<Broker>) -> Router {
         .route("/healthz", get(|| async { StatusCode::NO_CONTENT }))
         .route(
             METADATA_PATH,
-            get(move || async move { json_response(resource) }),
+            get({
+                let resource = resource.clone();
+                move || async move { json_response(resource) }
+            }),
         )
         .route(
             "/.well-known/oauth-authorization-server",
@@ -1984,6 +1992,17 @@ fn router(catalog: Catalog, broker: Arc<Broker>) -> Router {
             },
             None => mcp,
         };
+        // RFC 9728 root form, the same document as METADATA_PATH. Projects only,
+        // so other connectors keep their discovery surface unchanged.
+        let mcp = mcp
+            .route(
+                for_agents::ROOT_METADATA_PATH,
+                get(move || async move { json_response(resource) }),
+            )
+            .route(
+                for_agents::LLMS_PATH,
+                get(for_agents::llms_txt).with_state(broker.clone()),
+            );
         mcp.merge(actions::did_router())
             .merge(projects::browser_router(broker))
             .layer(middleware::from_fn(projects::diag_header))
