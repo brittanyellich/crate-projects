@@ -1637,6 +1637,7 @@ impl ProjectGrant {
     ) -> Result<(BoardState, usize), BoardError> {
         let space = &self.space.space;
         let members = self.space.members(&rows)?;
+        let space_admins = self.space_admins(&rows);
         let mut catalog: Option<BTreeMap<String, Board>> = None;
         let mut events = Vec::new();
         let mut ignored = 0;
@@ -1688,6 +1689,7 @@ impl ProjectGrant {
             boards,
             crafts: Default::default(),
             space_uri: Some(space.to_string()),
+            space_admins,
         };
         for (mut event, author) in interleave_by_time(events) {
             event
@@ -1733,16 +1735,12 @@ impl ProjectGrant {
         } else {
             Vec::new()
         };
-        // Agent guide crafts steer every agent, so only the Space owner may
-        // change them. The store and replay enforce the same rule.
-        let can_edit_agent_guide = self.role == Role::Human && self.is_owner();
-        let space_admin = can_edit_agent_guide
-            || (self.role == Role::Human
-                && self
-                    .space
-                    .effective(&rows)
-                    .get(self.actor.as_str())
-                    .is_some_and(|member| member.role == MemberRole::Admin));
+        // Agent guide crafts steer every agent, so only the Space owner and
+        // effective admins may change them. The store and replay enforce the
+        // same rule from the same membership.
+        let space_admin = self.role == Role::Human
+            && (self.is_owner() || self.space_admins(&rows).contains(&self.actor));
+        let can_edit_agent_guide = space_admin;
         if change.as_ref().is_some_and(Change::edits_agent_guide) && !can_edit_agent_guide {
             return Err(BoardError::Forbidden);
         }
@@ -1791,6 +1789,18 @@ impl ProjectGrant {
         }
         Ok(view)
     }
+    /// Effective admins: DIDs an owner-written, verified (and, if invited,
+    /// accepted) member record makes `admin` in the current records. Admin
+    /// records from anyone else never count, and a removed admin drops out.
+    fn space_admins(&self, rows: &[crate_projects::shared::SharedRecord]) -> Vec<String> {
+        self.space
+            .effective(rows)
+            .into_iter()
+            .filter(|(_, member)| member.role == MemberRole::Admin)
+            .map(|(did, _)| did)
+            .collect()
+    }
+
     async fn add_space_member(&self, did: &str) -> Result<(), BoardError> {
         if self.setup
             || !self.manage_members
@@ -1928,6 +1938,14 @@ impl ProjectGrant {
                 || members
                     .get(did)
                     .is_some_and(|existing| existing.role == MemberRole::Admin && !self.is_owner())
+                // The owner's decision about a DID (a role or a removal) wins
+                // in the member records, so an admin may not try to change it.
+                || (!self.is_owner()
+                    && rows.iter().any(|row| {
+                        row.repo == self.space.space.space_did.as_str()
+                            && row.collection == MEMBER_COLLECTION
+                            && row.rkey == did
+                    }))
             {
                 return Err(BoardError::Forbidden);
             }
@@ -2025,6 +2043,8 @@ impl ProjectGrant {
             let members = self.space.effective(&rows);
             let existing = members.get(did).ok_or(BoardError::Missing)?;
             if !member_records::may_assign(&self.space.space, &members, &self.actor, existing.role)
+                || (!self.is_owner()
+                    && existing.granted_by.as_deref() == Some(self.space.space.space_did.as_str()))
             {
                 return Err(BoardError::Forbidden);
             }
@@ -2788,6 +2808,58 @@ mod tests {
             admin_grant.put_member(agent, MemberRole::Admin, None).await,
             Err(BoardError::Forbidden)
         );
+        // Guardrails: an admin can't touch the owner, raise anyone (itself
+        // included) to admin, change or remove an admin, or override the
+        // owner's decision about a member.
+        let human = "did:plc:dddddddddddddddddddddddd";
+        owner
+            .put_member(human, MemberRole::Human, Some("Sam"))
+            .await
+            .unwrap();
+        assert_eq!(
+            admin_grant
+                .put_member(authority(), MemberRole::Human, None)
+                .await,
+            Err(BoardError::Invalid)
+        );
+        assert_eq!(
+            admin_grant.remove_member(authority()).await,
+            Err(BoardError::Forbidden)
+        );
+        for role in [MemberRole::Admin, MemberRole::Human, MemberRole::Agent] {
+            assert_eq!(
+                admin_grant.put_member(admin, role, None).await,
+                Err(BoardError::Forbidden),
+                "{role:?}"
+            );
+        }
+        assert_eq!(
+            admin_grant.remove_member(admin).await,
+            Err(BoardError::Forbidden)
+        );
+        for role in [MemberRole::Admin, MemberRole::Agent] {
+            assert_eq!(
+                admin_grant.put_member(human, role, None).await,
+                Err(BoardError::Forbidden),
+                "{role:?}"
+            );
+        }
+        assert_eq!(
+            admin_grant.remove_member(human).await,
+            Err(BoardError::Forbidden)
+        );
+        // The owner has full control of the same changes.
+        owner
+            .put_member(human, MemberRole::Admin, None)
+            .await
+            .unwrap();
+        owner
+            .put_member(human, MemberRole::Agent, None)
+            .await
+            .unwrap();
+        owner.remove_member(human).await.unwrap();
+        // Drop the guardrail section's owner writes from the PDS log.
+        pds_writes.lock().unwrap().truncate(1);
         assert_eq!(
             admin_grant
                 .put_member(agent, MemberRole::Agent, None)
@@ -2807,9 +2879,10 @@ mod tests {
             "applied"
         );
         assert_eq!(agent_grant.record_role().await.unwrap(), None);
+        // The owner's removal stands: an admin can't re-add the DID.
         assert_eq!(
             admin_grant.put_member(agent, MemberRole::Agent, None).await,
-            Ok(json!({"did":agent,"role":"agent","space_membership":"pending_owner"}))
+            Err(BoardError::Forbidden)
         );
         assert_eq!(agent_grant.record_role().await.unwrap(), None);
         assert_eq!(
@@ -2827,7 +2900,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_the_owner_edits_the_agent_guide_on_writes_and_replay() {
+    async fn owner_and_admins_edit_the_agent_guide_on_writes_and_replay() {
         use crate_projects::shared::SharedRecord;
         let admin = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb";
         let human = "did:plc:cccccccccccccccccccccccc";
@@ -2899,17 +2972,14 @@ mod tests {
             .access("crate", Some(save(1, "runbook")))
             .await
             .unwrap();
-        // Admins can manage members but not the guide.
-        for name in ["agent-role-triage", "agent-guide"] {
-            assert_eq!(
-                grant(admin).access("crate", Some(save(2, name))).await,
-                Err(BoardError::Forbidden)
-            );
-        }
-        let viewed = grant(admin).access("crate", None).await.unwrap();
-        assert_eq!(viewed["can_edit_agent_guide"], false);
+        // Effective admins edit the guide and role crafts like the owner.
+        let saved = grant(admin)
+            .access("crate", Some(save(2, "agent-role-triage")))
+            .await
+            .unwrap();
+        assert_eq!(saved["can_edit_agent_guide"], true);
         let saved = owner
-            .access("crate", Some(save(2, "agent-guide")))
+            .access("crate", Some(save(3, "agent-guide")))
             .await
             .unwrap();
         assert_eq!(saved["can_edit_agent_guide"], true);
@@ -2918,31 +2988,56 @@ mod tests {
             authority()
         );
 
-        // Replay: guide events written straight to a member's own repo, with
-        // a valid key and the next revision, are refused and change nothing.
+        // Replay: a plain member's guide event written straight to their own
+        // repo, with a valid key and the next revision, is refused; the same
+        // event from an effective admin is honoured.
+        let guide_event = |repo: &str, revision: u64, at: &str| SharedRecord {
+            repo: repo.into(),
+            collection: COLLECTION.into(),
+            rkey: format!("crate-{revision}"),
+            verified_cid: None,
+            value: json!({"$type": COLLECTION, "event": {"board": "crate",
+                "at": at, "change": serde_json::to_value(save(revision, "agent-guide")).unwrap()}}),
+        };
+        let guide_authors = |state: &BoardState| {
+            serde_json::to_value(state).unwrap()["crafts"]["agent-guide"]["revisions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|revision| revision["author"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
         let mut rows = space.fixture_records.lock().unwrap().clone().unwrap();
-        let before = owner.access("crate", None).await.unwrap();
-        for (repo, name) in [(human, "agent-guide"), (admin, "agent-role-triage")] {
-            rows.push(SharedRecord {
-                repo: repo.into(),
-                collection: COLLECTION.into(),
-                rkey: "crate-3".into(),
-                verified_cid: None,
-                value: json!({"$type": COLLECTION, "event": {"board": "crate",
-                    "at": "2026-12-17T10:00:00Z", "change": serde_json::to_value(save(3, name)).unwrap()}}),
-            });
-        }
+        rows.push(guide_event(human, 4, "2099-01-01T10:00:00Z"));
+        rows.push(guide_event(admin, 4, "2099-01-01T11:00:00Z"));
         let (state, ignored) = owner.replay_records(rows).unwrap();
-        assert!(ignored >= 2);
+        assert_eq!(ignored, 1);
+        assert_eq!(guide_authors(&state), [authority(), admin]);
+
+        // Once the owner removes the admin, replay reads membership as it is
+        // now: the former admin's guide events, through the API or straight
+        // to their repo, no longer count. Nothing they wrote gains weight.
+        owner.remove_member(admin).await.unwrap();
+        let mut rows = space.fixture_records.lock().unwrap().clone().unwrap();
+        // (The catalog lists only current members, as after a board removal.)
+        for row in rows.iter_mut().filter(|row| row.rkey == "catalog") {
+            for board in row.value["catalog"].as_object_mut().unwrap().values_mut() {
+                board["members"]
+                    .as_array_mut()
+                    .unwrap()
+                    .retain(|did| did != admin);
+            }
+        }
+        rows.push(guide_event(admin, 4, "2099-01-01T11:00:00Z"));
+        let (state, _) = owner.replay_records(rows).unwrap();
+        assert!(!guide_authors(&state).iter().any(|author| author == admin));
         let replayed = serde_json::to_value(&state).unwrap();
-        assert_eq!(replayed["boards"]["crate"]["revision"], before["revision"]);
         assert!(replayed["crafts"]["agent-role-triage"].is_null());
         assert_eq!(
-            replayed["crafts"]["agent-guide"]["revisions"]
-                .as_array()
-                .unwrap()
-                .len(),
-            1
+            grant(admin)
+                .access("crate", Some(save(5, "agent-guide")))
+                .await,
+            Err(BoardError::Forbidden)
         );
     }
 

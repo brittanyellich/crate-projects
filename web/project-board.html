@@ -2063,7 +2063,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
       start.onclick = () => openGuideEditor(snapshot, 'craft:new-guide', 'Write an agent guide',
         guideTemplates.find(template => template.name === AGENT_GUIDE) ?? {name: AGENT_GUIDE});
     } else {
-      add(section, 'p', 'No agent guide yet. Ask the Space owner to write one.').className = 'empty';
+      add(section, 'p', 'No agent guide yet. Ask the Space owner or an admin to write one.').className = 'empty';
     }
     const roles = add(section, 'div');
     roles.className = 'guide-roles';

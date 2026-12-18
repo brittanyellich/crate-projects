@@ -169,6 +169,7 @@ pub(in crate::project_board) fn state(human: Member, agent: Member, outsider: Me
     State {
         crafts: BTreeMap::new(),
         space_uri: None,
+        space_admins: Vec::new(),
         members: vec![human, agent, outsider],
         boards,
     }
@@ -318,6 +319,7 @@ pub(in crate::project_board) fn daily(
             boards,
             crafts: BTreeMap::new(),
             space_uri: None,
+            space_admins: Vec::new(),
         },
         credentials,
     ))

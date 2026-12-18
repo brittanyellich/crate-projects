@@ -1249,7 +1249,7 @@ async fn agent_guide_crafts_are_pinned_human_edited_and_served_by_role() {
 }
 
 #[test]
-fn store_lets_only_the_owner_edit_guide_crafts() {
+fn store_lets_the_owner_and_admins_edit_guide_crafts() {
     let mut crew = crew();
     let human = crew.human.clone();
     let owner = crew.human_did.clone();
@@ -1296,6 +1296,30 @@ fn store_lets_only_the_owner_edit_guide_crafts() {
         )
         .unwrap();
     assert_eq!(saved["can_edit_agent_guide"], true);
+    // The same human, as an effective admin under another owner, may edit;
+    // an agent listed as an admin still may not.
+    crew.state.space_admins = vec![crew.human_did.clone(), crew.agent_did.clone()];
+    let other = Some("did:plc:someoneelseentirely0000");
+    let revision = saved["revision"].clone();
+    assert_eq!(
+        crew.state.access_with_owner(
+            &crew.agent.clone(),
+            "crate",
+            Some(save(revision.clone(), "agent-guide")),
+            at.into(),
+            other,
+        ),
+        Err(Error::Forbidden)
+    );
+    crew.state
+        .access_with_owner(
+            &human,
+            "crate",
+            Some(save(revision, "agent-role-triage")),
+            at.into(),
+            other,
+        )
+        .unwrap();
 }
 
 struct Crew {

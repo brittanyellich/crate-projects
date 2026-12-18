@@ -314,6 +314,37 @@ mod tests {
         assert!(!may_assign(&space(), &members, ADMIN, MemberRole::Removed));
     }
 
+    /// Replayed member records written straight to an admin's repo can't
+    /// touch the owner, other admins, owner decisions, or reach above admin.
+    #[test]
+    fn admin_records_never_reach_the_owner_or_above_admin() {
+        const OTHER_ADMIN: &str = "did:plc:eeeeeeeeeeeeeeeeeeeeeeee";
+        let records = vec![
+            member(OWNER, ADMIN, "admin"),
+            member(OWNER, OTHER_ADMIN, "admin"),
+            member(OWNER, HUMAN, "human"),
+            // Self-promotion attempts, demoting or removing the owner, an
+            // "owner" role value, and overriding the owner and another admin.
+            member(ADMIN, ADMIN, "human"),
+            member(ADMIN, OWNER, "removed"),
+            member(ADMIN, OWNER, "human"),
+            member(ADMIN, AGENT, "owner"),
+            member(ADMIN, HUMAN, "removed"),
+            member(ADMIN, OTHER_ADMIN, "removed"),
+            member(ADMIN, "did:plc:dddddddddddddddddddddddd", "admin"),
+        ];
+        let members = effective_members(&space(), &records, &BTreeMap::new());
+        assert_eq!(members[ADMIN].role, MemberRole::Admin);
+        assert_eq!(members[OTHER_ADMIN].role, MemberRole::Admin);
+        assert_eq!(members[HUMAN].role, MemberRole::Human);
+        assert_eq!(members.len(), 3, "{members:?}");
+        assert!(serde_json::from_value::<MemberRole>(json!("owner")).is_err());
+        for role in [MemberRole::Admin, MemberRole::Removed] {
+            assert!(!may_assign(&space(), &members, ADMIN, role));
+            assert!(may_assign(&space(), &members, OWNER, role));
+        }
+    }
+
     #[test]
     fn member_dids_are_plc_or_host_only_web() {
         assert!(member_did(AGENT));
