@@ -1006,6 +1006,7 @@ impl State {
     /// already have touched the board (lapsed leases, a status set before a
     /// later check), so on any error the board, and the Space's crafts when
     /// the change could edit them, go back to how they were.
+    /// Returns true only when replay advanced the board revision.
     pub(crate) fn replay_change(
         &mut self,
         token: &str,
@@ -1013,8 +1014,9 @@ impl State {
         change: Change,
         at: String,
         owner: Option<&str>,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         let board = self.boards.get(board_id).cloned();
+        let before = board.as_ref().map(|b| b.revision);
         let crafts = matches!(
             change.operation,
             Action::SaveCraft { .. } | Action::ArchiveCraft { .. }
@@ -1030,7 +1032,7 @@ impl State {
                 self.crafts = crafts;
             }
         }
-        result.map(drop)
+        result.map(|_| self.boards.get(board_id).map(|b| b.revision) != before)
     }
 
     pub(crate) fn access_with_owner(

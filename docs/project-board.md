@@ -158,3 +158,16 @@ Only the Space owner and admins can save, archive or restore them (on a local bo
 - On connect, the MCP server instructions inline the guide and the role's instructions (up to 8 KB per craft and 16 KB in total; longer guides are replaced with "Call get_agent_guide for the full text"). The hosted connector reads the role from the connector URL, for example `https://project.crate.social/mcp?role=triage`. Local stdio reads it from `CRATE_BOARD_ROLE`. The connector also takes `?board=` (local: `CRATE_BOARD_BOARD`) to pick whose guide to inline; it's ignored unless the agent can access that board. With no valid board and more than one visible, the instructions list the board titles and ask the agent to call `get_agent_guide` with a board. A linked chat room is mentioned too.
 
 The Crafts sheet shows the guide and roles in a pinned section, with templates for the guide and the triage, implementation and chief-of-staff roles (`web/agent-guide-templates/`). The local demo board is seeded with the guide and the triage and implementation roles. Hosted Spaces are never written to automatically. **Connect an agent** (in the account menu, and in the People panel) builds the setup command with the chosen role.
+
+### Verify your own latest board event
+
+A successful hosted read of one board can include `own_event_receipt`. It
+contains the internal `board` key, record `uri` and verified `cid` for the
+viewer's last verified change that advanced that board during replay. The
+internal key can differ from the shared board identifier used by MCP.
+
+Use the URI and CID as one private snapshot entry in the vlpds work checker.
+Keep the receipt private because it identifies the Space and author. Lists,
+writes, rejected events and other authors' events do not supply receipts.
+Absence is normal when the viewer has no qualifying event. A receipt
+identifies a historical record and conveys no current authority over a task.
