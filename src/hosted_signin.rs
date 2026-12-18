@@ -2053,7 +2053,9 @@ fn router(catalog: Catalog, broker: Arc<Broker>) -> Router {
             .route(
                 for_agents::LLMS_PATH,
                 get(for_agents::llms_txt).with_state(broker.clone()),
-            );
+            )
+            .route("/.well-known/security.txt", get(security_txt))
+            .route("/security.txt", get(security_txt));
         mcp.merge(actions::did_router())
             .merge(projects::browser_router(broker))
             .layer(middleware::from_fn(projects::diag_header))
@@ -2278,3 +2280,20 @@ pub(crate) async fn run(
 
 #[cfg(test)]
 mod tests;
+
+/// RFC 9116 contact for Projects, served at both the canonical and legacy paths.
+pub(super) const SECURITY_TXT: &str = "Contact: https://github.com/brittanyellich/crate-projects/security/advisories/new\n\
+Expires: 2027-12-18T00:00:00.000Z\n\
+Preferred-Languages: en\n\
+Canonical: https://project.crate.social/.well-known/security.txt\n";
+
+async fn security_txt() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+            (header::CACHE_CONTROL, "public, max-age=3600"),
+        ],
+        SECURITY_TXT,
+    )
+        .into_response()
+}
