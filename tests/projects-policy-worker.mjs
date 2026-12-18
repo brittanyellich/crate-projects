@@ -933,3 +933,21 @@ test('every public Worker response carries nosniff and Referrer-Policy', async (
     headers: { 'Referrer-Policy': 'no-referrer' } }) }) } };
   assert.equal((await worker.fetch(new Request(`https://${name}/mcp`, { method: 'POST' }), env)).headers.get('referrer-policy'), 'no-referrer');
 });
+
+test('the Worker forwards security.txt at both paths, unauthenticated', async () => {
+  const requests = [];
+  const env = { PROJECTS: { getByName: () => ({
+    fetch: async request => {
+      requests.push([request.method, new URL(request.url).pathname, request.headers.get('authorization')]);
+      return new Response('ok');
+    },
+  }) } };
+  const paths = ['/.well-known/security.txt', '/security.txt'];
+  for (const path of paths) {
+    assert.equal((await worker.fetch(new Request(`https://${name}${path}`), env)).status, 200, path);
+  }
+  assert.deepEqual(requests, paths.map(path => ['GET', path, null]));
+  for (const path of ['/.well-known/security.txt/x', '/SECURITY.txt']) {
+    assert.equal((await worker.fetch(new Request(`https://${name}${path}`), env)).status, 404, path);
+  }
+});

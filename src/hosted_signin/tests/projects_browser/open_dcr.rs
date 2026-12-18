@@ -1588,3 +1588,24 @@ async fn a_stale_cleanup_never_removes_a_concurrently_published_grant() {
     let (status, _, refreshed) = dcr.refresh(&client, token).await;
     assert_eq!(status, StatusCode::OK, "{refreshed}");
 }
+
+#[tokio::test]
+async fn security_txt_is_served_at_both_paths() {
+    let dcr = Dcr::with_key(false).await;
+    let body = "Contact: https://github.com/brittanyellich/crate-projects/security/advisories/new\n\
+Expires: 2027-12-18T00:00:00.000Z\n\
+Preferred-Languages: en\n\
+Canonical: https://project.crate.social/.well-known/security.txt\n";
+    for path in ["/.well-known/security.txt", "/security.txt"] {
+        let (status, headers, text) = dcr
+            .send(axum::extract::Request::get(path), String::new())
+            .await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        assert_eq!(
+            headers[header::CONTENT_TYPE],
+            "text/plain; charset=utf-8",
+            "{path}"
+        );
+        assert_eq!(text, body, "{path}");
+    }
+}

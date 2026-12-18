@@ -7,7 +7,7 @@ const imageKey = "active-image";
 const browserFormPaths = new Set(["/auth/human", "/auth/setup", "/auth/bootstrap"]);
 const paths = new Set([
   "/", "/healthz", "/mcp", "/projects-agent-prompt.txt", "/projects-icon.png", "/auth/human", "/auth/agent", "/auth/signout", "/auth/setup", "/auth/bootstrap",
-  "/boards", "/llms.txt", "/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp", "/.well-known/oauth-authorization-server",
+  "/boards", "/llms.txt", "/.well-known/security.txt", "/security.txt", "/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp", "/.well-known/oauth-authorization-server",
   "/oauth/atproto/client-metadata.json", "/oauth/atproto/projects-setup-metadata.json", "/oauth/atproto/callback",
   "/oauth/atproto/projects-browser-metadata.json",
   "/oauth/atproto/projects-personal-setup-metadata.json", "/oauth/atproto/projects-personal-metadata.json",
