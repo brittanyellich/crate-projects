@@ -657,9 +657,11 @@ impl ProjectsSpace {
         &self,
         rows: &[crate_projects::shared::SharedRecord],
     ) -> Result<Vec<Member>, BoardError> {
+        let removed = member_records::owner_removed(&self.space, rows);
         let mut members: BTreeMap<_, _> = self
             .roster
             .iter()
+            .filter(|(did, _)| !removed.contains(did.as_str()))
             .map(|(did, profile)| {
                 (
                     did.clone(),
@@ -691,7 +693,7 @@ impl ProjectsSpace {
                 event.change.agent_to_add().map(str::to_owned)
             });
         for did in owner_additions {
-            if !member_records::member_did(&did) {
+            if !member_records::member_did(&did) || removed.contains(&did) {
                 continue;
             }
             members.entry(did.clone()).or_insert_with(|| Member {
@@ -1230,7 +1232,12 @@ impl ProjectGrant {
     async fn access_inner(&self, board: &str, change: Option<Change>) -> Result<Value, BoardError> {
         let _transaction = self.space.transaction().lock().await;
         let rows = self.checked_records().await?;
-        if self.space.roster.contains_key(&self.actor)
+        // The legacy roster admits members the owner never decided about; an
+        // owner-written removal overrides it.
+        if self.is_owner()
+            || (self.space.roster.contains_key(&self.actor)
+                && !member_records::owner_removed(&self.space.space, &rows)
+                    .contains(self.actor.as_str()))
             || self.space.effective(&rows).contains_key(&self.actor)
         {
             return self.access_records(board, change, rows).await;
@@ -1637,6 +1644,8 @@ impl ProjectGrant {
     ) -> Result<(BoardState, usize), BoardError> {
         let space = &self.space.space;
         let members = self.space.members(&rows)?;
+        let space_admins = self.space_admins(&rows);
+        let removed = member_records::owner_removed(space, &rows);
         let mut catalog: Option<BTreeMap<String, Board>> = None;
         let mut events = Vec::new();
         let mut ignored = 0;
@@ -1669,7 +1678,12 @@ impl ProjectGrant {
             }
             events.push((event, row.repo));
         }
-        let boards = catalog.ok_or(BoardError::CatalogRequired)?;
+        let mut boards = catalog.ok_or(BoardError::CatalogRequired)?;
+        // A member the owner removed is off every board, whatever the catalog
+        // still lists, so their events fail like any non-member's.
+        for board in boards.values_mut() {
+            board.members.retain(|did| !removed.contains(did));
+        }
         if boards.is_empty()
             || boards.iter().any(|(key, board)| {
                 !key_is_safe(key)
@@ -1688,6 +1702,7 @@ impl ProjectGrant {
             boards,
             crafts: Default::default(),
             space_uri: Some(space.to_string()),
+            space_admins,
         };
         for (mut event, author) in interleave_by_time(events) {
             event
@@ -1733,16 +1748,12 @@ impl ProjectGrant {
         } else {
             Vec::new()
         };
-        // Agent guide crafts steer every agent, so only the owner and admins
-        // may change them. Replay can't tell admins from humans, so this is
-        // checked here, before the change is recorded.
-        let can_edit_agent_guide = self.role == Role::Human
-            && (self.is_owner()
-                || self
-                    .space
-                    .effective(&rows)
-                    .get(self.actor.as_str())
-                    .is_some_and(|member| member.role == MemberRole::Admin));
+        // Agent guide crafts steer every agent, so only the Space owner and
+        // effective admins may change them. The store and replay enforce the
+        // same rule from the same membership.
+        let space_admin = self.role == Role::Human
+            && (self.is_owner() || self.space_admins(&rows).contains(&self.actor));
+        let can_edit_agent_guide = space_admin;
         if change.as_ref().is_some_and(Change::edits_agent_guide) && !can_edit_agent_guide {
             return Err(BoardError::Forbidden);
         }
@@ -1767,7 +1778,7 @@ impl ProjectGrant {
         if !board.is_empty() {
             view["can_edit_agent_guide"] = json!(can_edit_agent_guide);
             // Owners and admins can act on skipped events; others get nothing.
-            if can_edit_agent_guide && ignored > 0 {
+            if space_admin && ignored > 0 {
                 view["ignored_events"] = json!(ignored);
             }
         }
@@ -1791,6 +1802,18 @@ impl ProjectGrant {
         }
         Ok(view)
     }
+    /// Effective admins: DIDs an owner-written, verified (and, if invited,
+    /// accepted) member record makes `admin` in the current records. Admin
+    /// records from anyone else never count, and a removed admin drops out.
+    fn space_admins(&self, rows: &[crate_projects::shared::SharedRecord]) -> Vec<String> {
+        self.space
+            .effective(rows)
+            .into_iter()
+            .filter(|(_, member)| member.role == MemberRole::Admin)
+            .map(|(did, _)| did)
+            .collect()
+    }
+
     async fn add_space_member(&self, did: &str) -> Result<(), BoardError> {
         if self.setup
             || !self.manage_members
@@ -1928,6 +1951,14 @@ impl ProjectGrant {
                 || members
                     .get(did)
                     .is_some_and(|existing| existing.role == MemberRole::Admin && !self.is_owner())
+                // The owner's decision about a DID (a role or a removal) wins
+                // in the member records, so an admin may not try to change it.
+                || (!self.is_owner()
+                    && rows.iter().any(|row| {
+                        row.repo == self.space.space.space_did.as_str()
+                            && row.collection == MEMBER_COLLECTION
+                            && row.rkey == did
+                    }))
             {
                 return Err(BoardError::Forbidden);
             }
@@ -2025,6 +2056,8 @@ impl ProjectGrant {
             let members = self.space.effective(&rows);
             let existing = members.get(did).ok_or(BoardError::Missing)?;
             if !member_records::may_assign(&self.space.space, &members, &self.actor, existing.role)
+                || (!self.is_owner()
+                    && existing.granted_by.as_deref() == Some(self.space.space.space_did.as_str()))
             {
                 return Err(BoardError::Forbidden);
             }
@@ -2788,6 +2821,58 @@ mod tests {
             admin_grant.put_member(agent, MemberRole::Admin, None).await,
             Err(BoardError::Forbidden)
         );
+        // Guardrails: an admin can't touch the owner, raise anyone (itself
+        // included) to admin, change or remove an admin, or override the
+        // owner's decision about a member.
+        let human = "did:plc:dddddddddddddddddddddddd";
+        owner
+            .put_member(human, MemberRole::Human, Some("Sam"))
+            .await
+            .unwrap();
+        assert_eq!(
+            admin_grant
+                .put_member(authority(), MemberRole::Human, None)
+                .await,
+            Err(BoardError::Invalid)
+        );
+        assert_eq!(
+            admin_grant.remove_member(authority()).await,
+            Err(BoardError::Forbidden)
+        );
+        for role in [MemberRole::Admin, MemberRole::Human, MemberRole::Agent] {
+            assert_eq!(
+                admin_grant.put_member(admin, role, None).await,
+                Err(BoardError::Forbidden),
+                "{role:?}"
+            );
+        }
+        assert_eq!(
+            admin_grant.remove_member(admin).await,
+            Err(BoardError::Forbidden)
+        );
+        for role in [MemberRole::Admin, MemberRole::Agent] {
+            assert_eq!(
+                admin_grant.put_member(human, role, None).await,
+                Err(BoardError::Forbidden),
+                "{role:?}"
+            );
+        }
+        assert_eq!(
+            admin_grant.remove_member(human).await,
+            Err(BoardError::Forbidden)
+        );
+        // The owner has full control of the same changes.
+        owner
+            .put_member(human, MemberRole::Admin, None)
+            .await
+            .unwrap();
+        owner
+            .put_member(human, MemberRole::Agent, None)
+            .await
+            .unwrap();
+        owner.remove_member(human).await.unwrap();
+        // Drop the guardrail section's owner writes from the PDS log.
+        pds_writes.lock().unwrap().truncate(1);
         assert_eq!(
             admin_grant
                 .put_member(agent, MemberRole::Agent, None)
@@ -2807,9 +2892,10 @@ mod tests {
             "applied"
         );
         assert_eq!(agent_grant.record_role().await.unwrap(), None);
+        // The owner's removal stands: an admin can't re-add the DID.
         assert_eq!(
             admin_grant.put_member(agent, MemberRole::Agent, None).await,
-            Ok(json!({"did":agent,"role":"agent","space_membership":"pending_owner"}))
+            Err(BoardError::Forbidden)
         );
         assert_eq!(agent_grant.record_role().await.unwrap(), None);
         assert_eq!(
@@ -2827,7 +2913,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_owner_and_admins_edit_the_agent_guide() {
+    async fn owner_and_admins_edit_the_agent_guide_on_writes_and_replay() {
         use crate_projects::shared::SharedRecord;
         let admin = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb";
         let human = "did:plc:cccccccccccccccccccccccc";
@@ -2899,6 +2985,7 @@ mod tests {
             .access("crate", Some(save(1, "runbook")))
             .await
             .unwrap();
+        // Effective admins edit the guide and role crafts like the owner.
         let saved = grant(admin)
             .access("crate", Some(save(2, "agent-role-triage")))
             .await
@@ -2913,6 +3000,138 @@ mod tests {
             saved["crafts"]["agent-guide"]["revisions"][0]["author"],
             authority()
         );
+
+        // Replay: a plain member's guide event written straight to their own
+        // repo, with a valid key and the next revision, is refused; the same
+        // event from an effective admin is honoured.
+        let guide_event = |repo: &str, revision: u64, at: &str| SharedRecord {
+            repo: repo.into(),
+            collection: COLLECTION.into(),
+            rkey: format!("crate-{revision}"),
+            verified_cid: None,
+            value: json!({"$type": COLLECTION, "event": {"board": "crate",
+                "at": at, "change": serde_json::to_value(save(revision, "agent-guide")).unwrap()}}),
+        };
+        let guide_authors = |state: &BoardState| {
+            serde_json::to_value(state).unwrap()["crafts"]["agent-guide"]["revisions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|revision| revision["author"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        let mut rows = space.fixture_records.lock().unwrap().clone().unwrap();
+        rows.push(guide_event(human, 4, "2099-01-01T10:00:00Z"));
+        rows.push(guide_event(admin, 4, "2099-01-01T11:00:00Z"));
+        let (state, ignored) = owner.replay_records(rows).unwrap();
+        assert_eq!(ignored, 1);
+        assert_eq!(guide_authors(&state), [authority(), admin]);
+
+        // Once the owner removes the admin, replay reads membership as it is
+        // now: the former admin's guide events, through the API or straight
+        // to their repo, no longer count. Nothing they wrote gains weight.
+        owner.remove_member(admin).await.unwrap();
+        let mut rows = space.fixture_records.lock().unwrap().clone().unwrap();
+        // (The catalog lists only current members, as after a board removal.)
+        for row in rows.iter_mut().filter(|row| row.rkey == "catalog") {
+            for board in row.value["catalog"].as_object_mut().unwrap().values_mut() {
+                board["members"]
+                    .as_array_mut()
+                    .unwrap()
+                    .retain(|did| did != admin);
+            }
+        }
+        rows.push(guide_event(admin, 4, "2099-01-01T11:00:00Z"));
+        let (state, _) = owner.replay_records(rows).unwrap();
+        assert!(!guide_authors(&state).iter().any(|author| author == admin));
+        let replayed = serde_json::to_value(&state).unwrap();
+        assert!(replayed["crafts"]["agent-role-triage"].is_null());
+        assert_eq!(
+            grant(admin)
+                .access("crate", Some(save(5, "agent-guide")))
+                .await,
+            Err(BoardError::Forbidden)
+        );
+    }
+
+    #[tokio::test]
+    async fn owner_removal_overrides_the_legacy_roster() {
+        use crate_projects::shared::SharedRecord;
+        let removed = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb";
+        let kept = "did:plc:cccccccccccccccccccccccc";
+        let mut roster = profile(Role::Human);
+        for (did, label) in [(removed, "Pieter"), (kept, "Sam")] {
+            roster.insert(
+                did.into(),
+                Profile {
+                    label: label.into(),
+                    role: Role::Human,
+                },
+            );
+        }
+        let space =
+            ProjectsSpace::new(authority(), "projects", "https://pds.example", roster).unwrap();
+        let uri = space.space.to_string();
+        let mut catalog = catalog_record(authority(), "Test board", None);
+        catalog["catalog"]["crate"]["members"] = json!([authority(), removed, kept]);
+        *space.fixture_records.lock().unwrap() = Some(vec![SharedRecord {
+            repo: authority().into(),
+            collection: COLLECTION.into(),
+            rkey: "catalog".into(),
+            verified_cid: None,
+            value: catalog,
+        }]);
+        let owner_policy = policy(json!({"space":uri,
+            "policy":{"$type":"com.atproto.memberspace.policy","publicRead":false,"publicWrite":false,
+            "publishPolicy":false,"publishMembers":false}}));
+        let call: Call = Arc::new(move |nsid, method, body| match nsid {
+            "com.atproto.space.getDelegationToken" => {
+                Box::pin(async { Ok(json!({"token":"fixture"})) })
+            }
+            "com.atproto.memberspace.putMembers" | "com.atproto.memberspace.removeMembers" => {
+                Box::pin(async { Ok(Value::Null) })
+            }
+            _ => owner_policy(nsid, method, body),
+        });
+        let mut owner = space
+            .bind_call(authority().into(), false, call.clone())
+            .unwrap();
+        owner.activate_owner().await.unwrap();
+        owner.manage_members = true;
+        let grant = |did: &str| space.grant(did.into(), Role::Human, false, call.clone());
+        let save = |revision: u64| -> Change {
+            serde_json::from_value(json!({
+                "revision": revision, "operation": {
+                    "action": "save_craft", "name": "runbook", "description": "Notes.",
+                    "version": "1", "body": "Follow the board."
+                }
+            }))
+            .unwrap()
+        };
+        // Both roster members start with read and write access.
+        grant(removed).access("crate", None).await.unwrap();
+        grant(removed).access("crate", Some(save(1))).await.unwrap();
+
+        owner.remove_member(removed).await.unwrap();
+        assert!(grant(removed).access("crate", None).await.is_err());
+        assert!(grant(removed).access("crate", Some(save(2))).await.is_err());
+        // Replay: an event the removed member writes straight to their repo
+        // is ignored, and the Space still replays.
+        let mut rows = space.fixture_records.lock().unwrap().clone().unwrap();
+        rows.push(SharedRecord {
+            repo: removed.into(),
+            collection: COLLECTION.into(),
+            rkey: "crate-2".into(),
+            verified_cid: None,
+            value: json!({"$type": COLLECTION, "event": {"board": "crate",
+                "at": "2099-01-01T10:00:00Z", "change": serde_json::to_value(save(2)).unwrap()}}),
+        });
+        let (state, ignored) = owner.replay_records(rows).unwrap();
+        assert!(ignored >= 1);
+        assert!(!state.members.iter().any(|member| member.did == removed));
+        // A roster member the owner never decided about keeps access.
+        grant(kept).access("crate", None).await.unwrap();
+        grant(kept).access("crate", Some(save(1))).await.unwrap();
     }
 
     #[tokio::test]

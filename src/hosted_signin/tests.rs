@@ -1016,10 +1016,10 @@ fn start_budget_recovers_after_window_and_expired_pending_entries() {
     let now = Instant::now();
     let mut store = FlowStore::default();
     for _ in 0..STARTS_PER_WINDOW {
-        assert!(store.admit_start(now));
+        assert!(store.admit_start(None, now));
     }
-    assert!(!store.admit_start(now + START_WINDOW - Duration::from_secs(1)));
-    assert!(store.admit_start(now + START_WINDOW));
+    assert!(!store.admit_start(None, now + START_WINDOW - Duration::from_secs(1)));
+    assert!(store.admit_start(None, now + START_WINDOW));
     assert_eq!(store.sign_in_starts.len(), 1);
 
     let mut store = FlowStore::default();
@@ -1051,11 +1051,11 @@ fn start_budget_recovers_after_window_and_expired_pending_entries() {
             },
         );
     }
-    assert!(!store.admit_start(now));
+    assert!(!store.admit_start(None, now));
     assert!(store.sign_in_starts.is_empty());
     store.prune();
     assert!(store.pending.is_empty());
-    assert!(store.admit_start(now));
+    assert!(store.admit_start(None, now));
 }
 
 #[test]
@@ -1083,4 +1083,82 @@ fn at_client_metadata_advertises_refresh_only_with_the_connector_key() {
     let mut rest = warmed.clone();
     rest["grant_types"] = base["grant_types"].clone();
     assert_eq!(rest, base, "only grant_types changes");
+}
+
+#[test]
+fn sign_in_starts_are_limited_per_client_address() {
+    let now = Instant::now();
+    let mut store = FlowStore::default();
+    let first = Some("203.0.113.1");
+    for _ in 0..STARTS_PER_WINDOW {
+        assert!(store.admit_start(first, now));
+    }
+    // The ninth start in the window from the same address is refused...
+    assert!(!store.admit_start(first, now + Duration::from_secs(30)));
+    // ...while another address is unaffected.
+    assert!(store.admit_start(Some("198.51.100.2"), now + Duration::from_secs(30)));
+    // The address recovers once its starts leave the window.
+    assert!(store.admit_start(first, now + START_WINDOW));
+}
+
+#[test]
+fn starts_without_an_address_share_one_strict_bucket() {
+    let now = Instant::now();
+    let mut store = FlowStore::default();
+    for _ in 0..STARTS_PER_WINDOW {
+        assert!(store.admit_start(None, now));
+    }
+    assert!(!store.admit_start(None, now));
+    assert!(store.admit_start(Some("203.0.113.1"), now));
+}
+
+#[test]
+fn client_buckets_are_pruned_and_capped() {
+    let now = Instant::now();
+    let mut store = FlowStore::default();
+    // The global backstop would refuse long before the cap, so fill the
+    // table directly the way many distinct addresses would.
+    for index in 0..START_CLIENTS {
+        store.starts_by_client.insert(
+            Some(format!("10.0.{}.{}", index / 256, index % 256)),
+            [now].into(),
+        );
+    }
+    // A new address past the cap is counted in the shared bucket.
+    for _ in 0..STARTS_PER_WINDOW {
+        assert!(store.admit_start(Some("203.0.113.9"), now));
+    }
+    assert!(!store.admit_start(Some("203.0.113.10"), now));
+    assert_eq!(store.starts_by_client.len(), START_CLIENTS + 1);
+    assert!(
+        !store
+            .starts_by_client
+            .contains_key(&Some("203.0.113.9".into()))
+    );
+    // Once the window passes, every idle bucket is dropped.
+    assert!(store.admit_start(Some("203.0.113.9"), now + START_WINDOW));
+    assert_eq!(store.starts_by_client.len(), 1);
+}
+
+#[test]
+fn the_global_backstop_and_pending_cap_stay_independent() {
+    let now = Instant::now();
+    let mut store = FlowStore::default();
+    for index in 0..GLOBAL_STARTS_PER_WINDOW {
+        assert!(store.admit_start(Some(&format!("10.1.0.{index}")), now));
+    }
+    assert!(!store.admit_start(Some("203.0.113.1"), now));
+    assert!(store.admit_start(Some("203.0.113.1"), now + START_WINDOW));
+}
+
+#[test]
+fn only_cf_connecting_ip_names_the_client() {
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert("x-forwarded-for", "198.51.100.1".parse().unwrap());
+    headers.insert("true-client-ip", "198.51.100.2".parse().unwrap());
+    assert_eq!(client_address(&headers), None);
+    headers.insert("cf-connecting-ip", "203.0.113.5".parse().unwrap());
+    assert_eq!(client_address(&headers).as_deref(), Some("203.0.113.5"));
+    headers.insert("cf-connecting-ip", "x".repeat(65).parse().unwrap());
+    assert_eq!(client_address(&headers), None);
 }

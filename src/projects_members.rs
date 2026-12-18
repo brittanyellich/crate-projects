@@ -185,6 +185,21 @@ pub fn effective_members(
     members.into_iter().take(MAX_MEMBERS).collect()
 }
 
+/// DIDs the owner has removed with a verified `removed` record. A removal
+/// overrides every other source of membership, the legacy roster included.
+pub fn owner_removed(
+    space: &SpaceUri,
+    records: &[SharedRecord],
+) -> std::collections::BTreeSet<String> {
+    records
+        .iter()
+        .filter(|record| record.repo == space.space_did.as_str())
+        .filter_map(|record| parse(space, record))
+        .filter(|value| value.role == MemberRole::Removed)
+        .map(|value| value.member)
+        .collect()
+}
+
 /// Whether `actor` may write a member record with `role` in `space`.
 pub fn may_assign(
     space: &SpaceUri,
@@ -312,6 +327,37 @@ mod tests {
         let members = effective_members(&space(), &records, &fallback);
         assert_eq!(members.keys().collect::<Vec<_>>(), [ADMIN]);
         assert!(!may_assign(&space(), &members, ADMIN, MemberRole::Removed));
+    }
+
+    /// Replayed member records written straight to an admin's repo can't
+    /// touch the owner, other admins, owner decisions, or reach above admin.
+    #[test]
+    fn admin_records_never_reach_the_owner_or_above_admin() {
+        const OTHER_ADMIN: &str = "did:plc:eeeeeeeeeeeeeeeeeeeeeeee";
+        let records = vec![
+            member(OWNER, ADMIN, "admin"),
+            member(OWNER, OTHER_ADMIN, "admin"),
+            member(OWNER, HUMAN, "human"),
+            // Self-promotion attempts, demoting or removing the owner, an
+            // "owner" role value, and overriding the owner and another admin.
+            member(ADMIN, ADMIN, "human"),
+            member(ADMIN, OWNER, "removed"),
+            member(ADMIN, OWNER, "human"),
+            member(ADMIN, AGENT, "owner"),
+            member(ADMIN, HUMAN, "removed"),
+            member(ADMIN, OTHER_ADMIN, "removed"),
+            member(ADMIN, "did:plc:dddddddddddddddddddddddd", "admin"),
+        ];
+        let members = effective_members(&space(), &records, &BTreeMap::new());
+        assert_eq!(members[ADMIN].role, MemberRole::Admin);
+        assert_eq!(members[OTHER_ADMIN].role, MemberRole::Admin);
+        assert_eq!(members[HUMAN].role, MemberRole::Human);
+        assert_eq!(members.len(), 3, "{members:?}");
+        assert!(serde_json::from_value::<MemberRole>(json!("owner")).is_err());
+        for role in [MemberRole::Admin, MemberRole::Removed] {
+            assert!(!may_assign(&space(), &members, ADMIN, role));
+            assert!(may_assign(&space(), &members, OWNER, role));
+        }
     }
 
     #[test]

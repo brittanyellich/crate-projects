@@ -1247,6 +1247,81 @@ async fn agent_guide_crafts_are_pinned_human_edited_and_served_by_role() {
     assert!(capped.contains("Call get_agent_guide for the full text."));
     assert!(!capped.contains("## Your role"));
 }
+
+#[test]
+fn store_lets_the_owner_and_admins_edit_guide_crafts() {
+    let mut crew = crew();
+    let human = crew.human.clone();
+    let owner = crew.human_did.clone();
+    let save = |revision: Value, name: &str| -> Change {
+        serde_json::from_value(json!({"revision": revision, "operation": {
+            "action": "save_craft", "name": name, "description": "Role.",
+            "version": "1", "body": "Follow the board."}}))
+        .unwrap()
+    };
+    let at = "2026-12-17T10:00:00Z";
+    let revision = crew.state.access(&human, "crate", None, at.into()).unwrap()["revision"].clone();
+    for name in ["agent-guide", "agent-role-triage"] {
+        assert_eq!(
+            crew.state.access_with_owner(
+                &human,
+                "crate",
+                Some(save(revision.clone(), name)),
+                at.into(),
+                Some("did:plc:someoneelseentirely0000"),
+            ),
+            Err(Error::Forbidden)
+        );
+    }
+    for token in [crew.agent.clone(), crew.rival.clone()] {
+        assert_eq!(
+            crew.state.access_with_owner(
+                &token,
+                "crate",
+                Some(save(revision.clone(), "agent-guide")),
+                at.into(),
+                Some(&owner),
+            ),
+            Err(Error::Forbidden)
+        );
+    }
+    let saved = crew
+        .state
+        .access_with_owner(
+            &human,
+            "crate",
+            Some(save(revision, "agent-guide")),
+            at.into(),
+            Some(&owner),
+        )
+        .unwrap();
+    assert_eq!(saved["can_edit_agent_guide"], true);
+    // The same human, as an effective admin under another owner, may edit;
+    // an agent listed as an admin still may not.
+    crew.state.space_admins = vec![crew.human_did.clone(), crew.agent_did.clone()];
+    let other = Some("did:plc:someoneelseentirely0000");
+    let revision = saved["revision"].clone();
+    assert_eq!(
+        crew.state.access_with_owner(
+            &crew.agent.clone(),
+            "crate",
+            Some(save(revision.clone(), "agent-guide")),
+            at.into(),
+            other,
+        ),
+        Err(Error::Forbidden)
+    );
+    crew.state
+        .access_with_owner(
+            &human,
+            "crate",
+            Some(save(revision, "agent-role-triage")),
+            at.into(),
+            other,
+        )
+        .unwrap();
+}
+
 struct Crew {
     state: store::State,
     human: String,

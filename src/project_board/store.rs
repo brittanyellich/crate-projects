@@ -47,6 +47,10 @@ pub(crate) struct State {
     /// Local boards have no Space, so their chat is a link only.
     #[serde(skip)]
     pub(crate) space_uri: Option<String>,
+    /// The hosted Space's effective admins, from owner-written member
+    /// records as the server reads them now. Never from a request or event.
+    #[serde(skip)]
+    pub(crate) space_admins: Vec<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -835,10 +839,18 @@ pub(crate) fn is_agent_guide_craft(name: &str) -> bool {
     name == AGENT_GUIDE_CRAFT || name.starts_with(AGENT_ROLE_PREFIX)
 }
 
-/// Guide crafts steer every agent in the Space, so only humans may change
-/// them here. Hosted Spaces narrow this further to the owner and admins.
-pub(super) fn can_edit_agent_guide(role: Role) -> bool {
-    role == Role::Human
+/// Guide crafts steer every agent in the Space, so only the owner and the
+/// Space's effective admins may change them; on local boards (no owner) any
+/// human, the same rule as profile edits. Replay passes the owner and the
+/// current admins too, so a guide event a plain member, or a since-removed
+/// admin, wrote straight to their repo is refused.
+pub(super) fn can_edit_agent_guide(
+    member: &Member,
+    owner: Option<&str>,
+    admins: &[String],
+) -> bool {
+    member.role == Role::Human
+        && owner.is_none_or(|did| did == member.did || admins.contains(&member.did))
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -1284,7 +1296,8 @@ impl State {
                     note,
                 } => {
                     if !can_edit_crafts(member.role)
-                        || (is_agent_guide_craft(&name) && !can_edit_agent_guide(member.role))
+                        || (is_agent_guide_craft(&name)
+                            && !can_edit_agent_guide(member, owner, &self.space_admins))
                     {
                         return Err(Error::Forbidden);
                     }
@@ -1330,7 +1343,8 @@ impl State {
                     note,
                 } => {
                     if !can_edit_crafts(member.role)
-                        || (is_agent_guide_craft(&name) && !can_edit_agent_guide(member.role))
+                        || (is_agent_guide_craft(&name)
+                            && !can_edit_agent_guide(member, owner, &self.space_admins))
                     {
                         return Err(Error::Forbidden);
                     }
@@ -1569,7 +1583,7 @@ impl State {
             },
             revision: board.revision,
             can_edit_crafts: can_edit_crafts(member.role),
-            can_edit_agent_guide: can_edit_agent_guide(member.role),
+            can_edit_agent_guide: can_edit_agent_guide(member, owner, &self.space_admins),
             crafts: self
                 .crafts
                 .iter()

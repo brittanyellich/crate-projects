@@ -3053,3 +3053,115 @@ async fn action_api_and_did_document_sit_beside_unchanged_routes() {
         assert_eq!(response.status(), StatusCode::OK, "{path}");
     }
 }
+
+/// Every public route, as listed by the Worker, plus the patterned ones and
+/// an unknown path, answers with nosniff and a Referrer-Policy.
+#[tokio::test]
+async fn every_route_sends_nosniff_and_a_referrer_policy() {
+    use tower::ServiceExt;
+    let fixture = Fixture::new();
+    let broker = fixture_broker(
+        fixture.directory.path(),
+        fixture.encryption.path(),
+        fixture.signing.path(),
+        fixture.pds.clone(),
+        &[DID, OTHER_DID],
+        true,
+    );
+    let app = router(Catalog::default(), broker);
+    let worker = include_str!("../../../deploy/projects/projects-worker.js");
+    let listed = worker
+        .split_once("const paths = new Set([")
+        .and_then(|(_, rest)| rest.split_once("]);"))
+        .unwrap()
+        .0;
+    let mut paths: Vec<String> = listed
+        .split('"')
+        .skip(1)
+        .step_by(2)
+        .map(str::to_owned)
+        .collect();
+    assert!(paths.len() > 20 && paths.iter().any(|path| path == "/auth/human"));
+    paths.extend(
+        [
+            "/boards/crate",
+            "/boards/crate/invitations",
+            "/api/actions/read_board",
+            "/.well-known/did.json",
+            "/auth/guide/crate/enable",
+            "/auth/members/workspace-team",
+            "/auth/policy/workspace-team",
+            "/not-a-route",
+        ]
+        .map(str::to_owned),
+    );
+    for path in &paths {
+        for method in [axum::http::Method::GET, axum::http::Method::POST] {
+            let request = axum::http::Request::builder()
+                .method(method.clone())
+                .uri(path)
+                .header("cf-connecting-ip", "203.0.113.7")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let response = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                app.clone().oneshot(request),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{method} {path} timed out"))
+            .unwrap();
+            let headers = response.headers();
+            assert_eq!(
+                headers[header::X_CONTENT_TYPE_OPTIONS],
+                "nosniff",
+                "{method} {path}"
+            );
+            assert!(
+                matches!(
+                    headers[header::REFERRER_POLICY].to_str().unwrap(),
+                    "same-origin" | "no-referrer"
+                ),
+                "{method} {path}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_ninth_sign_in_start_from_one_address_gets_429() {
+    use tower::ServiceExt;
+    let fixture = Fixture::new();
+    let broker = fixture_broker(
+        fixture.directory.path(),
+        fixture.encryption.path(),
+        fixture.signing.path(),
+        fixture.pds.clone(),
+        &[DID, OTHER_DID],
+        true,
+    );
+    let app = router(Catalog::default(), broker);
+    let start = |ip: &'static str| {
+        let app = app.clone();
+        async move {
+            app.oneshot(
+                axum::http::Request::post("/auth/human")
+                    .header(header::ORIGIN, HOST)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .header("cf-connecting-ip", ip)
+                    .body(axum::body::Body::from(format!(
+                        "account={}",
+                        url::form_urlencoded::byte_serialize(DID.as_bytes()).collect::<String>()
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status()
+        }
+    };
+    for _ in 0..8 {
+        assert_ne!(start("203.0.113.1").await, StatusCode::TOO_MANY_REQUESTS);
+    }
+    assert_eq!(start("203.0.113.1").await, StatusCode::TOO_MANY_REQUESTS);
+    assert_ne!(start("198.51.100.2").await, StatusCode::TOO_MANY_REQUESTS);
+}

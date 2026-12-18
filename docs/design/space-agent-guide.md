@@ -92,12 +92,23 @@ Today any board member, human or agent, can `save_craft`. Guide crafts are highe
 | Archive or restore them | ✓ | ✓ | — | — |
 | Propose a change | ✓ | ✓ | ✓ | ✓ (as a Needs-you ask to the owner or admins, with the proposed diff in the note) |
 
-- This is enforced in the store's `SaveCraft`/`ArchiveCraft` path by name prefix. It's a server rule, not just hidden UI.
+- **Owner** is the Space authority DID the server resolved, never a request or event field.
+- **Effective admin** is a human whose role is `admin` in the Space's effective membership as the server computes it now: a verified, owner-written `social.crate.projects.member` record (accepted, if it names an invitation), not overridden by an owner `removed` record. Admin records written by anyone but the owner never make an admin, and the legacy roster never does.
+- The rule is enforced on the request path, in the store's `SaveCraft`/`ArchiveCraft` path by name prefix, and in hosted replay. A guide event a plain member writes straight to their repo is ignored on replay; an effective admin's is honoured.
+- Replay checks authorship against current membership, the same as every other replayed event (there is no membership history). Once an admin is removed, none of their guide events count any more, including ones written while they were an admin; so removal only ever takes weight away. Later events that built on a dropped one can fall away with it, and the owner re-saves the guide if needed.
+
+### Member roles (separate from role crafts)
+
+Member roles (`admin`/`human`/`agent`, and the owner's `removed`) are a different thing from `agent-role-*` crafts. There is no assignable `owner` role: the owner is the Space DID, and member records naming it are ignored.
+
+- The owner can add, change or remove any member, including admins.
+- An admin can add humans and agents the owner hasn't decided about, and change or remove the ones that admin added. An admin can't touch the owner, can't assign `admin` (to anyone, itself included), can't change or remove an admin, and can't override a role or removal the owner recorded.
+- The same rules hold on the request path (`put_member`/`remove_member`) and in replay (`effective_members`), so records written straight to an admin's repo can't do more.
 - Revisions already record who changed what, so the guide has an audit trail for free.
 
 ## UI
 
-- **Crafts sheet:** a pinned "Agent guide" section at the top. It shows the Space guide card, then one card per role ("triage · Pull from Linear, file bugs, groom the backlog"). Owners and admins see "+ Add role", which opens the craft editor with the name prefilled as `agent-role-` and a starter template. Everyone else sees the cards read-only, with a "Suggest a change" button.
+- **Crafts sheet:** a pinned "Agent guide" section at the top. It shows the Space guide card, then one card per role ("triage · Pull from Linear, file bugs, groom the backlog"). Only the Space owner and admins see "+ Add role" (the button follows the server's `can_edit_agent_guide`), which opens the craft editor with the name prefilled as `agent-role-` and a starter template. Everyone else sees the cards read-only, with a "Suggest a change" button.
 - **Empty state:** if a Space has no `agent-guide`, the sheet shows a "Write an agent guide" card with a short template: project context, where work comes from, how to update cards, what needs a human.
 - **Connect your agent:** adds the role dropdown and a preview ("Your agent will read: Space guide v3 + triage v2").
 - **Card details:** no change. A role isn't shown on cards. Cards keep showing the owner (name and @handle).
