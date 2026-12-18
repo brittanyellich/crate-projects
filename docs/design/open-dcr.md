@@ -56,6 +56,16 @@ differences. Section 1 describes `main` before #78; line numbers are from then.
 
 ### Atmosphere MCP (atmosphere-mcp `codex/hosted-do` @ c8ae93c, PR #7)
 
+> Retired 2026-12-18: the shared Atmosphere MCP was retired (atmosphere-mcp#21).
+> Kept as prior art for the DCR choices below; Projects never depended on it.
+>
+> Existing private guide-pointer records (`at.agentapps.space.guide`, rkey
+> `self`, in the Space authority's repo) are left untouched: nothing deletes or
+> migrates them, and Projects now ignores them. A public `listRecords` that
+> returns 0 does not prove there are no private pointers; their actual count
+> and state were not verified. The platform has confirmed `mcp.agentapps.at`
+> is detached (no custom-domain match, NXDOMAIN).
+
 - `register()` (`src/hosted/oauth.js:36-42`) accepts HTTPS or loopback
   (`:130-134`, including `localhost`) with no fragment. Authorize matches
   exactly (`:48`) and requires S256 (`:57`). The redirect is bound to the code

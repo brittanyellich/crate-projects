@@ -642,72 +642,29 @@ test('diagnostic logs name fixed routes and never echo the path', async () => {
       for (const secret of [did, 'did:', ...secrets]) assert(!logs[0].includes(secret), logs[0]);
     }
   }
-  for (const [path, route, method] of [['/boards', 'boards'], ['/mcp', 'mcp'], ['/oauth/atproto/callback', 'callback'],
-    ['/api/actions/read_board', 'action_api', 'POST'], ['/auth/guide/secret-board/enable', 'guide_consent', 'POST'],
-    [`/oauth/atproto/projects-guide/${did}/secret-key`, 'guide_metadata'], ['/.well-known/did.json', 'did_document']]) {
+  for (const [path, route, method] of [['/boards', 'boards'], ['/mcp', 'mcp'], ['/oauth/atproto/callback', 'callback']]) {
     const { logs } = await proxy(valid, path, method);
     assert.equal(JSON.parse(logs[0]).route, route);
     for (const secret of ['secret-board', 'secret-key', did]) assert(!logs[0].includes(secret), logs[0]);
   }
 });
 
-test('one-use jti slots insert once, expire, clean up in bounded batches, and fail closed', async () => {
-  const records = new Map();
-  const ctx = context(records);
-  let object = new ProjectsContainer(ctx, {});
-  const env = { PROJECTS: { getByName: () => object } };
-  const internal = new ProjectsPolicyStore(env);
-  const hash = 'a'.repeat(43);
-  const now = Math.floor(Date.now() / 1000);
-  const claim = (key, exp, method = 'POST') => internal.fetch(new Request(
-    `http://projects-policy-store.internal/jti/${key}`, { method, headers: { 'x-jti-exp': String(exp) } }));
-  assert.equal((await claim(hash, now + 60)).status, 201);
-  object = new ProjectsContainer(ctx, {}); // restart: same storage
-  assert.equal((await claim(hash, now + 60)).status, 409);
-  assert.equal((await claim(hash, now + 60, 'GET')).status, 405);
-  assert.equal((await claim(hash, now - 1)).status, 400);
-  assert.equal((await claim(hash, now + 601)).status, 400);
-  assert.equal((await claim('short', now + 60)).status, 404);
-  for (const value of records.keys()) assert.ok(!value.includes('eyJ'), 'no token material is stored');
-
-  // Expired rows are refused by exp upstream and removed at most 50 per insert.
-  records.clear();
-  for (let i = 0; i < 120; i++) await object.claimJti(String(i).padStart(43, 'x'), now + 10, now);
-  assert.equal(records.get('projects-jti-count-v1'), 120);
-  assert.equal(await object.claimJti('n'.repeat(43), now + 100, now + 20), 'created');
-  assert.equal(records.get('projects-jti-count-v1'), 71);
-  assert.equal(await object.claimJti('m'.repeat(43), now + 100, now + 20), 'created');
-  assert.equal(records.get('projects-jti-count-v1'), 22);
-
-  // Full of live ids: refuse rather than forget one.
-  records.clear();
-  records.set('projects-jti-count-v1', 10_000);
-  assert.equal(await object.claimJti(hash, now + 60, now), 'full');
-  assert.equal((await claim(hash, now + 60)).status, 503);
-  object = { claimJti: async () => { throw new Error('storage down'); } };
-  assert.equal((await claim(hash, now + 60)).status, 503);
-});
-
-test('the Worker forwards only the exact action API, DID document and guide consent routes', async () => {
+test('the retired action API, DID document, guide consent and jti routes are not forwarded', async () => {
   const seen = [];
   const env = { PROJECTS: { getByName: () => ({
     fetch: async request => { seen.push(`${request.method} ${new URL(request.url).pathname}`); return new Response(null, { status: 204 }); },
   }) } };
   const send = (method, path) => worker.fetch(new Request(`https://${name}${path}`, { method }), env);
-  const allowed = [
+  for (const [method, path] of [
     ['POST', '/api/actions/list_members'], ['GET', '/.well-known/did.json'],
     ['POST', '/auth/guide/crate/enable'], ['POST', '/auth/guide/workspace-x/disable'],
     ['GET', `/oauth/atproto/projects-guide/did:plc:${'a'.repeat(24)}/projects`],
-  ];
-  for (const [method, path] of allowed) assert.equal((await send(method, path)).status, 204, path);
-  const refused = [
-    ['GET', '/api/actions/list_members'], ['POST', '/api/actions/Claim'], ['POST', '/api/actions/a/b'],
-    ['POST', `/api/actions/${'a'.repeat(41)}`], ['POST', '/api/actions/'], ['POST', '/.well-known/did.json'],
-    ['GET', '/auth/guide/crate/enable'], ['POST', '/auth/guide/crate/toggle'], ['POST', '/auth/guide/crate'],
-    ['GET', '/oauth/atproto/projects-guide/did:web:x/projects'],
-  ];
-  for (const [method, path] of refused) assert.equal((await send(method, path)).status, 404, `${method} ${path}`);
-  assert.deepEqual(seen, allowed.map(([m, p]) => `${m} ${p}`));
+  ]) assert.equal((await send(method, path)).status, 404, `${method} ${path}`);
+  assert.deepEqual(seen, []);
+  const internal = new ProjectsPolicyStore({ PROJECTS: { getByName: () => ({}) } });
+  const jti = await internal.fetch(new Request(`http://projects-policy-store.internal/jti/${'a'.repeat(43)}`,
+    { method: 'POST', headers: { 'x-jti-exp': String(Math.floor(Date.now() / 1000) + 60) } }));
+  assert.equal(jti.status, 404);
 });
 
 test('OAuth routes log one fixed line with nothing from the URL, headers or body', async () => {
@@ -906,9 +863,6 @@ test('every public Worker response carries nosniff and Referrer-Policy', async (
   const dynamic = [
     ['GET', '/boards/crate'],
     ['GET', '/boards/crate/invitations'],
-    ['POST', '/api/actions/read_board'],
-    ['GET', '/.well-known/did.json'],
-    ['POST', '/auth/guide/crate/enable'],
     ['POST', '/auth/members/workspace-team'],
   ];
   const routes = [...listed.flatMap(path => [['GET', path], ['POST', path]]), ...dynamic, ['GET', '/not-a-route']];

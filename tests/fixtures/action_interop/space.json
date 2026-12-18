@@ -1,9 +1,0 @@
-{
-  "space": "at:space/did:plc:e6eikd2luyy7fl3p2lkrj6oq/social.crate.projects.boardSpace/interop60board",
-  "owner": "did:plc:e6eikd2luyy7fl3p2lkrj6oq",
-  "skey": "interop60board",
-  "authority_aud": "did:plc:e6eikd2luyy7fl3p2lkrj6oq#atproto_pds",
-  "app_aud": "did:web:project.crate.social#crate_projects",
-  "origin": "https://project.crate.social",
-  "now": 1800000000
-}

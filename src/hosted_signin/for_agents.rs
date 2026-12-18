@@ -48,8 +48,7 @@ fn rule_lines() -> Vec<String> {
 
 struct ErrorRow {
     status: u16,
-    /// The app-native code Projects returns (action API `error` field, or the
-    /// OAuth `error` on /oauth/*).
+    /// The app-native code Projects returns (the OAuth `error` on /oauth/*).
     code: Option<&'static str>,
     meaning: &'static str,
     action: &'static str,
@@ -57,8 +56,8 @@ struct ErrorRow {
     retry_after: bool,
 }
 
-/// What each status means in Projects. Codes: `actions.rs` `board_failure`
-/// (forbidden, conflict); `hosted_signin.rs` `sign_in_busy`, `dcr.rs`
+/// What each status means in Projects. Codes: `hosted_signin.rs`
+/// `sign_in_busy`, `dcr.rs`
 /// (429 temporarily_unavailable with Retry-After) and
 /// `connector_renewal_failure` (503 with Retry-After).
 const ERRORS: [ErrorRow; 5] = [
@@ -71,14 +70,14 @@ const ERRORS: [ErrorRow; 5] = [
     },
     ErrorRow {
         status: 403,
-        code: Some("forbidden"),
+        code: None,
         meaning: "signed in, but this account can't do that here, for example because it isn't a member of the Space",
         action: "asking again won't help; ask the Space owner for access",
         retry_after: false,
     },
     ErrorRow {
         status: 409,
-        code: Some("conflict"),
+        code: None,
         meaning: "the board changed since you last read it",
         action: "re-read the board, then decide again; never resend the same write blindly",
         retry_after: false,
@@ -347,8 +346,8 @@ mod tests {
         )));
         assert!(text.contains("at `https://project.crate.social/oauth/register`. If a stored client ID is refused (`invalid_client`)"));
         assert!(text.contains("- First call: `get_agent_guide`: it "));
-        assert!(text.contains("- 403 `forbidden`: "));
-        assert!(text.contains("- 409 `conflict`: "));
+        assert!(text.contains("- 403: "));
+        assert!(text.contains("- 409: "));
         assert!(text.ends_with("- [Agent docs](<https://project.crate.social/auth/agent>)\n"));
         assert!(text.contains(REREAD_RULE));
         assert!(!text.contains(UNKNOWN_QUERY_RULE));

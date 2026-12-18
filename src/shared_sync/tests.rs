@@ -1120,3 +1120,11 @@ async fn bound_authority_exchanges_the_credential_with_the_actor_pds_only() {
         server.abort();
     }
 }
+
+#[test]
+fn only_projects_records_are_kept_and_the_retired_guide_pointer_is_skipped() {
+    assert!(kept("social.crate.projects.event", "crate-1"));
+    assert!(kept("social.crate.projects.member", "x"));
+    assert!(!kept("at.agentapps.space.guide", "self"));
+    assert!(!kept("app.bsky.feed.post", "self"));
+}

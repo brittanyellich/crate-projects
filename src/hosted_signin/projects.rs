@@ -44,10 +44,6 @@ pub(super) const MEMBERS_TARGET: &str = "projects-space-members";
 const OWNED_MEMBERS_METADATA: &str = "/oauth/atproto/projects-owned-members";
 pub(super) const MEMBERS_METADATA: &str = "/oauth/atproto/projects-members-metadata.json";
 pub(super) const POLICY_TARGET: &str = "projects-policy";
-/// One-time owner consent to turn agents on or off for a board's Space:
-/// `projects-guide:<enable|disable>:<board>`.
-const GUIDE_TARGET_PREFIX: &str = "projects-guide:";
-const GUIDE_METADATA: &str = "/oauth/atproto/projects-guide";
 pub(super) const POLICY_METADATA: &str = "/oauth/atproto/projects-policy-metadata.json";
 pub(super) const SPACES_METADATA: &str = "/oauth/atproto/projects-spaces-metadata.json";
 pub(super) const CREATE_SPACE_METADATA: &str = "/oauth/atproto/projects-create-space-metadata.json";
@@ -356,10 +352,6 @@ impl<T: atrium_xrpc::HttpClient + Clone + Send + Sync + 'static> Upstream for Pr
             .map(|(_, slot)| slot)
     }
 
-    fn projects_configured_space(&self) -> Option<Arc<ProjectsSpace>> {
-        Some(self.space.clone())
-    }
-
     fn projects_policy_slot(&self) -> Option<Slot> {
         self.policy_slot.clone()
     }
@@ -426,65 +418,6 @@ impl<T: atrium_xrpc::HttpClient + Clone + Send + Sync + 'static> Upstream for Pr
             )
             .ok()
             .map(|client| client.metadata())
-    }
-
-    fn projects_guide_metadata(&self, authority: &str, key: &str) -> Option<Value> {
-        let space = guide_space_uri(&self.space, authority, key)?;
-        guide_client(self.upstream.clone(), &space)
-            .ok()
-            .map(|client| client.metadata())
-    }
-
-    fn start_projects_guide(
-        &self,
-        account: String,
-        space: Arc<ProjectsSpace>,
-        enable: bool,
-    ) -> LoginResult<UpstreamFlow> {
-        let upstream = self.upstream.clone();
-        Box::pin(async move {
-            let did = upstream.resolve_selected_account(&account).await?;
-            if did.as_str() != space.space.space_did.as_str() {
-                return Err(());
-            }
-            let client = guide_client(upstream, &space.space)?;
-            // An in-memory session store: nothing outlives the callback.
-            let txn = tokio::spawn(
-                client
-                    .for_projects_did(did.clone())
-                    .begin_projects_session(),
-            )
-            .await
-            .map_err(|_| ())??;
-            Ok(UpstreamFlow {
-                did: did.as_str().into(),
-                authorize: txn.authorize,
-                state: txn.state,
-                issuer: txn.issuer,
-                finish: Box::new(move |params| {
-                    Box::pin(async move {
-                        let (did, session) = (txn.finish)(params).await?;
-                        let grant = space.guide_grant(did.clone(), session)?;
-                        let pointer = enable.then(|| {
-                            let now = chrono::Utc::now()
-                                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-                            super::actions::guide_pointer(&now)
-                        });
-                        grant.set_guide(pointer).await.map_err(|_| ())?;
-                        Ok(VerifiedLogin {
-                            did,
-                            goals: None,
-                            weekly: None,
-                            weekly_setup: None,
-                            project: Some(grant),
-                            rhythms: None,
-                            weekly_session: None,
-                            rhythm_agent: None,
-                        })
-                    })
-                }),
-            })
-        })
     }
 
     fn projects_personal_metadata(&self, setup: bool) -> Option<Value> {
@@ -938,14 +871,6 @@ pub(super) fn connector_board(query: &str) -> Option<String> {
         .find(|(key, _)| key == "board")
         .map(|(_, board)| board.into_owned())
         .filter(|board| !board.is_empty() && board.len() <= 512)
-}
-
-/// The instructions an agent gets when it connects with this query string.
-#[cfg(test)]
-pub(super) async fn connect_instructions(grant: ProjectGrant, query: &str) -> String {
-    Tools::handler_for(Some(grant), connector_role(query), connector_board(query))
-        .instructions()
-        .await
 }
 
 impl ServerHandler for Tools {
@@ -2308,16 +2233,6 @@ async fn browser_access(
                             && grant.actor == broker.operator
                             && !key.starts_with("workspace-"))
                 );
-                if grant.is_owner() && !key.is_empty() && ProjectGrant::parse_shared(key).is_none()
-                {
-                    let enabled = grant.agents_enabled(key).await.unwrap_or(false);
-                    view["agents_toggle_path"] = json!(format!(
-                        "/auth/guide/{}/{}",
-                        urlencoding_path(key),
-                        if enabled { "disable" } else { "enable" }
-                    ));
-                    view["agents_enabled"] = json!(enabled);
-                }
                 if owned {
                     view["workspace_policy_path"] = json!(format!("/auth/policy/{key}"));
                     if grant.managed_workspace_key().is_none() {
@@ -2343,55 +2258,6 @@ async fn browser_access(
         Err(error) => Err(error),
     };
     web_result(result).into_response()
-}
-
-fn urlencoding_path(key: &str) -> String {
-    url::form_urlencoded::byte_serialize(key.as_bytes()).collect()
-}
-
-/// Owner-only: starts the one-time consent that turns agents on or off for
-/// a board's Space. The callback writes or deletes the guide pointer.
-async fn authorize_guide(
-    State(broker): State<Arc<Broker>>,
-    RoutePath((key, toggle)): RoutePath<(String, String)>,
-    headers: HeaderMap,
-) -> Response {
-    if !same_origin(&broker, &headers) {
-        return error(StatusCode::FORBIDDEN, "origin_mismatch");
-    }
-    let enable = match toggle.as_str() {
-        "enable" => true,
-        "disable" => false,
-        _ => return StatusCode::NOT_FOUND.into_response(),
-    };
-    let Ok(project) = session(&broker, &headers).await else {
-        return error(StatusCode::UNAUTHORIZED, "access_denied");
-    };
-    let Ok(space) = project.guide_space(&key) else {
-        return error(StatusCode::FORBIDDEN, "access_denied");
-    };
-    let goal = format!(
-        "{GUIDE_TARGET_PREFIX}{}:{key}",
-        if enable { "enable" } else { "disable" }
-    );
-    start_authorization_with_space(
-        &broker,
-        browser_request(project.actor, &goal, broker.resource.as_str()),
-        None,
-        Some(space),
-    )
-    .await
-}
-
-async fn guide_metadata(
-    State(broker): State<Arc<Broker>>,
-    RoutePath((authority, key)): RoutePath<(String, String)>,
-) -> Response {
-    broker
-        .upstream
-        .projects_guide_metadata(&authority, &key)
-        .map(json_response)
-        .unwrap_or_else(|| StatusCode::NOT_FOUND.into_response())
 }
 
 async fn boards(State(broker): State<Arc<Broker>>, headers: HeaderMap) -> Response {
@@ -2668,11 +2534,6 @@ pub(super) fn browser_router(broker: Arc<Broker>) -> Router {
         .route("/boards", get(boards))
         .route("/boards/{board}", get(board).post(write))
         .route("/boards/{board}/invitations", post(issue_invitation))
-        .route("/auth/guide/{board}/{toggle}", post(authorize_guide))
-        .route(
-            &format!("{GUIDE_METADATA}/{{authority}}/{{key}}"),
-            get(guide_metadata),
-        )
         .route("/members", get(list_members).post(put_member))
         .route("/spaces/mine", get(my_spaces))
         .route("/spaces/accept", post(accept_space))
@@ -2718,54 +2579,6 @@ fn invited_workspace<T: atrium_xrpc::HttpClient + Clone + Send + Sync + 'static>
     let (policy, slot) = workspace_policy(upstream.clone(), &space)?;
     install_policy_restore(&space, policy, slot).map_err(|_| ())?;
     Ok(space)
-}
-
-/// The guide consent's Space: the configured Space, or one of the
-/// authority's owned `workspace-*` Spaces. Never `authority=self` or `skey=*`.
-fn guide_space_uri(
-    configured: &ProjectsSpace,
-    authority: &str,
-    key: &str,
-) -> Option<atproto_space::SpaceUri> {
-    if authority == configured.space.space_did.as_str()
-        && key == configured.space.space_key.as_str()
-    {
-        return Some(configured.space.clone());
-    }
-    ProjectsSpace::owned_uri(authority, key).ok()
-}
-
-fn guide_client<T: atrium_xrpc::HttpClient + Clone + Send + Sync + 'static>(
-    upstream: pds::PdsLogin<T>,
-    space: &atproto_space::SpaceUri,
-) -> Result<pds::PdsLogin<T>, ()> {
-    upstream.with_projects_client(
-        &format!("{GUIDE_METADATA}/{}/{}", space.space_did, space.space_key),
-        "Projects agents",
-        ProjectsSpace::guide_scope_for(space),
-    )
-}
-
-/// `(enable, board)` for a guide consent goal.
-pub(super) fn guide_goal(goal: Option<&str>) -> Option<(bool, &str)> {
-    let (toggle, board) = goal?.strip_prefix(GUIDE_TARGET_PREFIX)?.split_once(':')?;
-    match toggle {
-        "enable" => Some((true, board)),
-        "disable" => Some((false, board)),
-        _ => None,
-    }
-}
-
-/// After the guide consent's callback wrote or deleted the pointer: back to
-/// the board's People settings, which reads the new state.
-pub(super) fn complete_guide(broker: &Broker, board: &str, enable: bool) -> Response {
-    let location = format!(
-        "{}/?space={}&settings=agents&shared_agents={}",
-        broker.issuer,
-        urlencoding_path(board),
-        if enable { "on" } else { "off" }
-    );
-    redirect(&location, cookie("", 0))
 }
 
 /// The configured Space's agent client with a refresh grant, for connectors;
