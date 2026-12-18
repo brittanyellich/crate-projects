@@ -185,6 +185,21 @@ pub fn effective_members(
     members.into_iter().take(MAX_MEMBERS).collect()
 }
 
+/// DIDs the owner has removed with a verified `removed` record. A removal
+/// overrides every other source of membership, the legacy roster included.
+pub fn owner_removed(
+    space: &SpaceUri,
+    records: &[SharedRecord],
+) -> std::collections::BTreeSet<String> {
+    records
+        .iter()
+        .filter(|record| record.repo == space.space_did.as_str())
+        .filter_map(|record| parse(space, record))
+        .filter(|value| value.role == MemberRole::Removed)
+        .map(|value| value.member)
+        .collect()
+}
+
 /// Whether `actor` may write a member record with `role` in `space`.
 pub fn may_assign(
     space: &SpaceUri,
