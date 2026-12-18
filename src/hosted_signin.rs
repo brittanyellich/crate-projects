@@ -74,7 +74,6 @@ use crate::{
     mcp::Catalog,
 };
 
-mod actions;
 mod dcr;
 pub(crate) mod for_agents;
 mod goal_page;
@@ -240,10 +239,6 @@ trait Upstream: Send + Sync {
     fn projects_policy_slot(&self) -> Option<projects_sessions::Slot> {
         None
     }
-    /// The configured Projects Space, for action API lookups.
-    fn projects_configured_space(&self) -> Option<Arc<projects_space::ProjectsSpace>> {
-        None
-    }
     fn start_projects_policy(
         &self,
         _: String,
@@ -259,17 +254,6 @@ trait Upstream: Send + Sync {
     }
     fn projects_owned_members_metadata(&self, _: &str, _: &str) -> Option<Value> {
         None
-    }
-    fn projects_guide_metadata(&self, _: &str, _: &str) -> Option<Value> {
-        None
-    }
-    fn start_projects_guide(
-        &self,
-        _: String,
-        _: Arc<projects_space::ProjectsSpace>,
-        _: bool,
-    ) -> LoginResult<UpstreamFlow> {
-        Box::pin(async { Err(()) })
     }
     fn projects_members_metadata(&self) -> Option<Value> {
         None
@@ -872,22 +856,6 @@ async fn start_flow(
         }
         (true, Some(account))
             if broker.scope == projects::SCOPE
-                && projects::guide_goal(request.browser_goal.as_deref()).is_some() =>
-        {
-            let enable = projects::guide_goal(request.browser_goal.as_deref())
-                .is_some_and(|(enable, _)| enable);
-            match member_space {
-                Some(space) => {
-                    broker
-                        .upstream
-                        .start_projects_guide(account.clone(), space, enable)
-                        .await
-                }
-                None => Err(()),
-            }
-        }
-        (true, Some(account))
-            if broker.scope == projects::SCOPE
                 && request.browser_goal.as_deref() == Some(projects::MEMBERS_TARGET) =>
         {
             broker
@@ -1127,13 +1095,6 @@ async fn callback(
         || pending.expires <= Instant::now()
     {
         return error(StatusCode::FORBIDDEN, "access_denied");
-    }
-    if broker.scope == projects::SCOPE
-        && let Some((enable, board)) = projects::guide_goal(pending.request.browser_goal.as_deref())
-    {
-        // The callback already wrote or deleted the pointer; the one-time
-        // session is dropped with `login`.
-        return projects::complete_guide(&broker, board, enable);
     }
     if let Some(draft) = pending.draft {
         return projects::complete_space_creation(&broker, login, &draft).await;
@@ -2104,16 +2065,6 @@ fn routes(catalog: Catalog, broker: Arc<Broker>) -> Router {
         mcp
     };
     if scope == projects::SCOPE {
-        let mcp = match broker.upstream.projects_configured_space() {
-            Some(configured) => match action_router(configured) {
-                Ok(actions) => mcp.merge(actions),
-                Err(error) => {
-                    eprintln!("projects: action API unavailable: {error}");
-                    mcp
-                }
-            },
-            None => mcp,
-        };
         // RFC 9728 root form, the same document as METADATA_PATH. Projects only,
         // so other connectors keep their discovery surface unchanged.
         let mcp = mcp
@@ -2127,8 +2078,7 @@ fn routes(catalog: Catalog, broker: Arc<Broker>) -> Router {
             )
             .route("/.well-known/security.txt", get(security_txt))
             .route("/security.txt", get(security_txt));
-        mcp.merge(actions::did_router())
-            .merge(projects::browser_router(broker))
+        mcp.merge(projects::browser_router(broker))
             .layer(middleware::from_fn(projects::diag_header))
     } else if scope == private::SCOPE {
         mcp.merge(goal_page::router(broker))
@@ -2142,24 +2092,6 @@ fn routes(catalog: Catalog, broker: Arc<Broker>) -> Router {
     } else {
         mcp
     }
-}
-
-/// The action API router. It holds only the configured Space and a token
-/// verifier: no broker, so no OAuth client allowlist or session is reachable.
-fn action_router(configured: Arc<projects_space::ProjectsSpace>) -> Result<Router, String> {
-    let plc = configured
-        .plc
-        .clone()
-        .unwrap_or_else(|| Url::parse("https://plc.directory/").expect("valid PLC URL"));
-    let resolver = actions::HttpResolver::new(plc)?;
-    Ok(actions::router(actions::ActionState {
-        verifier: Arc::new(actions::Verifier::new(
-            Box::new(resolver),
-            Arc::new(actions::WorkerReplayStore::new()?),
-        )),
-        spaces: Arc::new(move |uri| configured.action_space(uri)),
-        clock: chrono::Utc::now,
-    }))
 }
 
 pub(crate) fn weekly_preview_scope(

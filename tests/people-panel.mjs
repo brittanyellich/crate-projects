@@ -97,15 +97,8 @@ test('Connect an agent fills the role into hosted and local setup commands', () 
   assert.ok(page.includes("connect.id = 'people-connect-agent';"));
 });
 
-test('Enable agents is an owner-only switch that starts the one-time consent', () => {
-  const start = page.indexOf('function renderEnableAgents(');
-  const body = page.slice(start, page.indexOf('\n  }\n', start));
-  assert.ok(start > 0);
-  assert.match(body, /typeof snapshot\.agents_toggle_path !== 'string'\) return;/);
-  assert.match(body, /form\.method = 'post';/);
-  assert.match(body, /form\.action = snapshot\.agents_toggle_path;/);
-  assert.doesNotMatch(body, /disabled/);
-  assert.match(body, /setAttribute\('role', 'switch'\)/);
-  assert.doesNotMatch(body, /did:/);
-  assert.match(page, /renderEnableAgents\(add\(parent, 'div'\), snapshot\);/);
+test('the retired Enable agents switch is gone', () => {
+  for (const gone of ['renderEnableAgents', 'agents_toggle_path', 'agents_enabled', 'Enable agents', '/auth/guide/']) {
+    assert.ok(!page.includes(gone), gone);
+  }
 });

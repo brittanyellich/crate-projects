@@ -46,12 +46,11 @@ pub fn authority_response(status: u16) -> Result<(), String> {
 }
 
 const PROJECTS_PREFIX: &str = "social.crate.projects.";
-/// The Space's agent guide pointer is also kept: the action API checks it
-/// in the verified rows to know agents are enabled.
-const GUIDE_POINTER: (&str, &str) = ("at.agentapps.space.guide", "self");
 
-fn kept(collection: &str, rkey: &str) -> bool {
-    collection.starts_with(PROJECTS_PREFIX) || (collection, rkey) == GUIDE_POINTER
+/// Only Projects records are kept. Other collections, such as the retired
+/// `at.agentapps.space.guide` pointer, are skipped and never deleted.
+fn kept(collection: &str, _rkey: &str) -> bool {
+    collection.starts_with(PROJECTS_PREFIX)
 }
 const MAX_CACHED_REPOS: usize = 4096;
 
@@ -299,9 +298,9 @@ impl SharedSync {
                 Class::for_status(status),
                 "authorizeSpaceSync",
             );
-            return Err(authority_response(status).err().unwrap_or_else(|| {
-                "unexpected shared Spaces server response".into()
-            }));
+            return Err(authority_response(status)
+                .err()
+                .unwrap_or_else(|| "unexpected shared Spaces server response".into()));
         }
         let decode = |message: &'static str| {
             diag_fail(

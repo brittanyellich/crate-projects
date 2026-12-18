@@ -2983,7 +2983,7 @@ async fn declined_workspace_policy_consent_returns_to_that_workspace() {
 }
 
 #[tokio::test]
-async fn action_api_and_did_document_sit_beside_unchanged_routes() {
+async fn retired_atmosphere_routes_are_gone_and_others_unchanged() {
     use tower::ServiceExt;
     let fixture = Fixture::new();
     let broker = fixture_broker(
@@ -2999,38 +2999,35 @@ async fn action_api_and_did_document_sit_beside_unchanged_routes() {
         let app = app.clone();
         async move { app.oneshot(request).await.unwrap() }
     };
-    let did = send(
-        axum::http::Request::get("/.well-known/did.json")
-            .body(axum::body::Body::empty())
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(did.status(), StatusCode::OK);
-    // No OAuth client, no Projects session: only the service-auth token decides.
-    let action = send(
-        axum::http::Request::post("/api/actions/read_board")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(axum::body::Body::from(
-                json!({"space": "x", "input": {}}).to_string(),
-            ))
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(action.status(), StatusCode::UNAUTHORIZED);
-    let body = axum::body::to_bytes(action.into_body(), 1 << 16)
-        .await
-        .unwrap();
-    assert_eq!(
-        serde_json::from_slice::<Value>(&body).unwrap()["error"],
-        "unauthorized"
-    );
-    let unknown = send(
-        axum::http::Request::post("/api/actions/delete_board")
-            .body(axum::body::Body::empty())
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+    // The action API, service DID and guide-pointer consent were retired.
+    for (method, path) in [
+        ("GET", "/.well-known/did.json"),
+        ("POST", "/api/actions/read_board"),
+        ("POST", "/auth/guide/crate/enable"),
+        ("POST", "/auth/guide/crate/disable"),
+        (
+            "GET",
+            &format!("/oauth/atproto/projects-guide/{DID}/projects") as &str,
+        ),
+    ] {
+        let response = send(
+            axum::http::Request::builder()
+                .method(method)
+                .uri(path)
+                .header(header::ORIGIN, HOST)
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert!(
+            matches!(
+                response.status(),
+                StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+            ),
+            "{method} {path}: {}",
+            response.status()
+        );
+    }
     // Existing routes keep their behavior.
     let mcp = send(
         axum::http::Request::post("/mcp")
@@ -3086,9 +3083,6 @@ async fn every_route_sends_nosniff_and_a_referrer_policy() {
         [
             "/boards/crate",
             "/boards/crate/invitations",
-            "/api/actions/read_board",
-            "/.well-known/did.json",
-            "/auth/guide/crate/enable",
             "/auth/members/workspace-team",
             "/auth/policy/workspace-team",
             "/not-a-route",
