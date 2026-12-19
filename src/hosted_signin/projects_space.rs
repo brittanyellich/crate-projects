@@ -1457,6 +1457,16 @@ impl ProjectGrant {
         &self,
         rows: Vec<crate_projects::shared::SharedRecord>,
     ) -> Result<(BoardState, usize), BoardError> {
+        self.replay_with_receipt(rows, None)
+            .map(|(state, ignored, _)| (state, ignored))
+    }
+
+    fn replay_with_receipt(
+        &self,
+        rows: Vec<crate_projects::shared::SharedRecord>,
+        selected: Option<&str>,
+    ) -> Result<(BoardState, usize, Option<Value>), BoardError> {
+        let mut receipt = None;
         let space = &self.space.space;
         let members = self.space.members(&rows)?;
         let space_admins = self.space_admins(&rows);
@@ -1491,7 +1501,7 @@ impl ProjectGrant {
                 ignore(&row.repo, &row.rkey, "record key does not match the event");
                 continue;
             }
-            events.push((event, row.repo));
+            events.push((event, (row.repo, row.verified_cid)));
         }
         let mut boards = catalog.ok_or(BoardError::CatalogRequired)?;
         // A member the owner removed is off every board, whatever the catalog
@@ -1519,22 +1529,31 @@ impl ProjectGrant {
             space_uri: Some(space.to_string()),
             space_admins,
         };
-        for (mut event, author) in interleave_by_time(events) {
+        for (mut event, (author, cid)) in interleave_by_time(events) {
             event
                 .change
                 .drop_foreign_chat_room(state.space_uri.as_deref());
             let rkey = format!("{}-{}", event.board, event.change.revision);
-            if let Err(error) = state.replay_change(
+            match state.replay_change(
                 &author,
                 &event.board,
                 event.change,
                 event.at,
                 Some(&space.space_did),
             ) {
-                ignore(&author, &rkey, &format!("rejected by the board: {error:?}"));
+                Err(error) => ignore(&author, &rkey, &format!("rejected by the board: {error:?}")),
+                Ok(true) if author == self.actor && selected == Some(event.board.as_str()) => {
+                    if let Some(cid) = cid {
+                        let uri = RecordUri::new(space.clone(), author, COLLECTION.into(), rkey);
+                        receipt = Some(json!({
+                            "board": event.board, "uri": uri.to_string(), "cid": cid.as_ref().to_string()
+                        }));
+                    }
+                }
+                Ok(_) => {}
             }
         }
-        Ok((state, ignored))
+        Ok((state, ignored, receipt))
     }
 
     async fn access_records(
@@ -1572,7 +1591,8 @@ impl ProjectGrant {
         if change.as_ref().is_some_and(Change::edits_agent_guide) && !can_edit_agent_guide {
             return Err(BoardError::Forbidden);
         }
-        let (mut state, ignored) = self.replay_records(rows)?;
+        let selected = (change.is_none() && !board.is_empty()).then_some(board);
+        let (mut state, ignored, receipt) = self.replay_with_receipt(rows, selected)?;
         let at = chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now()).to_rfc3339();
         let before = state.access(&self.actor, board, None, at.clone())?["revision"].as_u64();
         let mut view = state.access_with_owner(
@@ -1582,6 +1602,10 @@ impl ProjectGrant {
             at.clone(),
             Some(&space.space_did),
         )?;
+        // Only expose a receipt after the viewer passes the board access check.
+        if let Some(receipt) = receipt {
+            view["own_event_receipt"] = receipt;
+        }
         if let Some(change) = change.filter(|_| view["revision"].as_u64() != before) {
             if let Some(did) = change.agent_to_add().filter(|_| self.manage_members) {
                 self.add_space_member(did).await?;
@@ -1989,11 +2013,11 @@ impl ProjectGrant {
 /// Orders events by revision within each board, and across boards by time.
 /// Space-wide records such as crafts can be written from any board, so a
 /// later link on one board must replay after the save on another.
-fn interleave_by_time(mut events: Vec<(Event, String)>) -> Vec<(Event, String)> {
+fn interleave_by_time<T>(mut events: Vec<(Event, T)>) -> Vec<(Event, T)> {
     events.sort_by(|(left, _), (right, _)| {
         (&left.board, left.change.revision).cmp(&(&right.board, right.change.revision))
     });
-    let mut queues: BTreeMap<String, std::collections::VecDeque<(Event, String)>> = BTreeMap::new();
+    let mut queues: BTreeMap<String, std::collections::VecDeque<(Event, T)>> = BTreeMap::new();
     for entry in events {
         queues
             .entry(entry.0.board.clone())
@@ -3737,6 +3761,51 @@ mod tests {
         ];
         let call: Call = Arc::new(|_, _, _| Box::pin(async { Ok(Value::Null) }));
         let owner = space.bind_call(authority().into(), false, call).unwrap();
+        // The later event at crate-3 from this actor was rejected. Neither
+        // it nor the human's accepted event at the same key is a receipt.
+        let viewer = space
+            .bind_call(
+                agent.into(),
+                false,
+                Arc::new(|_, _, _| Box::pin(async { Ok(Value::Null) })),
+            )
+            .unwrap();
+        assert!(
+            viewer
+                .replay_with_receipt(rows.clone(), Some("crate"))
+                .unwrap()
+                .2
+                .is_none()
+        );
+        let mut verified = rows.clone();
+        let cid = "bafyreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        for row in &mut verified {
+            row.verified_cid = Some(cid.parse().unwrap());
+        }
+        let receipt = viewer
+            .replay_with_receipt(verified.clone(), Some("crate"))
+            .unwrap()
+            .2
+            .unwrap();
+        assert_eq!(
+            receipt,
+            json!({"board":"crate", "cid":cid,
+            "uri":format!("{}/{agent}/{COLLECTION}/crate-2", space.space)})
+        );
+        assert!(
+            viewer
+                .replay_with_receipt(verified.clone(), Some("other"))
+                .unwrap()
+                .2
+                .is_none()
+        );
+        assert!(
+            viewer
+                .replay_with_receipt(verified, None)
+                .unwrap()
+                .2
+                .is_none()
+        );
         let (mut state, ignored) = owner.replay_records(rows.clone()).unwrap();
         assert_eq!(ignored, 6);
         let view = state
@@ -4006,6 +4075,19 @@ mod tests {
             "save_craft"
         );
         let replayed = owner.access("crate", None).await.unwrap();
+        assert_eq!(replayed["own_event_receipt"]["board"], "crate");
+        assert_eq!(
+            replayed["own_event_receipt"]["uri"],
+            format!("{}/{}/{COLLECTION}/crate-1", space.space, authority())
+        );
+        assert!(
+            owner
+                .access("", None)
+                .await
+                .unwrap()
+                .get("own_event_receipt")
+                .is_none()
+        );
         assert_eq!(replayed["revision"], 2);
         assert_eq!(
             replayed["crafts"]["attie-maintenance"]["revisions"][0]["author"],
