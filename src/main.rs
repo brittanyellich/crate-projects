@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 mod backup_job;
 mod dev_cli;
 mod hosted;

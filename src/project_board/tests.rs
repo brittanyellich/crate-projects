@@ -1858,3 +1858,289 @@ fn a_rejected_replayed_change_leaves_the_board_untouched() {
         crew.agent_did.as_str()
     );
 }
+
+fn stream_change(workstream: &str, revision: Value, operation: Value) -> Change {
+    serde_json::from_value(json!({
+        "revision": revision, "workstream": workstream, "operation": operation
+    }))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn the_asking_agent_withdraws_its_own_open_ask_through_mcp() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("private");
+    Store::init(&path).unwrap();
+    // The seeded ask predates withdrawals: make sure the file has no such field.
+    let data: Value =
+        serde_json::from_slice(&std::fs::read(path.join("board.json")).unwrap()).unwrap();
+    let text = data.to_string();
+    assert!(!text.contains("withdrawn"));
+    let token = |index: usize| data["members"][index]["token"].as_str().unwrap().to_owned();
+    let mcp = |index: usize| Mcp {
+        store: Store::open(&path).unwrap(),
+        token: token(index),
+        role: None,
+        board: None,
+    };
+    let (human, agent, outsider) = (mcp(0), mcp(1), mcp(2));
+    let revision = || async {
+        call(&human, "read_board", json!({"board": "crate"}))
+            .await
+            .unwrap()["revision"]
+            .clone()
+    };
+    let withdraw = |revision: Value, reason: &str| {
+        json!({"board": "crate", "change": {"revision": revision, "workstream": "crate-api",
+            "operation": {"action": "withdraw_ask", "reason": reason}}})
+    };
+    let asks = call_sync_needs;
+    let before = call(
+        &human,
+        "needs_you",
+        json!({"board": "crate", "addressed_to": "me"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(asks(&before), 1);
+
+    // The addressee, a non-member and a forged author field cannot withdraw.
+    for who in [&human, &outsider] {
+        let refused = call(who, "update_board", withdraw(revision().await, "Not mine.")).await;
+        assert!(matches!(
+            refused,
+            Err(Error::Forbidden) | Err(Error::Missing)
+        ));
+    }
+    let forged = json!({"board": "crate", "change": {"revision": revision().await,
+        "workstream": "crate-api", "operation": {"action": "withdraw_ask",
+        "reason": "x", "author": data["members"][1]["did"]}}});
+    assert!(human.call("update_board", forged.clone()).await.is_err());
+    assert!(agent.call("update_board", forged).await.is_err());
+    // Reasons are validated like other notes.
+    let long = "x".repeat(4097);
+    assert!(matches!(
+        call(&agent, "update_board", withdraw(revision().await, &long)).await,
+        Err(Error::Invalid)
+    ));
+    assert!(matches!(
+        call(&agent, "update_board", withdraw(revision().await, "  ")).await,
+        Err(Error::Invalid)
+    ));
+
+    let at = revision().await;
+    let withdrawn = call(
+        &agent,
+        "update_board",
+        withdraw(at.clone(), "Found it in the runbook."),
+    )
+    .await
+    .unwrap();
+    let decision = &withdrawn["workstreams"]["crate-api"]["decisions"][0];
+    assert_eq!(decision["withdrawn"]["text"], "Found it in the runbook.");
+    assert_eq!(decision["withdrawn"]["author"], data["members"][1]["did"]);
+    assert!(decision["withdrawn"]["at"].is_string());
+    assert!(decision["answer"].is_null());
+    assert!(decision["question"].is_string());
+
+    let read = call(&human, "read_board", json!({"board": "crate"}))
+        .await
+        .unwrap();
+    assert!(
+        !read["needs_you"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "ask")
+    );
+    assert_eq!(read["needs_me"], json!([]));
+    let after = call(
+        &human,
+        "needs_you",
+        json!({"board": "crate", "addressed_to": "me"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(asks(&after), 0);
+
+    // A retry, a second withdraw or a late answer are refused without a new event.
+    let current = revision().await;
+    assert!(matches!(
+        call(
+            &agent,
+            "update_board",
+            withdraw(at, "Found it in the runbook.")
+        )
+        .await,
+        Err(Error::Conflict)
+    ));
+    assert!(matches!(
+        call(&agent, "update_board", withdraw(current.clone(), "Again.")).await,
+        Err(Error::Conflict)
+    ));
+    let answer = json!({"board": "crate", "change": {"revision": current, "workstream": "crate-api",
+        "operation": {"action": "answer", "text": "Use the demo host."}}});
+    assert!(matches!(
+        call(&human, "update_board", answer).await,
+        Err(Error::Conflict)
+    ));
+    assert_eq!(revision().await, withdrawn["revision"]);
+
+    // It survives a restart, and the agent can ask again.
+    let restarted = mcp(1);
+    let read = call(&restarted, "read_board", json!({"board": "crate"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        read["workstreams"]["crate-api"]["decisions"][0]["withdrawn"]["text"],
+        "Found it in the runbook."
+    );
+    let ask = json!({"board": "crate", "change": {"revision": read["revision"], "workstream": "crate-api",
+        "operation": {"action": "ask", "question": "Next?", "addressed_to": data["members"][0]["did"]}}});
+    call(&restarted, "update_board", ask).await.unwrap();
+}
+
+fn call_sync_needs(grouped: &Value) -> usize {
+    grouped["by_human"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|group| group["asks"].as_array().unwrap().len())
+        .sum()
+}
+
+#[test]
+fn withdrawals_replay_only_for_the_asking_agent_and_never_after_an_answer() {
+    let mut crew = crew();
+    let at = "2026-12-15T10:00:00Z";
+    let rev = |crew: &mut Crew| {
+        crew.state
+            .access(&crew.human.clone(), "crate", None, at.into())
+            .unwrap()["revision"]
+            .clone()
+    };
+    let withdraw = |revision| {
+        stream_change(
+            "crate-api",
+            revision,
+            json!({"action": "withdraw_ask", "reason": "No longer needed."}),
+        )
+    };
+    let saved = serde_json::to_value(&crew.state).unwrap();
+    let start = || serde_json::from_value::<store::State>(saved.clone()).unwrap();
+
+    // A forged event from another identity, or the addressee, is rejected
+    // and leaves the board as it was.
+    for token in [crew.rival.clone(), crew.human.clone()] {
+        let before = crew
+            .state
+            .access(&crew.human.clone(), "crate", None, at.into())
+            .unwrap();
+        let revision = rev(&mut crew);
+        assert_eq!(
+            crew.state
+                .replay_change(&token, "crate", withdraw(revision), at.into(), None),
+            Err(Error::Forbidden)
+        );
+        assert_eq!(
+            crew.state
+                .access(&crew.human.clone(), "crate", None, at.into())
+                .unwrap(),
+            before
+        );
+    }
+
+    let revision = rev(&mut crew);
+    crew.state
+        .replay_change(
+            &crew.agent.clone(),
+            "crate",
+            withdraw(revision.clone()),
+            at.into(),
+            None,
+        )
+        .unwrap();
+    let live = crew
+        .state
+        .access(&crew.human.clone(), "crate", None, at.into())
+        .unwrap();
+    let withdrawn = &live["workstreams"]["crate-api"]["decisions"][0]["withdrawn"];
+    assert_eq!(withdrawn["author"], crew.agent_did.as_str());
+    assert!(
+        !live["needs_you"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "ask")
+    );
+
+    // Replaying the same events from the start reproduces the same state.
+    let mut replayed = start();
+    replayed
+        .replay_change(
+            &crew.agent,
+            "crate",
+            withdraw(revision.clone()),
+            at.into(),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        replayed
+            .access(&crew.human, "crate", None, at.into())
+            .unwrap(),
+        live
+    );
+    // A duplicate withdraw is refused.
+    let next = rev(&mut crew);
+    assert_eq!(
+        crew.state.replay_change(
+            &crew.agent.clone(),
+            "crate",
+            withdraw(next),
+            at.into(),
+            None
+        ),
+        Err(Error::Conflict)
+    );
+
+    // Answered first: the withdraw loses the race.
+    let mut answered = start();
+    let answer = stream_change(
+        "crate-api",
+        revision.clone(),
+        json!({"action": "answer", "text": "Demo host."}),
+    );
+    answered
+        .replay_change(&crew.human, "crate", answer, at.into(), None)
+        .unwrap();
+    assert_eq!(
+        answered.replay_change(&crew.agent, "crate", withdraw(revision), at.into(), None),
+        Err(Error::Conflict)
+    );
+    let next = answered
+        .access(&crew.human, "crate", None, at.into())
+        .unwrap()["revision"]
+        .clone();
+    assert_eq!(
+        answered.replay_change(&crew.agent, "crate", withdraw(next), at.into(), None),
+        Err(Error::Conflict)
+    );
+    let _ = crew.rival_did;
+}
+
+#[test]
+fn asks_saved_before_withdrawals_still_decode() {
+    let decision: store::Decision = serde_json::from_value(json!({
+        "question": "Which host?", "addressed_to": "did:plc:human",
+        "opened": {"author": "did:plc:agent", "at": "2026-11-29T12:00:00Z"},
+        "answer": null
+    }))
+    .unwrap();
+    assert!(decision.is_open());
+    assert!(
+        !serde_json::to_string(&decision)
+            .unwrap()
+            .contains("withdrawn")
+    );
+}

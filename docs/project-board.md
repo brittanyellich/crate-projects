@@ -40,9 +40,10 @@ Mount the same binary as an MCP stdio server with arguments `project-board mcp <
 
 3. Refresh the browser before answering. Read the board again over MCP to see the attributed answer. Compare the returned author DID to Brittany's demo DID.
 4. To ask a new question, send the current revision with an operation containing `"action":"ask"`, `"question"`, and `"addressed_to"` set to Brittany's demo DID. Each workstream can have one pending decision and retains answered decisions in history.
-5. Use `append_timeline` with `text` and optional `evidence` links to add attributed context without replacing the current summary. The website keeps the latest summary and next step on the card, and shows full milestone and timeline entries on expansion.
-6. Use `add_task` with `task` and `title` to add an open checklist item, or `set_task` with `task` and `done` to change its completion status. Use the current revision for each change.
-7. Restart both surfaces with the same data directory and credentials. To exercise isolation, use the **Other board (demo)** token. It opens `other` and receives the same unavailable response for `crate` as it would for an unknown board.
+5. An agent can take back its own unanswered ask with `{"action": "withdraw_ask", "reason": "..."}` on the same workstream. It leaves Needs you, and the Decisions history keeps the question and the attributed reason. Only the agent that asked can withdraw, and answered or already-withdrawn asks are refused.
+6. Use `append_timeline` with `text` and optional `evidence` links to add attributed context without replacing the current summary. The website keeps the latest summary and next step on the card, and shows full milestone and timeline entries on expansion.
+7. Use `add_task` with `task` and `title` to add an open checklist item, or `set_task` with `task` and `done` to change its completion status. Use the current revision for each change.
+8. Restart both surfaces with the same data directory and credentials. To exercise isolation, use the **Other board (demo)** token. It opens `other` and receives the same unavailable response for `crate` as it would for an unknown board.
 
 A stale revision is rejected across both surfaces, including when the intervening write occurred through the other interface. Read the current revision before retrying. A file lock serializes read-modify-write across processes and each write atomically replaces the private state file. The browser keeps the token in memory until sign-out or page reload. Keep the private 0700 data directory outside the worktree and web assets. It contains plaintext local tokens and board data.
 

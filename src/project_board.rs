@@ -335,6 +335,10 @@ pub(crate) struct Mcp<B> {
     pub(crate) board: Option<String>,
 }
 
+fn withdraw_ask_schema() -> Value {
+    json!({"type":"object","description":"Withdraw this workstream's open ask. Only the agent that asked may withdraw it, and only while it is unanswered. The reason stays in the decision history.","properties":{"action":{"const":"withdraw_ask"},"reason":{"type":"string","maxLength":4096}},"required":["action","reason"],"additionalProperties":false})
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BoardKey {
@@ -1203,7 +1207,7 @@ impl<B: BoardAccess> ServerHandler for Mcp<B> {
             ),
             tool(
                 "update_board",
-                "Update plans, progress, timeline, checklist, decisions or future items. Use future/add with no owner to queue unassigned work for any participant, or with your own DID to capture an idea. Use future/claim to take an unassigned item and future/unclaim to release one you own. Use future/assign to hand an item you own to a board human for input. A human can assign an unowned item or one they own to any board participant. Use the current revision from read_board.",
+                "Update plans, progress, timeline, checklist, decisions or future items. Use ask to open a question for a board human, and withdraw_ask with a reason to take back your own unanswered ask. Use future/add with no owner to queue unassigned work for any participant, or with your own DID to capture an idea. Use future/claim to take an unassigned item and future/unclaim to release one you own. Use future/assign to hand an item you own to a board human for input. A human can assign an unowned item or one they own to any board participant. Use the current revision from read_board.",
                 json!({
                     "type":"object","properties":{
                         "board":{"type":"string"},
@@ -1230,7 +1234,8 @@ impl<B: BoardAccess> ServerHandler for Mcp<B> {
                                 {"type":"object","properties":{"action":{"const":"record"},"progress":{"type":"object","properties":{"summary":{"type":"string"},"evidence":{"type":"array","items":{"type":"string"}},"next_step":{"type":"string"}},"required":["summary","evidence","next_step"],"additionalProperties":false}},"required":["action","progress"],"additionalProperties":false},
                                 {"type":"object","properties":{"action":{"const":"append_timeline"},"text":{"type":"string"},"evidence":{"type":"array","items":{"type":"string"}}},"required":["action","text"],"additionalProperties":false},
                             {"type":"object","properties":{"action":{"const":"ask"},"question":{"type":"string"},"addressed_to":{"type":"string"}},"required":["action","question","addressed_to"],"additionalProperties":false},
-                                {"type":"object","properties":{"action":{"const":"answer"},"text":{"type":"string"}},"required":["action","text"],"additionalProperties":false}
+                                {"type":"object","properties":{"action":{"const":"answer"},"text":{"type":"string"}},"required":["action","text"],"additionalProperties":false},
+                                withdraw_ask_schema()
                             ]}
                         },"required":["revision","operation"],"additionalProperties":false}
                     },"required":["board","change"],"additionalProperties":false
