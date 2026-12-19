@@ -63,7 +63,7 @@ pub(super) enum ConnectorSecret {
     /// Anything else, including secrets older than the previous one.
     Unknown,
 }
-const HOSTED_BROWSER_MAX_AGE: u64 = 7 * 24 * 60 * 60;
+const HOSTED_BROWSER_MAX_AGE: u64 = 30 * 24 * 60 * 60;
 const MAX_BYTES: usize = 64 * 1024;
 
 pub(super) struct BrowserSessions(Arc<Storage>);

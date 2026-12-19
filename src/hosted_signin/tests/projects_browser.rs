@@ -104,7 +104,7 @@ async fn hosted_personal_picker_saves_a_refreshable_grant_without_setup_scope() 
     {
         let store = open();
         let slot = store.slot(&cookie).unwrap();
-        assert_eq!(slot.max_age(), 7 * 24 * 60 * 60);
+        assert_eq!(slot.max_age(), 30 * 24 * 60 * 60);
         slot.create(seed.clone(), &subject).await.unwrap();
         let expiring = store.slot(&expiring_cookie).unwrap();
         expiring.create(seed.clone(), &subject).await.unwrap();
